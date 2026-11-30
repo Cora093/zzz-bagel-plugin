@@ -48,7 +48,7 @@ class BagelDeposit(BagelOperation):
     def _warehouse_ready(self) -> bool:
         """必须同时看到放入仓库与返回研究站。"""
         return all(
-            self.round_by_find_area(self.last_screenshot, '贝果-仓库', area).is_success
+            self._has(area, '贝果-仓库')
             for area in ('放入仓库', '返回研究站')
         )
 

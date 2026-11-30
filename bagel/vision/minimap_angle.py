@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 import cv2
 import numpy as np
@@ -84,6 +85,21 @@ def _circular_mean(angles: list[float]) -> float:
     return math.degrees(math.atan2(sum_y, sum_x)) % 360.0
 
 
+@lru_cache(maxsize=64)
+def _ring_pixels(
+    height: int, width: int, center_x: float, center_y: float, radius: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """缓存各采样角对应的像素下标，主线与转向线程共用。"""
+    degs = np.arange(0.0, 360.0, SECTOR_STEP_DEGREE)
+    radians = np.deg2rad(degs)
+    cosines, sines = np.cos(radians), np.sin(radians)
+    xs = np.clip(
+        np.round(center_x + radius * cosines).astype(np.int32), 0, width - 1)
+    ys = np.clip(
+        np.round(center_y - radius * sines).astype(np.int32), 0, height - 1)
+    return ys, xs
+
+
 def _ring_estimate(
     field: np.ndarray, center_x: float, center_y: float, radius: float,
 ) -> tuple[float, float | None]:
@@ -101,19 +117,14 @@ def _ring_estimate(
     Returns:
         (该圈估计的朝向, 楔外得分占全圈的比例)。全圈得分为 0 时比例为 None。
     """
-    height, width = field.shape[:2]
-    count = int(round(360.0 / SECTOR_STEP_DEGREE))
-    degs = np.arange(0.0, 360.0, SECTOR_STEP_DEGREE)
-    radians = np.deg2rad(degs)
-    cosines, sines = np.cos(radians), np.sin(radians)
-    xs = np.clip(
-        np.round(center_x + radius * cosines).astype(np.int32), 0, width - 1)
-    ys = np.clip(
-        np.round(center_y - radius * sines).astype(np.int32), 0, height - 1)
+    ys, xs = _ring_pixels(*field.shape[:2], center_x, center_y, radius)
+    count = len(xs)
     profile = field[ys, xs].astype(np.float64)
     window = int(round(SECTOR_WEDGE_WIDTH / SECTOR_STEP_DEGREE))
     extended = np.concatenate([profile, profile[:window]])
-    cumsum = np.cumsum(np.insert(extended, 0, 0.0))
+    cumsum = np.empty(len(extended) + 1, np.float64)
+    cumsum[0] = 0.0
+    np.cumsum(extended, out=cumsum[1:])
     sums = cumsum[window:window + count] - cumsum[:count]
     index = int(np.argmax(sums))
     # 楔子比该圈黄色宽时，相邻多个起点都能罩全黄色、得分并列。
@@ -200,19 +211,34 @@ def _sector_angle(
     Returns:
         镜头朝向角度；门内全空（小地图消失）时返回 None。
     """
-    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    hue = hsv[:, :, 0].astype(np.float64)
-    sat = hsv[:, :, 1].astype(np.float64)
-    in_gate = hue <= SECTOR_YELLOW_H_MAX
-    field = np.where(in_gate & (hue >= SECTOR_YELLOW_H_MIN), sat, 0.0)
-    if float(field.max()) <= 0.0:
+    height, width = rgb.shape[:2]
+    radius = max(SECTOR_RING_ORDER) + 1
+    left, top = max(0, int(center_x - radius)), max(0, int(center_y - radius))
+    right, bottom = min(width, int(center_x + radius) + 1), min(height, int(center_y + radius) + 1)
+    central = np.s_[top:bottom, left:right]
+    hsv = cv2.cvtColor(rgb[central], cv2.COLOR_RGB2HSV)
+
+    def score_field(lower: float) -> np.ndarray | None:
+        # 只有采样圈读分值，整图的“是否完全无黄”另有语义：圈外有黄时
+        # 须保留原来的零分投票。因此中心没有黄时仍核对整张小地图。
+        mask = cv2.inRange(hsv, (lower, 1, 0), (SECTOR_YELLOW_H_MAX, 255, 255))
+        if cv2.countNonZero(mask) == 0:
+            entire = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+            if cv2.countNonZero(cv2.inRange(entire, (lower, 1, 0), (SECTOR_YELLOW_H_MAX, 255, 255))) == 0:
+                return None
+        field = np.zeros((height, width), np.uint8)
+        cv2.bitwise_and(hsv[:, :, 1], mask, dst=field[central])
+        return field
+
+    field = score_field(SECTOR_YELLOW_H_MIN)
+    if field is None:
         return None
     try:
         angle, clutter = _field_estimate(field, center_x, center_y)
         if clutter <= SECTOR_CLUTTER_RATIO:
             return angle
-        strict = np.where(in_gate & (hue >= SECTOR_STRICT_H_MIN), sat, 0.0)
-        if float(strict.max()) <= 0.0:
+        strict = score_field(SECTOR_STRICT_H_MIN)
+        if strict is None:
             return angle
         strict_angle, strict_clutter = _field_estimate(strict, center_x, center_y)
         if strict_clutter < clutter and abs(_angle_delta(strict_angle, angle)) > SECTOR_STRICT_MIN_GAP:

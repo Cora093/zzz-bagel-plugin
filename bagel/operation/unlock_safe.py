@@ -62,25 +62,18 @@ class BagelUnlockSafe(BagelContainerOperation):
         self.hits_done += 1
 
     def _search_ready(self) -> bool:
-        """电子保险箱面板进入搜查中或搜索结果且安全箱可见。"""
-        return (
-            all(self.round_by_find_area(
-                self.last_screenshot, '贝果-局内', area,
-            ).is_success for area in ('电子保险箱标题', '搜查安全箱'))
-            and any(self.round_by_find_area(
-                self.last_screenshot, '贝果-局内', area,
-            ).is_success for area in ('搜查进行中', '搜查完成'))
-        )
+        """电子保险箱面板进入搜查且安全箱与全部拾取按钮均可见。"""
+        return self._has('电子保险箱标题') and self._has('搜查安全箱') and self._has('搜查完成')
 
     @operation_node(name='进入大保险解锁', is_start_node=True)
     def enter_unlock(self) -> OperationRoundResult:
         """已有搜查或解锁面板则跳过，否则按共用预算打开保险箱。"""
-        if self.round_by_find_area(self.last_screenshot, '贝果-局内', '大保险解锁提示').is_success:
+        if self._has('大保险解锁提示'):
             return self._unlock_ready()
-        if self.is_bagel_result():
-            return self.round_fail(self.STATUS_DEFEATED)
         if self._search_ready():
             return self.round_success(self.STATUS_UNLOCKED)
+        if self.is_bagel_result():
+            return self.round_fail(self.STATUS_DEFEATED)
         result = self._open_container()
         if result.is_success and result.status == '容器已打开':
             return self._unlock_ready()
@@ -90,12 +83,12 @@ class BagelUnlockSafe(BagelContainerOperation):
     @operation_node(name='等待解锁界面')
     def wait_unlock_ui(self) -> OperationRoundResult:
         """确认解锁界面；进入前允许限次补按或申请重新靠近。"""
-        if self.round_by_find_area(self.last_screenshot, '贝果-局内', '大保险解锁提示').is_success:
+        if self._has('大保险解锁提示'):
             return self._unlock_ready()
-        if self.is_bagel_result():
-            return self.round_fail(self.STATUS_DEFEATED)
         if self._search_ready():
             return self.round_success(self.STATUS_UNLOCKED)
+        if self.is_bagel_result():
+            return self.round_fail(self.STATUS_DEFEATED)
         result = self._open_container()
         if result.is_success:
             if result.status == '容器已打开':
@@ -112,9 +105,7 @@ class BagelUnlockSafe(BagelContainerOperation):
         解锁完成取决于进度条满，点按数只是参考，所以提示还在就继续点按。
         提示消失后进度条可能已满、面板正在切入，一律交给等待搜查面板的节点复核。
         """
-        if not self.round_by_find_area(
-            self.last_screenshot, '贝果-局内', '大保险解锁提示',
-        ).is_success:
+        if not self._has('大保险解锁提示'):
             if self.is_bagel_result():
                 return self.round_fail(self.STATUS_DEFEATED)
             return self.round_success(self.STATUS_UNLOCKED)
@@ -123,16 +114,17 @@ class BagelUnlockSafe(BagelContainerOperation):
     def _observe_ring(self) -> str:
         """处理当前截图中的光圈，入口确认和持续点按共用同一判断。
 
-        光圈只外扩、点过的圈停在外缘，所以命中半径以内的圈必是新一轮；不要求先看到小圈。
+        红黄圈判定边界一致（约 170 以下是 MISS），命中下限统一取 185；
+        只在看不到光圈或新圈小半径（<120）时重新上膛，避免未中停住或闪烁帧连按。
         """
         ring = unlock_ring(self.last_screenshot)
         if ring is None:
+            self.ring_armed = True
             return '等待下一轮光圈'
         color, radius = ring
-        hit_radius = 180 if color == '红' else 160
-        if radius < hit_radius:
+        if radius < 120:
             self.ring_armed = True
-        if self.ring_armed and hit_radius <= radius <= 220:
+        if self.ring_armed and 185 <= radius <= 220:
             self._press_timing()
             self.ring_armed = False
             return f'{color}圈已发送点按 {self.hits_done}（参考 {SAFE_UNLOCK_HITS}）'
@@ -144,17 +136,17 @@ class BagelUnlockSafe(BagelContainerOperation):
     @operation_node(name='等待电子保险箱搜查面板', timeout_seconds=20)
     def wait_search(self) -> OperationRoundResult:
         """解锁成功后进入电子保险箱搜查；不补按 F，避免全部拾取。"""
-        if self.is_bagel_result():
-            return self.round_fail(self.STATUS_DEFEATED)
         if self._search_ready():
             return self.round_success(self.STATUS_UNLOCKED)
-        if self.round_by_find_area(self.last_screenshot, '贝果-局内', '电子保险箱标题').is_success:
+        if self.is_bagel_result():
+            return self.round_fail(self.STATUS_DEFEATED)
+        if self._has('电子保险箱标题'):
             self.search_hud_since = None
             return self.round_wait('等待电子保险箱搜查状态', wait=0.5)
-        if self.round_by_find_area(self.last_screenshot, '贝果-局内', '大保险解锁提示').is_success:
+        if self._has('大保险解锁提示'):
             self.search_hud_since = None
             return self.round_wait('解锁中，等待进入搜查', wait=0.5)
-        if self.round_by_find_area(self.last_screenshot, '战斗画面', '按键-普通攻击').is_success:
+        if self._has('按键-普通攻击', '战斗画面'):
             if self.search_hud_since is None:
                 self.search_hud_since = self.last_screenshot_time
             elif self.last_screenshot_time - self.search_hud_since >= self.INTERRUPT_CONFIRM_SECONDS:

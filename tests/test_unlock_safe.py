@@ -77,6 +77,9 @@ def test_keeps_pressing_after_required_hits_while_prompt_remains(
     pytest.param([('红', 200)], 1, id='入口截图已在命中范围'),
     pytest.param([('红', 190), ('红', 210), ('红', 235), None, ('黄', 140), ('黄', 200), ('黄', 235)], 2, id='每圈只点一次'),
     pytest.param([('红', 200), None, ('黄', 230)], 1, id='首见已超范围放过'),
+    pytest.param([('黄', 151), ('黄', 163), ('黄', 168), ('红', 170), ('黄', 169)], 0, id='低于185不早按'),
+    pytest.param([('黄', 186), ('红', 170), ('黄', 169), ('黄', 172), ('红', 175)], 1, id='停住混红与闪烁帧不连按'),
+    pytest.param([('黄', 190), ('黄', 95), ('黄', 192)], 2, id='无空帧时小圈可重新上膛'),
 ])
 def test_ring_presses(
     op: BagelUnlockSafe, monkeypatch: pytest.MonkeyPatch, rings: list[tuple[str, float] | None], hits: int,
