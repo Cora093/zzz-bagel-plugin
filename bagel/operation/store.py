@@ -19,6 +19,7 @@ from ..vision.item_vision import (
     ACTION_SWAP,
     ITEM_TYPE_CURRENCY,
     ITEM_TYPE_OTHER,
+    QUALITY_UNKNOWN,
     BagelSlotMark,
     choose_store_action,
     find_stack_target,
@@ -32,6 +33,7 @@ from ..vision.search_panel import SearchPanelGuard
 from ..vision.search_progress import BagelSearchProgress
 from ..vision.slots import (
     SAFE_SLOT_CENTERS,
+    SLOT_EMPTY,
     SLOT_ITEM,
     inspect_safe_slots,
     result_slot_states,
@@ -107,6 +109,7 @@ class BagelStoreSafe(BagelOperation):
         self, ctx: ZContext, blueprint_priority: bool = True,
         ledger: BagelSafeLedger | None = None,
         low_yield_max: int | None = None,
+        low_yield_first_quality: tuple[int, str] | None = None,
     ) -> None:
         """按传入的优先级收集当前容器，不关闭面板，也不补做交互。
 
@@ -116,11 +119,15 @@ class BagelStoreSafe(BagelOperation):
             ledger: 本局安全箱物品账本；给定时顺带记录带出的物品，只用于统计日志。
             low_yield_max: 出货格数上限；给定时，第一次拖拽前数出的出货格数不超过它，
                 就返回「低出货跳过」，不搬运。None 表示不按格数跳过。
+            low_yield_first_quality: 额外跳过规则 ``(出货格数, 第 1 格品质)``；
+                出货恰好等于该格数且第 1 格品质匹配时，同样返回「低出货跳过」。
         """
         super().__init__(ctx, op_name='贝果-装入安全箱', timeout_seconds=self.TOTAL_TIMEOUT_SECONDS)
         self.blueprint_priority: bool = blueprint_priority
         self.low_yield_max: int | None = low_yield_max
         """还没决定是否按格数跳过时为上限；数清格数或已经拖过一件后为 None。"""
+        self.low_yield_first_quality: tuple[int, str] | None = low_yield_first_quality
+        """还没决定是否按格数与第 1 格品质跳过时为规则；数清或已经拖过一件后为 None。"""
         self.ledger: BagelSafeLedger | None = ledger
         self.moved: int = 0
         self.acted: bool = False
@@ -483,24 +490,52 @@ class BagelStoreSafe(BagelOperation):
         if self.ledger is not None:
             self.ledger.start_transfer(choice.dest_index, (choice.mark.item_type, choice.mark.quality))
         # 已经开始搬运就搜完这个容器，不再按格数跳过。
-        self.low_yield_max = None
+        self._clear_low_yield_rules()
         self._drag_item(source, destination)
         return self.round_success('已拖拽一件', wait=self.AFTER_DRAG_WAIT)
 
+    def _clear_low_yield_rules(self) -> None:
+        """本次容器的跳过判定已结束，后续不再重复检查。"""
+        self.low_yield_max = None
+        self.low_yield_first_quality = None
+
     def _check_low_yield(self) -> OperationRoundResult | None:
-        """出货格数不超过上限时结束收集；格数还没数清时照常收集，不为此等待。"""
-        if self.low_yield_max is None:
+        """按格数上限或「格数+第 1 格品质」跳过低出货容器；格数未数清时先不打断收集。"""
+        if self.low_yield_max is None and self.low_yield_first_quality is None:
             return None
         count = self._search_progress.output_count()
         if count is None:
             return None
         limit = self.low_yield_max
-        self.low_yield_max = None
-        if count > limit:
-            log.info('贝果低出货判断：出货 %s 格，多于 %s 格，照常搜查', count, limit)
+        extra = self.low_yield_first_quality
+        if limit is not None and count <= limit:
+            self._clear_low_yield_rules()
+            log.info('贝果低出货判断：出货 %s 格，不超过 %s 格，跳过本容器', count, limit)
+            return self.round_success(self.STATUS_LOW_YIELD)
+        if extra is None or count != extra[0]:
+            self._clear_low_yield_rules()
+            if limit is not None:
+                log.info('贝果低出货判断：出货 %s 格，多于 %s 格，照常搜查', count, limit)
             return None
-        log.info('贝果低出货判断：出货 %s 格，不超过 %s 格，跳过本容器', count, limit)
-        return self.round_success(self.STATUS_LOW_YIELD)
+        states = self._search_progress.states
+        if not states or not self._result_centers or self.last_screenshot is None:
+            self._clear_low_yield_rules()
+            return None
+        if states[0] == SLOT_EMPTY and 0 not in self._search_progress.required:
+            self._clear_low_yield_rules()
+            log.info('贝果低出货判断：出货 %s 格，第 1 格为空，照常搜查', count)
+            return None
+        if states[0] != SLOT_ITEM:
+            return self.round_wait('等待第 1 格揭示以判断低出货', wait=self.PANEL_POLL_SECONDS)
+        quality = identify_quality(self.last_screenshot, self._result_centers[0])
+        if quality == QUALITY_UNKNOWN:
+            return self.round_wait('等待第 1 格品质稳定以判断低出货', wait=self.PANEL_POLL_SECONDS)
+        self._clear_low_yield_rules()
+        if quality == extra[1]:
+            log.info('贝果低出货判断：出货 %s 格且第 1 格品质为 %s，跳过本容器', count, quality)
+            return self.round_success(self.STATUS_LOW_YIELD)
+        log.info('贝果低出货判断：出货 %s 格，第 1 格品质为 %s，照常搜查', count, quality)
+        return None
 
     def _recheck_source(self, source_index: int, expected_type: str) -> OperationRoundResult | None:
         """亮度和角标达标后延迟 0.1 秒，复核仍可处理才发送拖拽。

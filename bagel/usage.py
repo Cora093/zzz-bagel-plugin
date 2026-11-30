@@ -221,7 +221,7 @@ def log_start(config: BagelConfig, room_name: str | None = None) -> None:
         '开启' if config.blueprint_priority else '关闭',
     )
     if config.skip_low_yield:
-        log.info('低出货跳过：开启。路线上标为机械保险箱出货不超过 3 格、公文包不超过 1 格时直接关闭。')
+        log.info('低出货跳过：开启。机械保险箱不超过 3 格、公文包不超过 1 格或 2 格且第 1 格为紫色时直接关闭。')
     if config.auto_clean_warehouse:
         log.info(
             '出售间隔：%s 次非空入仓；正常达到成功上限时补卖。计数不跨任务。',
