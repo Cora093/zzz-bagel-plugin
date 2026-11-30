@@ -491,6 +491,111 @@ def test_organize_in_panel_after_ground_pickup(
     assert walker.organize_in_panel().status == '容器内背包整理完成'
     assert len(calls) == 1
     assert not walker.has_unorganized_ground_pickup
+    assert not walker.needs_backpack_organize
+
+
+def test_last_container_lifts_blacklist_for_collect_and_organize(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """中途容器入箱与整理套用黑名单；最后一个容器放开黑名单，中途整理不阻断终局填箱。"""
+    walker = scene.walker
+    walker.organize_backpack = True
+    walker.store_blacklist = {'材料': 'A'}
+    walker.routes = [BagelRoute('r', '测试', 's', points=[
+        BagelRoutePoint(0, 0, '测试/L', 'box'),
+        BagelRoutePoint(10, 0, '测试/L', 'box'),
+        BagelRoutePoint(20, 0, '测试/L', 'box'),
+    ])]
+    store_calls: list[dict[str, object]] = []
+    org_calls: list[dict[str, object]] = []
+
+    def fake_store(ctx, **kwargs):
+        store_calls.append(kwargs)
+        op = Mock()
+        op.last_screenshot = None
+        op.result_centers = ()
+        op.execute.return_value = OperationResult(True, '已装入安全箱')
+        return op
+
+    def fake_org(ctx, **kwargs):
+        org_calls.append(kwargs)
+        op = Mock()
+        op.last_screenshot = None
+        op.execute.return_value = OperationResult(True, BagelOrganizeBackpack.STATUS_DONE)
+        return op
+
+    monkeypatch.setattr(
+        route_walker, 'BagelStoreSafe',
+        Mock(side_effect=fake_store, STATUS_LOW_YIELD=route_walker.BagelStoreSafe.STATUS_LOW_YIELD),
+    )
+    monkeypatch.setattr(route_walker, 'BagelOrganizeBackpack', fake_org)
+
+    # 第 1 个容器：入箱套黑名单，全部拾取后不触发整理
+    walker.cursor = 0
+    assert walker.collect().is_success
+    assert store_calls[-1]['store_blacklist'] == {'材料': 'A'}
+    walker.pickup_presses += 1
+    assert walker.organize_in_panel().status == '无需容器内整理'
+
+    # 路上地面拾取后在第 2 个（非最后）容器：整理套黑名单，不清平终局整理标记
+    walker._tap_pickup('纳米纤维')
+    walker.cursor = 1
+    assert walker.organize_in_panel().status == '容器内背包整理完成'
+    assert org_calls[-1]['store_blacklist'] == {'材料': 'A'}
+    assert not walker.has_unorganized_ground_pickup
+    assert walker.needs_backpack_organize
+    # 没再地面拾取时，非最后容器不重复整理
+    assert walker.organize_in_panel().status == '无需容器内整理'
+
+    # 第 3 个（最后）容器：入箱与整理都不套黑名单；即使本容器没再全部拾取也会整理填满
+    walker.cursor = 2
+    assert walker.collect().is_success
+    assert store_calls[-1]['store_blacklist'] is None
+    assert walker.organize_in_panel().status == '容器内背包整理完成'
+    assert org_calls[-1]['store_blacklist'] is None
+    assert not walker.needs_backpack_organize
+
+    # 路线末尾现场交互容器同样不套黑名单
+    walker.cursor = 3
+    assert walker.collect().is_success
+    assert store_calls[-1]['store_blacklist'] is None
+
+
+def test_exit_after_success_fallback_organize_lifts_blacklist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """路线结束后的退出前兜底整理不传黑名单，按优先级填满安全箱。"""
+    from bagel import app as bagel_app
+
+    app = object.__new__(bagel_app.BagelApp)
+    app.ctx = Mock()
+    app.config = Mock(blueprint_priority=False, store_blacklist={'材料': 'A'})
+    app._round_ledger = Mock()
+    app._round_needs_organize = True
+    app._round_pickup_presses = 1
+    app._record_round_income = Mock()
+    app.round_by_op_result = lambda res: res
+
+    org_calls: list[dict[str, object]] = []
+
+    def fake_org(ctx, **kwargs):
+        org_calls.append(kwargs)
+        op = Mock()
+        op.execute.return_value = OperationResult(True, BagelOrganizeBackpack.STATUS_DONE)
+        return op
+
+    exit_op = Mock()
+    exit_op.last_screenshot = None
+    exit_op.last_screenshot_time = 0.0
+    exit_op.execute.return_value = OperationResult(True, '已退出')
+
+    monkeypatch.setattr(bagel_app, 'release_flow_inputs', Mock())
+    monkeypatch.setattr(bagel_app, 'BagelOrganizeBackpack', fake_org)
+    monkeypatch.setattr(bagel_app, 'BagelExit', lambda _ctx: exit_op)
+
+    assert app.exit_after_success().success
+    assert len(org_calls) == 1
+    assert not org_calls[0].get('store_blacklist')
 
 
 def test_organize_backpack_in_search_panel_and_empty_recheck(

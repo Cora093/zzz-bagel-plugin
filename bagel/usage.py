@@ -95,7 +95,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         '入箱黑名单',
         (
-            ('默认不限制', '每种物品选一个品质上限。不高于上限的不拖进安全箱，也不在整理背包时换入，搜完随「全部拾取」进背包。'),
+            ('默认不限制', '每种物品选一个品质上限。中途开箱和整理背包时，不高于上限的物品不拖进安全箱，搜完随「全部拾取」进背包；最后一个容器及退出前不再限制，按优先级填满安全箱。'),
             (
                 '为什么要留空位',
                 '地面拾取和全部拾取时，游戏会把金及以上的贵重物品和门禁卡自动放进安全箱的空格；'
@@ -236,7 +236,7 @@ def log_start(config: BagelConfig, room_name: str | None = None) -> None:
     blacklist = config.store_blacklist
     if blacklist:
         log.info(
-            '入箱黑名单：%s。名单内的物品不拖进安全箱，搜完随「全部拾取」进背包。',
+            '入箱黑名单：%s。中途不拖进安全箱，搜完随「全部拾取」进背包；最后一个容器及退出前按优先级填满安全箱。',
             '；'.join(f'{name} {blacklist[name]} 及以下' for name in STORE_BLACKLIST_TYPES if name in blacklist),
         )
     if config.skip_low_yield:
