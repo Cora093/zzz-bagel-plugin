@@ -70,6 +70,14 @@ def is_combat_category_list(results: Sequence[OcrMatchResult]) -> bool:
                for item in results for name in names)
 
 
+def is_combat_page(tabs: Sequence[OcrMatchResult], categories: Sequence[OcrMatchResult]) -> bool:
+    """顶部读到至少两个手册页签、且左栏出现作战页专属分类时返回真。
+
+    只看左栏会误判：F1 活动页左栏也有「式舆防卫战」，但顶部没有手册页签（issue #127）。
+    """
+    return count_compendium_tabs(tabs) >= 2 and is_combat_category_list(categories)
+
+
 class BagelOpenCompendium(BagelOperation):
     """从普通大世界打开快捷手册并进入主页面。调用者负责准备入场前位置。
 
@@ -98,13 +106,9 @@ class BagelOpenCompendium(BagelOperation):
             return []
         return self.ctx.ocr_service.get_ocr_result_list(image=self.last_screenshot, rect=area.rect)
 
-    def _in_compendium(self) -> bool:
-        """顶部读到至少两个页签名即视为手册已打开，与主仓返回大世界的判断口径一致。"""
-        return count_compendium_tabs(self._ocr_area('TAB列表')) >= 2
-
     def _at_combat_tab(self) -> bool:
-        """左栏出现作战页专属分类即视为已在作战页，不依赖选中页签颜色。"""
-        return is_combat_category_list(self._ocr_area('分类列表'))
+        """已在手册且左栏出现作战页专属分类即视为已在作战页，不依赖选中页签颜色。"""
+        return is_combat_page(self._ocr_area('TAB列表'), self._ocr_area('分类列表'))
 
     @operation_node(name='打开快捷手册作战页', is_start_node=True, timeout_seconds=30)
     def open_combat(self) -> OperationRoundResult:
@@ -112,10 +116,13 @@ class BagelOpenCompendium(BagelOperation):
 
         过渡状态一律等待，由时间上限结束，不消耗框架的重试次数。
         """
-        if self._at_combat_tab():
+        # 顶部页签每轮只读一次：既判断是否在手册，也用来定位「作战」页签。
+        tabs = self._ocr_area('TAB列表')
+        in_compendium = count_compendium_tabs(tabs) >= 2
+        if in_compendium and is_combat_category_list(self._ocr_area('分类列表')):
             return self.round_success('已在快捷手册作战页')
-        if self._in_compendium():
-            point = find_combat_tab(self._ocr_area('TAB列表'))
+        if in_compendium:
+            point = find_combat_tab(tabs)
             if point is None:
                 status = '未找到作战页签'
             elif self.tab_clicks >= OPEN_CLICK_LIMIT:
@@ -129,7 +136,10 @@ class BagelOpenCompendium(BagelOperation):
             if self.open_clicks >= OPEN_CLICK_LIMIT:
                 status = '点击快捷手册按钮后手册未打开'
             else:
-                result = self.round_by_click_area('大世界-普通', '快捷手册')
+                # 右上角图标随活动入口增减整排平移，必须点模板命中位置，不能点区域中心（issue #127）。
+                result = self.round_by_find_and_click_area(
+                    self.last_screenshot, '大世界-普通', '快捷手册', pre_delay=0,
+                )
                 if result.is_success:
                     self.open_clicks += 1
                     # 手册展开有动画，间隔过短会在动画中再次点到大世界按钮。
