@@ -14,6 +14,7 @@ from bagel.operation import container, organize_backpack
 from bagel.operation.container import ContainerRecovery
 from bagel.operation.operation import BagelOperation
 from bagel.operation.organize_backpack import BagelOrganizeBackpack
+from bagel.operation.store import BagelStoreSafe
 from bagel.operation.unlock_safe import BagelUnlockSafe
 from bagel.route import route_walker
 from bagel.route.input_worker import STEP_REST_SECONDS, BagelInputWorker
@@ -336,6 +337,40 @@ def test_box_f_not_retapped_while_panel_opening(scene: Scene) -> None:
         scene.show(stamp, box)
         walker._press_f('box')
     assert scene.worker.tap_interact.call_count == 2
+
+
+def test_low_yield_skip_by_point_kind(scene: Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+    """开关打开时按点类型传出货上限；收集返回低出货后，「拾取剩余」不按 F。"""
+    walker = scene.walker
+    walker.routes = [BagelRoute('r', '测试', 's', points=[
+        BagelRoutePoint(0, 0, '测试/L', 'mechanical_safe'),
+        BagelRoutePoint(10, 0, '测试/L', 'box'),
+    ])]
+    walker.cursor = 0
+    assert walker._low_yield_max() is None
+    walker.skip_low_yield = True
+    assert walker._low_yield_max() == 3
+    walker.cursor = 1
+    assert walker._low_yield_max() is None
+
+    walker.cursor = 0
+    received: list[int | None] = []
+
+    def fake_store(ctx, **kwargs):
+        received.append(kwargs['low_yield_max'])
+        op = Mock()
+        op.last_screenshot = None
+        op.result_centers = ()
+        op.execute.return_value = OperationResult(True, BagelStoreSafe.STATUS_LOW_YIELD)
+        return op
+
+    fake_store.STATUS_LOW_YIELD = BagelStoreSafe.STATUS_LOW_YIELD
+    monkeypatch.setattr(route_walker, 'BagelStoreSafe', fake_store)
+    assert walker.collect().status == '已入箱'
+    assert received == [3]
+    presses = walker.pickup_presses
+    assert walker.pick_all_rest().status == '低出货，跳过全部拾取'
+    assert walker.pickup_presses == presses
 
 
 def test_pick_all_rest_skips_empty_and_finishes_early_when_cleared(

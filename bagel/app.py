@@ -632,6 +632,7 @@ class BagelApp(ZApplication):
                 turn_memory=self._turn_memory,
                 organize_backpack=True,
                 map_layers=self._map_layers,
+                skip_low_yield=self.config.skip_low_yield,
             )
         except ValueError as error:
             return self.round_fail(f'路线执行器初始化失败：{error}')

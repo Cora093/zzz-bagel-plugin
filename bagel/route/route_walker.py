@@ -32,7 +32,7 @@ from one_dragon.utils import cal_utils, cv2_utils, str_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 
-from ..defs import INTERACT_TAP_SECONDS, MAP_JANUS
+from ..defs import INTERACT_TAP_SECONDS, LOW_YIELD_SKIP_MAX, MAP_JANUS
 from ..diag import diag
 from ..operation.close_search import BagelCloseSearch
 from ..operation.container import INTERACT_KEY_THRESHOLD
@@ -505,6 +505,7 @@ class BagelRouteWalker(BagelOperation):
         turn_memory: TurnRatioMemory | None = None,
         organize_backpack: bool = False,
         map_layers: list[MapLocator] | None = None,
+        skip_low_yield: bool = False,
     ) -> None:
         """加载出生点清单并准备定位。
 
@@ -522,6 +523,7 @@ class BagelRouteWalker(BagelOperation):
                 正式应用传入 True，路线试跑默认 False。
             map_layers: 调用方已加载的只读地图层，多局共用；None 表示本执行器自己加载。
                 每层约 6 MiB，23 层合计约 135 MiB，逐局加载会让内存随局数上涨。
+            skip_low_yield: 是否按 `LOW_YIELD_SKIP_MAX` 跳过低出货容器；路线试跑默认关闭。
 
         Raises:
             ValueError: 出生点清单无法读取，或指定路线不存在、损坏、绑定的出生点未登记。
@@ -557,6 +559,7 @@ class BagelRouteWalker(BagelOperation):
         self.spawn_streak: int = 0
         """连续得出相同出生点结论的新截图次数。"""
         self.blueprint_priority: bool = blueprint_priority
+        self.skip_low_yield: bool = skip_low_yield
         self.locator: MultiMapLocator = MultiMapLocator(
             load_map_locators() if map_layers is None else map_layers,
         )
@@ -639,6 +642,8 @@ class BagelRouteWalker(BagelOperation):
         self._last_result_centers: tuple[Point, ...] = ()
         """最近一次入箱已定位的结果格心，用于跳过空箱全部拾取及轮询清空。"""
         self._pick_all_sent_at: float | None = None
+        self._low_yield_skipped: bool = False
+        """本容器按出货格数跳过了搬运；「拾取剩余」据此不按全部拾取。"""
         """本次「全部拾取」点按 F 的时刻（monotonic）；等待生效期间不为 None。"""
         self._last_pick_all_at: float | None = None
         """最近一次「全部拾取」点按 F 的时刻，供容器内整理空包复核使用。"""
@@ -1861,20 +1866,34 @@ class BagelRouteWalker(BagelOperation):
     @operation_node(name='收集入箱')
     def collect(self) -> OperationRoundResult:
         """逐件装入安全箱。"""
-        op = BagelStoreSafe(self.ctx, blueprint_priority=self.blueprint_priority, ledger=self.ledger)
+        op = BagelStoreSafe(
+            self.ctx, blueprint_priority=self.blueprint_priority, ledger=self.ledger,
+            low_yield_max=self._low_yield_max(),
+        )
         result = op.execute()
         self._adopt_screenshot(op)
         self._pick_all_sent_at = None
+        self._low_yield_skipped = result.success and result.status == BagelStoreSafe.STATUS_LOW_YIELD
         if result.success:
             self._last_result_centers = op.result_centers
             return self.round_success('已入箱')
         self._last_result_centers = ()
         return self._fail_after_survey(f'入箱失败：{result.status}')
 
+    def _low_yield_max(self) -> int | None:
+        """当前路线点的出货格数上限；开关关闭、路线末尾现场交互或类型不在规则表里时为 None。"""
+        point = self._current_point()
+        if not self.skip_low_yield or point is None:
+            return None
+        return LOW_YIELD_SKIP_MAX.get(point.kind)
+
     @node_from(from_name='收集入箱', status='已入箱')
     @operation_node(name='拾取剩余')
     def pick_all_rest(self) -> OperationRoundResult:
         """用新截图确认搜查面板有剩余物品且可拾取，点按 F 并轮询结果格清空。"""
+        if self._low_yield_skipped:
+            self._low_yield_skipped = False
+            return self.round_success('低出货，跳过全部拾取')
         now = time.monotonic()
         if self._pick_all_sent_at is not None:
             elapsed = now - self._pick_all_sent_at

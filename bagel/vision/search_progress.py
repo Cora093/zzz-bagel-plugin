@@ -67,6 +67,20 @@ class BagelSearchProgress:
         if not was_registered and self.registered:
             self.last_progress_time = elapsed
 
+    def output_count(self) -> int | None:
+        """出货格数：登记后出现过加载、揭示或物品迹象的格子数。
+
+        面板一打开总格数就定了。其余格子都已连续两帧判空才返回；还有格子没定下来时返回 None。
+        """
+        if not self.registered:
+            return None
+        if any(
+            index not in self.required and self._empty_frames[index] < 2
+            for index in range(len(self.states))
+        ):
+            return None
+        return len(self.required)
+
     def ready_items(self, marks: list[BagelSlotMark], elapsed: float) -> list[BagelSlotMark]:
         """两张新截图的类型和品质一致才确认；重复确认同一格不刷新计时。"""
         if not self.registered or self.frame_time == self._mark_frame_time:

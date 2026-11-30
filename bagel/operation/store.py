@@ -65,6 +65,7 @@ class BagelStoreSafe(BagelOperation):
 
     STATUS_EMPTY: str = '无可入箱物品'
     STATUS_DONE: str = '已装入安全箱'
+    STATUS_LOW_YIELD: str = '低出货跳过'
     # 保留物品搬运的前后台时序，不依赖公共拖拽默认值。
     FOREGROUND_DRAG_TIMING: DragTiming = DragTiming(
         press_wait=0.3, move_duration=0.3, release_wait=0.2,
@@ -105,6 +106,7 @@ class BagelStoreSafe(BagelOperation):
     def __init__(
         self, ctx: ZContext, blueprint_priority: bool = True,
         ledger: BagelSafeLedger | None = None,
+        low_yield_max: int | None = None,
     ) -> None:
         """按传入的优先级收集当前容器，不关闭面板，也不补做交互。
 
@@ -112,9 +114,13 @@ class BagelStoreSafe(BagelOperation):
             ctx: 运行上下文。
             blueprint_priority: 蓝图是否优先入箱。
             ledger: 本局安全箱物品账本；给定时顺带记录带出的物品，只用于统计日志。
+            low_yield_max: 出货格数上限；给定时，第一次拖拽前数出的出货格数不超过它，
+                就返回「低出货跳过」，不搬运。None 表示不按格数跳过。
         """
         super().__init__(ctx, op_name='贝果-装入安全箱', timeout_seconds=self.TOTAL_TIMEOUT_SECONDS)
         self.blueprint_priority: bool = blueprint_priority
+        self.low_yield_max: int | None = low_yield_max
+        """还没决定是否按格数跳过时为上限；数清格数或已经拖过一件后为 None。"""
         self.ledger: BagelSafeLedger | None = ledger
         self.moved: int = 0
         self.acted: bool = False
@@ -397,6 +403,9 @@ class BagelStoreSafe(BagelOperation):
         panel_result = self._check_search_panel()
         if panel_result is not None:
             return panel_result
+        low_yield = self._check_low_yield()
+        if low_yield is not None:
+            return low_yield
         screen = self.last_screenshot
         states = self._search_progress.states
         # 底部文字在揭示闪光结束前就可能变亮，所有候选还必须匹配有效角标。
@@ -473,8 +482,25 @@ class BagelStoreSafe(BagelOperation):
         )
         if self.ledger is not None:
             self.ledger.start_transfer(choice.dest_index, (choice.mark.item_type, choice.mark.quality))
+        # 已经开始搬运就搜完这个容器，不再按格数跳过。
+        self.low_yield_max = None
         self._drag_item(source, destination)
         return self.round_success('已拖拽一件', wait=self.AFTER_DRAG_WAIT)
+
+    def _check_low_yield(self) -> OperationRoundResult | None:
+        """出货格数不超过上限时结束收集；格数还没数清时照常收集，不为此等待。"""
+        if self.low_yield_max is None:
+            return None
+        count = self._search_progress.output_count()
+        if count is None:
+            return None
+        limit = self.low_yield_max
+        self.low_yield_max = None
+        if count > limit:
+            log.info('贝果低出货判断：出货 %s 格，多于 %s 格，照常搜查', count, limit)
+            return None
+        log.info('贝果低出货判断：出货 %s 格，不超过 %s 格，跳过本容器', count, limit)
+        return self.round_success(self.STATUS_LOW_YIELD)
 
     def _recheck_source(self, source_index: int, expected_type: str) -> OperationRoundResult | None:
         """亮度和角标达标后延迟 0.1 秒，复核仍可处理才发送拖拽。
