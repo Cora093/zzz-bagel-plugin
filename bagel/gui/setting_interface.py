@@ -61,6 +61,8 @@ from .setting_widgets import (
     ChoiceSegment,
     CleanStepCard,
     CountSpinBox,
+    QualityComboBox,
+    QualityHintLabel,
     SaleModeSelector,
     SaleScopePreview,
     SettingSwitch,
@@ -523,7 +525,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.blacklist_boxes: dict[str, ComboBox] = {}
         for index, name in enumerate(STORE_BLACKLIST_TYPES):
             row, column = divmod(index, 2)
-            box = ComboBox(card)
+            box = QualityComboBox(card)
             for text, quality in _BLACKLIST_OPTIONS:
                 box.addItem(text, userData=quality)
             box.setAccessibleName(f'入箱黑名单-{name}')
@@ -684,7 +686,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             'QLabel#blueprintKeepHint { color: #a6dfbe; background: #29322e; border: 1px solid #455a4d; border-radius: 5px; padding: 10px 12px; }',
         )
         column.addWidget(keep_hint)
-        label = CaptionLabel('同时保留全部 Z 品质，以及装备、战术道具和门禁卡。', widget)
+        label = QualityHintLabel('同时保留全部 ', 'Z', ' 品质，以及装备、战术道具和门禁卡。', widget)
         label.setWordWrap(True)
         column.addWidget(label)
         return widget

@@ -5,23 +5,36 @@ from __future__ import annotations
 from one_dragon_qt.widgets.adapter_init_mixin import AdapterInitMixin
 from one_dragon_qt.widgets.multi_selection_combo_box import MultiSelectionComboBox
 from PySide6 import QtCore
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QWheelEvent
+from PySide6.QtCore import (
+    QEvent,
+    QModelIndex,
+    QObject,
+    QPersistentModelIndex,
+    QRect,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QColor, QFont, QPainter, QPaintEvent, QWheelEvent
 from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QSizePolicy,
+    QStyle,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
+    ComboBox,
     FlowLayout,
     FluentIcon,
     FluentStyleSheet,
     IndicatorPosition,
+    RoundMenu,
     SegmentedWidget,
     SimpleCardWidget,
     SpinBox,
@@ -29,8 +42,14 @@ from qfluentwidgets import (
     SwitchButton,
     TransparentPushButton,
     TransparentToolButton,
+    isDarkTheme,
+    qconfig,
     setCustomStyleSheet,
     setFont,
+)
+from qfluentwidgets.components.widgets.menu import (
+    CheckIndicatorMenuItemDelegate,
+    IndicatorMenuItemDelegate,
 )
 
 from ..config import (
@@ -44,6 +63,154 @@ from ..defs import (
     CLEAN_QUALITIES,
     CLEAN_TYPES,
 )
+
+QUALITY_COLORS: dict[str, tuple[tuple[str, str, str], tuple[str, str, str]]] = {
+    'C': (('#404650', '#edf0f4', '#bcc3cd'), ('#e0e4eb', '#353b44', '#656e7b')),
+    'B': (('#145b87', '#e8f3fc', '#8db9d9'), ('#a6d9ff', '#203a4d', '#4b85ab')),
+    'A': (('#6939a0', '#f1eafb', '#b99bd9'), ('#dbc0ff', '#3a2c4e', '#8e6bb7')),
+    'S': (('#795200', '#fff3d6', '#d8b366'), ('#ffda82', '#473a20', '#a88b49')),
+    'Z': (('#a32849', '#ffe9ef', '#dd97aa'), ('#ffb3c6', '#4b2935', '#b56d84')),
+}
+"""品质配色：亮色、暗色主题各一组，依次为文字、底色和边框。品质仍靠字母识别，不只靠颜色。"""
+
+
+def quality_text_color(quality: str) -> str:
+    """当前主题下的品质文字色。"""
+    return QUALITY_COLORS[quality][isDarkTheme()][0]
+
+
+def _draw_quality_text(painter: QPainter, rect: QRect, text: str) -> None:
+    """左对齐绘制一行文字；开头的品质字母加粗并用品质色，其余沿用画笔颜色。"""
+    flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+    if text[:1] in QUALITY_COLORS:
+        painter.save()
+        font = QFont(painter.font())
+        font.setWeight(QFont.Weight.Bold)
+        painter.setFont(font)
+        painter.setPen(QColor(quality_text_color(text[0])))
+        painter.drawText(rect, flags, text[0])
+        used = painter.fontMetrics().horizontalAdvance(text[0])
+        painter.restore()
+        rect = rect.adjusted(used, 0, 0, 0)
+        text = text[1:]
+    painter.drawText(rect, flags, text)
+
+
+class _QualityTextDelegate:
+    """菜单项代理的混入：以品质字母开头的项，底色和勾选标记照旧，文字改为自行着色绘制。"""
+
+    def initStyleOption(
+        self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex,
+    ) -> None:
+        """让样式层不画这类项的文字。"""
+        super().initStyleOption(option, index)
+        if option.text[:1] in QUALITY_COLORS:
+            option.text = ''
+
+    def paint(
+        self, painter: QPainter, option: QStyleOptionViewItem,
+        index: QModelIndex | QPersistentModelIndex,
+    ) -> None:
+        """先按原代理绘制，再补画着色文字。"""
+        super().paint(painter, option, index)
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or '')
+        if text[:1] not in QUALITY_COLORS:
+            return
+        item = QStyleOptionViewItem(option)
+        super().initStyleOption(item, index)
+        style = item.widget.style()
+        rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, item, item.widget)
+        margin = style.pixelMetric(QStyle.PixelMetric.PM_FocusFrameHMargin, item, item.widget) + 1
+        painter.save()
+        painter.setFont(item.font)
+        painter.setPen(QColor('white' if isDarkTheme() else 'black'))
+        _draw_quality_text(painter, rect.adjusted(margin, 0, -margin, 0), text)
+        painter.restore()
+
+
+class _QualityComboDelegate(_QualityTextDelegate, IndicatorMenuItemDelegate):
+    """单选下拉菜单项。"""
+
+
+class _QualityCheckDelegate(_QualityTextDelegate, CheckIndicatorMenuItemDelegate):
+    """多选下拉菜单项。"""
+
+
+class QualityComboBox(ComboBox):
+    """单选下拉框：当前值和菜单项开头的品质字母按品质着色。"""
+
+    def __init__(self, parent: QWidget) -> None:
+        """隐藏样式层文字，由 paintEvent 绘制。"""
+        super().__init__(parent)
+        qss = 'ComboBox, ComboBox:hover, ComboBox:pressed, ComboBox:disabled { color: transparent; }'
+        setCustomStyleSheet(self, qss, qss)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        """背景和箭头沿用 Fluent，文字按原有内边距和状态透明度绘制。"""
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        if not self.isEnabled():
+            painter.setOpacity(0.36)
+        elif self.isPressed:
+            painter.setOpacity(0.63)
+        painter.setPen(QColor('white' if isDarkTheme() else 'black'))
+        painter.setFont(self.font())
+        # 左侧为 11px 内边距加 1px 边框，右侧 31px 留给下拉箭头。
+        _draw_quality_text(painter, self.rect().adjusted(12, 0, -31, -1), self.text())
+
+    def _createComboMenu(self) -> RoundMenu:
+        """菜单沿用 Fluent，只换成着色代理。"""
+        menu = super()._createComboMenu()
+        menu.view.setItemDelegate(_QualityComboDelegate(menu.view))
+        return menu
+
+
+class QualityMultiSelectionComboBox(MultiSelectionComboBox):
+    """品质多选框：菜单字母按品质着色，已选标签用与出售范围预览相同的配色。"""
+
+    def _show_dropdown_menu(self) -> None:
+        """框架弹出菜单后换上着色代理。"""
+        super()._show_dropdown_menu()
+        self._menu.view.setItemDelegate(_QualityCheckDelegate(self._menu.view))
+
+    def _update_tags(self) -> None:
+        """框架重建标签后逐个上色。"""
+        super()._update_tags()
+        for item, tag in zip(self._selected_items, self._dropdown_btn._tags, strict=True):
+            light, dark = QUALITY_COLORS[item.value]
+            # 框架样式用两级类型选择器，这里须用 ID 选择器才能盖过。
+            styles = [
+                f'#fluentTag, #fluentTag:hover {{ background-color: {background}; border: 1px solid {border}; border-radius: 4px; }}'
+                for _, background, border in (light, dark)
+            ]
+            setCustomStyleSheet(tag, styles[0], styles[1])
+            tag._text_label.setTextColor(light[0], dark[0])
+            setFont(tag._text_label, 14, QFont.Weight.Bold)
+
+
+class QualityHintLabel(CaptionLabel):
+    """说明文字中的单个品质字母按品质着色，随主题切换。"""
+
+    def __init__(self, before: str, quality: str, after: str, parent: QWidget) -> None:
+        """
+        Args:
+            before: 字母前的文字。
+            quality: 品质字母。
+            after: 字母后的文字。
+        """
+        super().__init__(parent)
+        self._parts: tuple[str, str, str] = (before, quality, after)
+        self._refresh()
+        qconfig.themeChanged.connect(self._refresh)
+
+    def _refresh(self) -> None:
+        """按当前主题重新生成富文本。"""
+        before, quality, after = self._parts
+        self.setText(
+            f'{before}<span style="color: {quality_text_color(quality)}; font-weight: 700;">'
+            f'{quality}</span>{after}'
+        )
 
 
 class CountSpinBox(SpinBox, AdapterInitMixin):
@@ -244,7 +411,7 @@ class CleanStepCard(SimpleCardWidget):
         self.types_box: MultiSelectionComboBox = MultiSelectionComboBox(
             fixed_width=160, parent=self
         )
-        self.qualities_box: MultiSelectionComboBox = MultiSelectionComboBox(
+        self.qualities_box: QualityMultiSelectionComboBox = QualityMultiSelectionComboBox(
             fixed_width=120, parent=self
         )
         self.types_box.set_items([item.value for item in BagelCleanType])
@@ -342,14 +509,6 @@ def tag_row(values: tuple[str, ...], parent: QWidget) -> QWidget:
     flow.setContentsMargins(0, 0, 0, 0)
     flow.setHorizontalSpacing(6)
     flow.setVerticalSpacing(6)
-    # 每组依次为文字、底色和边框；品质名称仍靠字母识别，不只靠颜色。
-    quality_colors = {
-        'C': (('#404650', '#edf0f4', '#bcc3cd'), ('#e0e4eb', '#353b44', '#656e7b')),
-        'B': (('#145b87', '#e8f3fc', '#8db9d9'), ('#a6d9ff', '#203a4d', '#4b85ab')),
-        'A': (('#6939a0', '#f1eafb', '#b99bd9'), ('#dbc0ff', '#3a2c4e', '#8e6bb7')),
-        'S': (('#795200', '#fff3d6', '#d8b366'), ('#ffda82', '#473a20', '#a88b49')),
-        'Z': (('#a32849', '#ffe9ef', '#dd97aa'), ('#ffb3c6', '#4b2935', '#b56d84')),
-    }
     for value in values:
         label = QLabel(value, widget)
         label.setObjectName('scopeTag')
@@ -363,7 +522,7 @@ def tag_row(values: tuple[str, ...], parent: QWidget) -> QWidget:
         )
         if is_quality:
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        light, dark = quality_colors.get(
+        light, dark = QUALITY_COLORS.get(
             value,
             (('#3d3d3d', '#ffffff', '#dfe2e7'), ('#d8d9dd', '#303136', '#484950')),
         )
