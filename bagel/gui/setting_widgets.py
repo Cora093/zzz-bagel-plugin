@@ -11,12 +11,14 @@ from PySide6.QtCore import (
     QObject,
     QPersistentModelIndex,
     QRect,
+    QRectF,
     Qt,
     QTimer,
     Signal,
 )
 from PySide6.QtGui import QColor, QFont, QPainter, QPaintEvent, QWheelEvent
 from PySide6.QtWidgets import (
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -33,6 +35,7 @@ from qfluentwidgets import (
     FlowLayout,
     FluentIcon,
     FluentStyleSheet,
+    IconWidget,
     IndicatorPosition,
     RoundMenu,
     SegmentedWidget,
@@ -47,6 +50,7 @@ from qfluentwidgets import (
     setCustomStyleSheet,
     setFont,
 )
+from qfluentwidgets.components.widgets.card_widget import CardSeparator
 from qfluentwidgets.components.widgets.menu import (
     CheckIndicatorMenuItemDelegate,
     IndicatorMenuItemDelegate,
@@ -74,30 +78,31 @@ QUALITY_COLORS: dict[str, tuple[tuple[str, str, str], tuple[str, str, str]]] = {
 """品质配色：亮色、暗色主题各一组，依次为文字、底色和边框。品质仍靠字母识别，不只靠颜色。"""
 
 
-def quality_text_color(quality: str) -> str:
-    """当前主题下的品质文字色。"""
-    return QUALITY_COLORS[quality][isDarkTheme()][0]
-
-
 def _draw_quality_text(painter: QPainter, rect: QRect, text: str) -> None:
-    """左对齐绘制一行文字；开头的品质字母加粗并用品质色，其余沿用画笔颜色。"""
+    """左对齐绘制一行文字；开头的品质字母画成与出售范围标签同配色的色块。"""
     flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
     if text[:1] in QUALITY_COLORS:
+        color, background, border = QUALITY_COLORS[text[0]][isDarkTheme()]
+        chip = QRect(rect.x(), rect.center().y() - 10, 26, 22)
         painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor(border))
+        painter.setBrush(QColor(background))
+        # 偏移半个像素，让 1px 边框落在整像素上。
+        painter.drawRoundedRect(QRectF(chip).adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
         font = QFont(painter.font())
         font.setWeight(QFont.Weight.Bold)
         painter.setFont(font)
-        painter.setPen(QColor(quality_text_color(text[0])))
-        painter.drawText(rect, flags, text[0])
-        used = painter.fontMetrics().horizontalAdvance(text[0])
+        painter.setPen(QColor(color))
+        painter.drawText(chip, Qt.AlignmentFlag.AlignCenter, text[0])
         painter.restore()
-        rect = rect.adjusted(used, 0, 0, 0)
-        text = text[1:]
+        rect = rect.adjusted(chip.width() + 6, 0, 0, 0)
+        text = text[1:].lstrip()
     painter.drawText(rect, flags, text)
 
 
 class _QualityTextDelegate:
-    """菜单项代理的混入：以品质字母开头的项，底色和勾选标记照旧，文字改为自行着色绘制。"""
+    """菜单项代理的混入：以品质字母开头的项，底色和勾选标记照旧，文字改为带品质色块绘制。"""
 
     def initStyleOption(
         self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex,
@@ -111,7 +116,7 @@ class _QualityTextDelegate:
         self, painter: QPainter, option: QStyleOptionViewItem,
         index: QModelIndex | QPersistentModelIndex,
     ) -> None:
-        """先按原代理绘制，再补画着色文字。"""
+        """先按原代理绘制，再补画色块和文字。"""
         super().paint(painter, option, index)
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or '')
         if text[:1] not in QUALITY_COLORS:
@@ -137,11 +142,12 @@ class _QualityCheckDelegate(_QualityTextDelegate, CheckIndicatorMenuItemDelegate
 
 
 class QualityComboBox(ComboBox):
-    """单选下拉框：当前值和菜单项开头的品质字母按品质着色。"""
+    """单选下拉框：当前值和菜单项开头的品质字母显示为品质色块。"""
 
     def __init__(self, parent: QWidget) -> None:
-        """隐藏样式层文字，由 paintEvent 绘制。"""
+        """隐藏样式层文字，由 paintEvent 绘制；固定宽度给色块留出位置。"""
         super().__init__(parent)
+        self.setFixedWidth(130)
         qss = 'ComboBox, ComboBox:hover, ComboBox:pressed, ComboBox:disabled { color: transparent; }'
         setCustomStyleSheet(self, qss, qss)
 
@@ -167,7 +173,7 @@ class QualityComboBox(ComboBox):
 
 
 class QualityMultiSelectionComboBox(MultiSelectionComboBox):
-    """品质多选框：菜单字母按品质着色，已选标签用与出售范围预览相同的配色。"""
+    """品质多选框：菜单项和已选标签用与出售范围预览相同的品质配色。"""
 
     def _show_dropdown_menu(self) -> None:
         """框架弹出菜单后换上着色代理。"""
@@ -207,9 +213,9 @@ class QualityHintLabel(CaptionLabel):
     def _refresh(self) -> None:
         """按当前主题重新生成富文本。"""
         before, quality, after = self._parts
+        color = QUALITY_COLORS[quality][isDarkTheme()][0]
         self.setText(
-            f'{before}<span style="color: {quality_text_color(quality)}; font-weight: 700;">'
-            f'{quality}</span>{after}'
+            f'{before}<span style="color: {color}; font-weight: 700;">{quality}</span>{after}'
         )
 
 
@@ -502,37 +508,80 @@ def scope_groups(steps: list[BagelCleanStep]) -> list[BagelCleanStep]:
     ]
 
 
+def value_tag(value: str, parent: QWidget) -> QLabel:
+    """单个标签；品质使用粗体字母和对应底色，兼容明暗主题。"""
+    label = QLabel(value, parent)
+    label.setObjectName('scopeTag')
+    label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+    FluentStyleSheet.LABEL.apply(label)
+    is_quality = value in CLEAN_QUALITIES
+    setFont(
+        label,
+        14 if is_quality else 12,
+        QFont.Weight.Bold if is_quality else QFont.Weight.Normal,
+    )
+    if is_quality:
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    light, dark = QUALITY_COLORS.get(
+        value,
+        (('#3d3d3d', '#ffffff', '#dfe2e7'), ('#d8d9dd', '#303136', '#484950')),
+    )
+    styles = [
+        f'QLabel#scopeTag {{ color: {text}; background: {background}; border: 1px solid {border}; border-radius: 4px; padding: 3px 10px; }}'
+        for text, background, border in (light, dark)
+    ]
+    setCustomStyleSheet(label, styles[0], styles[1])
+    return label
+
+
 def tag_row(values: tuple[str, ...], parent: QWidget) -> QWidget:
-    """显示可换行标签；品质使用粗体字母和对应底色，兼容明暗主题。"""
+    """显示一组可换行标签。"""
     widget = QWidget(parent)
     flow = FlowLayout(widget)
     flow.setContentsMargins(0, 0, 0, 0)
     flow.setHorizontalSpacing(6)
     flow.setVerticalSpacing(6)
     for value in values:
-        label = QLabel(value, widget)
-        label.setObjectName('scopeTag')
-        label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        FluentStyleSheet.LABEL.apply(label)
-        is_quality = value in CLEAN_QUALITIES
-        setFont(
-            label,
-            14 if is_quality else 12,
-            QFont.Weight.Bold if is_quality else QFont.Weight.Normal,
-        )
-        if is_quality:
-            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        light, dark = QUALITY_COLORS.get(
-            value,
-            (('#3d3d3d', '#ffffff', '#dfe2e7'), ('#d8d9dd', '#303136', '#484950')),
-        )
-        styles = [
-            f'QLabel#scopeTag {{ color: {text}; background: {background}; border: 1px solid {border}; border-radius: 4px; padding: 3px 10px; }}'
-            for text, background, border in (light, dark)
-        ]
-        setCustomStyleSheet(label, styles[0], styles[1])
-        flow.addWidget(label)
+        flow.addWidget(value_tag(value, widget))
     return widget
+
+
+def section_card(
+    icon: FluentIcon, title: str, parent: QWidget,
+) -> tuple[SimpleCardWidget, QHBoxLayout, QFrame, QVBoxLayout]:
+    """设置页分区卡片：图标标题栏、分隔线和缩进的内容区。
+
+    Returns:
+        卡片、标题栏布局（可追加开关）、内容区和内容区布局。
+    """
+    card = SimpleCardWidget(parent)
+    card.setBorderRadius(8)
+    layout = QVBoxLayout(card)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    header = QHBoxLayout()
+    header.setContentsMargins(20, 17, 22, 17)
+    header.setSpacing(12)
+    icon_widget = IconWidget(icon, card)
+    icon_widget.setFixedSize(24, 24)
+    header.addWidget(icon_widget)
+    header.addWidget(StrongBodyLabel(title, card), 1)
+    layout.addLayout(header)
+    layout.addWidget(CardSeparator(card))
+    body = QFrame(card)
+    body.setObjectName('sectionBody')
+    body.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+    FluentStyleSheet.CARD_WIDGET.apply(body)
+    setCustomStyleSheet(
+        body,
+        'QFrame#sectionBody { background: #fafbfc; border: none; border-bottom-left-radius: 8px; border-bottom-right-radius: 8px; }',
+        'QFrame#sectionBody { background: #25262a; border: none; border-bottom-left-radius: 8px; border-bottom-right-radius: 8px; }',
+    )
+    body_layout = QVBoxLayout(body)
+    body_layout.setContentsMargins(60, 20, 22, 22)
+    body_layout.setSpacing(14)
+    layout.addWidget(body)
+    return card, header, body, body_layout
 
 
 class SaleScopePreview(SimpleCardWidget):

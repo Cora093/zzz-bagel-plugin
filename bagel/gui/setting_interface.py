@@ -26,7 +26,6 @@ from qfluentwidgets import (
     ComboBox,
     FluentIcon,
     FluentStyleSheet,
-    IconWidget,
     MessageBox,
     MessageBoxBase,
     PushButton,
@@ -66,7 +65,9 @@ from .setting_widgets import (
     SaleModeSelector,
     SaleScopePreview,
     SettingSwitch,
+    section_card,
     tag_row,
+    value_tag,
 )
 
 if TYPE_CHECKING:
@@ -505,35 +506,34 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self._refresh_keycard_status()
 
     def _make_store_blacklist_card(self, parent: QWidget) -> QWidget:
-        """入箱黑名单：每种类型选一个品质上限，两列排布。"""
-        card = SimpleCardWidget(parent)
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(10)
-        layout.addWidget(StrongBodyLabel('入箱黑名单', card))
+        """入箱黑名单：样式与自动出售一致，每种类型选一个品质上限，两组并排。"""
+        card, _header, body, layout = section_card(FluentIcon.FILTER, '入箱黑名单', parent)
         hint = CaptionLabel(
             '名单内的物品不拖进安全箱，搜完随「全部拾取」进背包。'
             '安全箱留出的空位，地面拾取和全部拾取的高价值物品会自动放进去。',
-            card,
+            body,
         )
         hint.setWordWrap(True)
         layout.addWidget(hint)
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(16)
-        grid.setVerticalSpacing(10)
-        grid.setColumnStretch(4, 1)
+        table = QGridLayout()
+        table.setHorizontalSpacing(16)
+        table.setVerticalSpacing(12)
+        for column in (0, 2):
+            table.addWidget(CaptionLabel('物品类型', body), 0, column)
+            table.addWidget(CaptionLabel('品质上限', body), 0, column + 1)
+            table.setColumnStretch(column + 1, 1)
         self.blacklist_boxes: dict[str, ComboBox] = {}
         for index, name in enumerate(STORE_BLACKLIST_TYPES):
-            row, column = divmod(index, 2)
-            box = QualityComboBox(card)
+            row, group = divmod(index, 2)
+            box = QualityComboBox(body)
             for text, quality in _BLACKLIST_OPTIONS:
                 box.addItem(text, userData=quality)
             box.setAccessibleName(f'入箱黑名单-{name}')
             box.currentIndexChanged.connect(self._on_blacklist_changed)
-            grid.addWidget(BodyLabel(name, card), row, column * 2)
-            grid.addWidget(box, row, column * 2 + 1)
+            table.addWidget(value_tag(name, body), row + 1, group * 2, Qt.AlignmentFlag.AlignLeft)
+            table.addWidget(box, row + 1, group * 2 + 1, Qt.AlignmentFlag.AlignLeft)
             self.blacklist_boxes[name] = box
-        layout.addLayout(grid)
+        layout.addLayout(table)
         return card
 
     def _fill_blacklist_boxes(self) -> None:
@@ -587,35 +587,11 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
 
     def _make_sale_group(self, parent: QWidget) -> QWidget:
         """自动出售父卡片包含间隔、范围和步骤；关闭时收起。"""
-        card = SimpleCardWidget(parent)
-        card.setBorderRadius(8)
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        header = QHBoxLayout()
-        header.setContentsMargins(20, 17, 22, 17)
-        header.setSpacing(12)
-        icon = IconWidget(FluentIcon.TAG, card)
-        icon.setFixedSize(24, 24)
-        header.addWidget(icon)
-        header.addWidget(StrongBodyLabel('自动出售', card), 1)
+        self.sale_children: QFrame
+        card, header, self.sale_children, children = section_card(FluentIcon.TAG, '自动出售', parent)
         self.auto_clean_switch: AutoSaleSwitch = AutoSaleSwitch(card)
         self.auto_clean_switch.state_changed.connect(self._refresh_clean_options)
         header.addWidget(self.auto_clean_switch)
-        layout.addLayout(header)
-        layout.addWidget(CardSeparator(card))
-        self.sale_children: QFrame = QFrame(card)
-        self.sale_children.setObjectName('saleChildren')
-        self.sale_children.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        FluentStyleSheet.CARD_WIDGET.apply(self.sale_children)
-        setCustomStyleSheet(
-            self.sale_children,
-            'QFrame#saleChildren { background: #fafbfc; border: none; border-bottom-left-radius: 8px; border-bottom-right-radius: 8px; }',
-            'QFrame#saleChildren { background: #25262a; border: none; border-bottom-left-radius: 8px; border-bottom-right-radius: 8px; }',
-        )
-        children = QVBoxLayout(self.sale_children)
-        children.setContentsMargins(60, 20, 22, 22)
-        children.setSpacing(14)
         interval = QHBoxLayout()
         interval.setSpacing(8)
         self.sell_interval: CountSpinBox = CountSpinBox(1, 999, self.sale_children)
@@ -649,10 +625,9 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         children.addWidget(self.default_scope)
         self.custom_scope: QWidget = self._make_custom_scope(self.sale_children)
         children.addWidget(self.custom_scope)
-        layout.addWidget(self.sale_children)
         self.sale_disabled: CaptionLabel = CaptionLabel('只入仓，不出售。', card)
         self.sale_disabled.setContentsMargins(60, 13, 22, 15)
-        layout.addWidget(self.sale_disabled)
+        card.layout().addWidget(self.sale_disabled)
         return card
 
     def _make_default_scope(self, parent: QWidget) -> QWidget:
