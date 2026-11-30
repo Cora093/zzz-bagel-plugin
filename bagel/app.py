@@ -632,6 +632,7 @@ class BagelApp(ZApplication):
                 turn_memory=self._turn_memory,
                 organize_backpack=True,
                 map_layers=self._map_layers,
+                store_blacklist=self.config.store_blacklist,
             )
         except ValueError as error:
             return self.round_fail(f'路线执行器初始化失败：{error}')
@@ -720,6 +721,7 @@ class BagelApp(ZApplication):
         else:
             organized = BagelOrganizeBackpack(
                 self.ctx, blueprint_priority=self.config.blueprint_priority, ledger=self._round_ledger,
+                store_blacklist=self.config.store_blacklist,
             ).execute()
             if not organized.success:
                 log.warning('贝果整理背包未完成：%s；照常退出', organized.status)

@@ -425,6 +425,37 @@ def test_organize_in_panel_last_container_and_followup_pickup(
     assert defeat.is_fail and defeat.status == BagelOperation.STATUS_DEFEATED
 
 
+def test_organize_in_panel_after_ground_pickup(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """后面还有容器时，只有地面拾取过才就地整理；全部拾取不触发。"""
+    walker = scene.walker
+    walker.organize_backpack = True
+    walker.routes = [BagelRoute('r', '测试', 's', points=[
+        BagelRoutePoint(0, 0, '测试/L', 'box'),
+        BagelRoutePoint(10, 0, '测试/L', 'box'),
+    ])]
+    walker.cursor = 0
+    calls: list[dict[str, object]] = []
+
+    def fake_op(ctx, **kwargs):
+        calls.append(kwargs)
+        op = Mock()
+        op.last_screenshot = None
+        op.execute.return_value = OperationResult(True, BagelOrganizeBackpack.STATUS_DONE)
+        return op
+
+    monkeypatch.setattr(route_walker, 'BagelOrganizeBackpack', fake_op)
+
+    walker.pickup_presses = 1
+    assert walker.organize_in_panel().status == '无需容器内整理'
+
+    walker._tap_pickup('纳米纤维')
+    assert walker.organize_in_panel().status == '容器内背包整理完成'
+    assert len(calls) == 1
+    assert not walker.has_unorganized_ground_pickup
+
+
 def test_organize_backpack_in_search_panel_and_empty_recheck(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

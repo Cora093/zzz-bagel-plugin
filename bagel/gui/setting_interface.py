@@ -52,6 +52,7 @@ from ..defs import (
     MODE_DEFAULT_MAPS,
     MODE_DIFFICULTIES,
     MODE_KEYCARD,
+    STORE_BLACKLIST_TYPES,
 )
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
 from ..vision.template import template_exists
@@ -71,6 +72,17 @@ if TYPE_CHECKING:
 
     from ..config import BagelConfig
     from ..route.route_model import BagelKeycardRoom
+
+
+_BLACKLIST_OPTIONS: tuple[tuple[str, str | None], ...] = (
+    ('不限制', None),
+    ('C', 'C'),
+    ('B 及以下', 'B'),
+    ('A 及以下', 'A'),
+    ('S 及以下', 'S'),
+    ('全部', 'Z'),
+)
+"""入箱黑名单下拉项：显示文字与保存的品质上限，None 表示该类型不进黑名单。"""
 
 
 class _UsageDialog(MessageBoxBase):
@@ -234,6 +246,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         )
         self.blueprint_priority.setFixedHeight(88)
         layout.addWidget(self.blueprint_priority)
+        layout.addWidget(self._make_store_blacklist_card(widget))
         layout.addWidget(self._make_sale_group(widget))
         layout.addStretch(1)
         self._refresh_clean_options()
@@ -488,6 +501,63 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         if isinstance(room_id, str):
             self.config.keycard_room = room_id
         self._refresh_keycard_status()
+
+    def _make_store_blacklist_card(self, parent: QWidget) -> QWidget:
+        """入箱黑名单：每种类型选一个品质上限，两列排布。"""
+        card = SimpleCardWidget(parent)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(10)
+        layout.addWidget(StrongBodyLabel('入箱黑名单', card))
+        hint = CaptionLabel(
+            '名单内的物品不拖进安全箱，搜完随「全部拾取」进背包。'
+            '安全箱留出的空位，地面拾取和全部拾取的高价值物品会自动放进去。',
+            card,
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(4, 1)
+        self.blacklist_boxes: dict[str, ComboBox] = {}
+        for index, name in enumerate(STORE_BLACKLIST_TYPES):
+            row, column = divmod(index, 2)
+            box = ComboBox(card)
+            for text, quality in _BLACKLIST_OPTIONS:
+                box.addItem(text, userData=quality)
+            box.setAccessibleName(f'入箱黑名单-{name}')
+            box.currentIndexChanged.connect(self._on_blacklist_changed)
+            grid.addWidget(BodyLabel(name, card), row, column * 2)
+            grid.addWidget(box, row, column * 2 + 1)
+            self.blacklist_boxes[name] = box
+        layout.addLayout(grid)
+        return card
+
+    def _fill_blacklist_boxes(self) -> None:
+        """按配置选中各类型的品质上限，不触发保存。"""
+        if self.config is None:
+            return
+        blacklist = self.config.store_blacklist
+        if type(blacklist) is not dict:
+            blacklist = {}
+        values = [quality for _, quality in _BLACKLIST_OPTIONS]
+        for name, box in self.blacklist_boxes.items():
+            quality = blacklist.get(name)
+            with QtCore.QSignalBlocker(box):
+                # 手改配置写进名单外的品质时按「不限制」显示，启动校验会拦下。
+                box.setCurrentIndex(values.index(quality) if quality in values else 0)
+
+    def _on_blacklist_changed(self, _index: int) -> None:
+        """任一类型改动后整份保存。"""
+        if not self._config_loaded or self.config is None:
+            return
+        blacklist: dict[str, str] = {}
+        for name, box in self.blacklist_boxes.items():
+            quality = box.currentData()
+            if isinstance(quality, str):
+                blacklist[name] = quality
+        self.config.store_blacklist = blacklist
 
     def _make_end_conditions(self, parent: QWidget) -> QWidget:
         """两个计数输入组成一句话。"""
@@ -815,6 +885,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             # 开房卡存了一张没有房间的地图（手改配置）：改到第一张有房间的地图。
             log.warning('贝果设置：开房卡没有%s的房间，已改到 %s', previous, self.config.map_name)
         self._fill_room_box()
+        self._fill_blacklist_boxes()
         self._refresh_target()
         for control, field in (
             (self.success_count, 'max_success_rounds'),

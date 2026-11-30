@@ -10,6 +10,7 @@ from bagel.vision.item_vision import (
     ITEM_TYPE_MATERIAL,
     BagelSlotMark,
     plan_store_moves,
+    store_blocked,
 )
 
 _BACKPACK_Y: int = 0
@@ -71,3 +72,13 @@ def test_swaps_first_then_fills_from_back() -> None:
         {},
     )
     assert steps == [(ACTION_SWAP, 3, 0), (ACTION_FILL, 5, 1), (ACTION_FILL, 0, 2)]
+
+
+def test_store_blocked_by_quality_ceiling() -> None:
+    """黑名单只拦该类型品质不高于上限的；未知品质和名单外类型不拦。"""
+    blacklist = {ITEM_TYPE_MATERIAL: 'A'}
+    assert store_blocked(slot(0, 'A'), blacklist)
+    assert store_blocked(slot(0, 'C'), blacklist)
+    assert not store_blocked(slot(0, 'S'), blacklist)
+    assert not store_blocked(slot(0, '?'), blacklist)
+    assert not store_blocked(slot(0, 'C', item_type='装备'), blacklist)

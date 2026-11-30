@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Mapping
 from math import atan2, cos, degrees, hypot, radians, sin
 from typing import TYPE_CHECKING
 
@@ -505,6 +506,7 @@ class BagelRouteWalker(BagelOperation):
         turn_memory: TurnRatioMemory | None = None,
         organize_backpack: bool = False,
         map_layers: list[MapLocator] | None = None,
+        store_blacklist: Mapping[str, str] | None = None,
     ) -> None:
         """加载出生点清单并准备定位。
 
@@ -518,10 +520,11 @@ class BagelRouteWalker(BagelOperation):
                 去这个房间的「入口段 + 房间段」。None 表示跑刀。试跑时忽略。
             turn_memory: 同一次应用运行内的跨局转向校准记忆；本局从它的值起步，
                 局末由 remember_turn_ratio 记回。None 表示从 1.0 起步、局末不记。
-            organize_backpack: 是否允许在路线最后一个容器的搜查面板内就地整理背包；
+            organize_backpack: 是否允许在容器的搜查面板内就地整理背包；
                 正式应用传入 True，路线试跑默认 False。
             map_layers: 调用方已加载的只读地图层，多局共用；None 表示本执行器自己加载。
                 每层约 6 MiB，23 层合计约 135 MiB，逐局加载会让内存随局数上涨。
+            store_blacklist: 入箱黑名单（类型 -> 品质上限），开箱入箱与整理背包共用。
 
         Raises:
             ValueError: 出生点清单无法读取，或指定路线不存在、损坏、绑定的出生点未登记。
@@ -557,6 +560,7 @@ class BagelRouteWalker(BagelOperation):
         self.spawn_streak: int = 0
         """连续得出相同出生点结论的新截图次数。"""
         self.blueprint_priority: bool = blueprint_priority
+        self.store_blacklist: Mapping[str, str] = store_blacklist or {}
         self.locator: MultiMapLocator = MultiMapLocator(
             load_map_locators() if map_layers is None else map_layers,
         )
@@ -632,10 +636,14 @@ class BagelRouteWalker(BagelOperation):
         self.pickup_presses: int = 0
         """本局为地面拾取物和容器「全部拾取」点按 F 的总次数。
         大于 ``organized_at_presses`` 时背包里可能有未整理的新物品。"""
+        self.ground_pickup_presses: int = 0
+        """本局为地面拾取物点按 F 的次数，是 ``pickup_presses`` 的一部分。"""
         self.organize_backpack: bool = organize_backpack
-        """是否允许在最后一个容器的搜查面板内就地整理背包。"""
+        """是否允许在容器的搜查面板内就地整理背包。"""
         self.organized_at_presses: int = 0
         """上次成功整理背包时的 ``pickup_presses``；后续若再拾取，退出前仍会兜底整理。"""
+        self.organized_at_ground_presses: int = 0
+        """上次成功整理背包时的 ``ground_pickup_presses``。"""
         self._last_result_centers: tuple[Point, ...] = ()
         """最近一次入箱已定位的结果格心，用于跳过空箱全部拾取及轮询清空。"""
         self._pick_all_sent_at: float | None = None
@@ -1690,6 +1698,7 @@ class BagelRouteWalker(BagelOperation):
         self.pickup_pending = True
         self.pickup_taps += 1
         self.pickup_presses += 1
+        self.ground_pickup_presses += 1
         self.pickup_tap_at = time.monotonic()
         self.input_worker.tap_interact(INTERACT_TAP_SECONDS)
         self._record_input()
@@ -1837,6 +1846,15 @@ class BagelRouteWalker(BagelOperation):
         """是否存在尚未整理进安全箱的新拾取。"""
         return self.pickup_presses > self.organized_at_presses
 
+    @property
+    def has_unorganized_ground_pickup(self) -> bool:
+        """上次整理后是否又在地面拾取过。
+
+        安全箱满时，地面捡到的高价值物品会进背包，游戏不会自动换出箱内低价值物品；
+        背包要等整理才能换进安全箱，中途被打断就会丢，所以下一个容器就整理。
+        """
+        return self.ground_pickup_presses > self.organized_at_ground_presses
+
     def _is_last_container(self) -> bool:
         """当前容器之后路线中是否不再有容器点（含路线末尾的现场交互容器）。"""
         point = self._current_point()
@@ -1861,7 +1879,10 @@ class BagelRouteWalker(BagelOperation):
     @operation_node(name='收集入箱')
     def collect(self) -> OperationRoundResult:
         """逐件装入安全箱。"""
-        op = BagelStoreSafe(self.ctx, blueprint_priority=self.blueprint_priority, ledger=self.ledger)
+        op = BagelStoreSafe(
+            self.ctx, blueprint_priority=self.blueprint_priority, ledger=self.ledger,
+            store_blacklist=self.store_blacklist,
+        )
         result = op.execute()
         self._adopt_screenshot(op)
         self._pick_all_sent_at = None
@@ -1902,8 +1923,13 @@ class BagelRouteWalker(BagelOperation):
     @node_from(from_name='拾取剩余')
     @operation_node(name='容器内整理背包', screenshot_before_round=False)
     def organize_in_panel(self) -> OperationRoundResult:
-        """最后一个容器内若有未整理拾取，直接在当前搜查面板左栏整理背包，省去关面板再按 B。"""
-        if not self.organize_backpack or not self._is_last_container() or not self.needs_backpack_organize:
+        """在当前搜查面板左栏整理背包，省去关面板再按 B。
+
+        两种情况整理：最后一个容器内有未整理的拾取；或上次整理后又在地面拾取过。
+        """
+        if not self.organize_backpack or not self.needs_backpack_organize:
+            return self.round_success('无需容器内整理')
+        if not self._is_last_container() and not self.has_unorganized_ground_pickup:
             return self.round_success('无需容器内整理')
         op = BagelOrganizeBackpack(
             self.ctx,
@@ -1911,6 +1937,7 @@ class BagelRouteWalker(BagelOperation):
             ledger=self.ledger,
             in_search_panel=True,
             pickup_at=self._last_pick_all_at,
+            store_blacklist=self.store_blacklist,
         )
         result = op.execute()
         self._adopt_screenshot(op)
@@ -1918,6 +1945,7 @@ class BagelRouteWalker(BagelOperation):
             return self.round_fail(self.STATUS_DEFEATED)
         if result.success:
             self.organized_at_presses = self.pickup_presses
+            self.organized_at_ground_presses = self.ground_pickup_presses
             return self.round_success('容器内背包整理完成')
         log.warning('贝果容器内整理背包未完成：%s；留待退出前处理', result.status)
         return self.round_success('容器内整理跳过')
