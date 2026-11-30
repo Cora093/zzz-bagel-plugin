@@ -82,6 +82,12 @@ STORE_BLACKLIST_TYPES: tuple[str, ...] = (
 )
 STORE_BLACKLIST_QUALITIES: tuple[str, ...] = ('C', 'B', 'A', 'S', 'Z')
 
+# 低出货跳过：路线点类型 -> 出货格数上限，不超过上限就直接关面板，不搬运也不全部拾取。
+LOW_YIELD_SKIP_MAX: dict[str, int] = {
+    'mechanical_safe': 3,
+    'briefcase': 1,
+}
+
 # 运行模式：跑刀零携带进雅努斯幻境；开房卡带 1 张门禁卡进城郊幻境高危，只搜一个房间。
 MODE_RUN: str = 'run'
 MODE_KEYCARD: str = 'keycard'

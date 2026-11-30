@@ -264,6 +264,14 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.blueprint_priority.setFixedHeight(88)
         layout.addWidget(self.blueprint_priority)
         layout.addWidget(self._make_store_blacklist_card(widget))
+        self.skip_low_yield: SwitchSettingCard = SwitchSettingCard(
+            icon=FluentIcon.SKIP_FORWARD,
+            title='低出货跳过',
+            content='机械保险箱出货不超过 3 格、公文包不超过 1 格时直接关闭，不搬运也不全部拾取',
+            parent=widget,
+        )
+        self.skip_low_yield.setFixedHeight(88)
+        layout.addWidget(self.skip_low_yield)
         layout.addWidget(self._make_sale_group(widget))
         layout.addStretch(1)
         self._refresh_clean_options()
@@ -863,6 +871,9 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         )
         self.blueprint_priority.init_with_adapter(
             get_prop_adapter(self.config, 'blueprint_priority'),
+        )
+        self.skip_low_yield.init_with_adapter(
+            get_prop_adapter(self.config, 'skip_low_yield'),
         )
         problem = self.config.stored_mode_map_problem()
         if problem is not None:
