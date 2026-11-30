@@ -509,8 +509,9 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         """入箱黑名单：样式与自动出售一致，每种类型选一个品质上限，两组并排。"""
         card, _header, body, layout = section_card(FluentIcon.FILTER, '入箱黑名单', parent)
         hint = CaptionLabel(
-            '名单内的物品不拖进安全箱，搜完随「全部拾取」进背包。'
-            '安全箱留出的空位，地面拾取和全部拾取的高价值物品会自动放进去。',
+            '中途开箱和整理背包时，名单内的物品不拖进安全箱，搜完随「全部拾取」进背包；'
+            '安全箱留出的空位会自动装入地面和全部拾取的高价值物品。'
+            '最后一个容器及退出前不再限制，按优先级填满安全箱。',
             body,
         )
         hint.setWordWrap(True)

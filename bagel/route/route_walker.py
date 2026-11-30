@@ -641,7 +641,7 @@ class BagelRouteWalker(BagelOperation):
         self.organize_backpack: bool = organize_backpack
         """是否允许在容器的搜查面板内就地整理背包。"""
         self.organized_at_presses: int = 0
-        """上次成功整理背包时的 ``pickup_presses``；后续若再拾取，退出前仍会兜底整理。"""
+        """上次无黑名单完整整理背包时的 ``pickup_presses``；后续若再拾取，退出前仍会兜底整理。"""
         self.organized_at_ground_presses: int = 0
         """上次成功整理背包时的 ``ground_pickup_presses``。"""
         self._last_result_centers: tuple[Point, ...] = ()
@@ -1878,10 +1878,11 @@ class BagelRouteWalker(BagelOperation):
     @node_from(from_name='现场交互', status='面板已打开')
     @operation_node(name='收集入箱')
     def collect(self) -> OperationRoundResult:
-        """逐件装入安全箱。"""
+        """逐件装入安全箱；最后一个容器放开入箱黑名单，按优先级填满安全箱。"""
+        blacklist = None if self._is_last_container() else self.store_blacklist
         op = BagelStoreSafe(
             self.ctx, blueprint_priority=self.blueprint_priority, ledger=self.ledger,
-            store_blacklist=self.store_blacklist,
+            store_blacklist=blacklist,
         )
         result = op.execute()
         self._adopt_screenshot(op)
@@ -1925,27 +1926,36 @@ class BagelRouteWalker(BagelOperation):
     def organize_in_panel(self) -> OperationRoundResult:
         """在当前搜查面板左栏整理背包，省去关面板再按 B。
 
-        两种情况整理：最后一个容器内有未整理的拾取；或上次整理后又在地面拾取过。
+        两种情况整理：最后一个容器内有未整理的拾取（不套入箱黑名单，把空位填满）；
+        或中途容器上次整理后又在地面拾取过（仍套入箱黑名单，给后续高价值物品留空位）。
         """
-        if not self.organize_backpack or not self.needs_backpack_organize:
+        if not self.organize_backpack:
             return self.round_success('无需容器内整理')
-        if not self._is_last_container() and not self.has_unorganized_ground_pickup:
+        is_last = self._is_last_container()
+        if is_last:
+            if not self.needs_backpack_organize:
+                return self.round_success('无需容器内整理')
+        elif not self.has_unorganized_ground_pickup:
             return self.round_success('无需容器内整理')
+        blacklist = None if is_last else self.store_blacklist
         op = BagelOrganizeBackpack(
             self.ctx,
             blueprint_priority=self.blueprint_priority,
             ledger=self.ledger,
             in_search_panel=True,
             pickup_at=self._last_pick_all_at,
-            store_blacklist=self.store_blacklist,
+            store_blacklist=blacklist,
         )
         result = op.execute()
         self._adopt_screenshot(op)
         if result.status == self.STATUS_DEFEATED:
             return self.round_fail(self.STATUS_DEFEATED)
         if result.success:
-            self.organized_at_presses = self.pickup_presses
             self.organized_at_ground_presses = self.ground_pickup_presses
+            # 带黑名单的中途整理会把名单内物品留在背包，不清平 organized_at_presses，
+            # 让最后一个容器或退出前兜底仍能再做一次无黑名单整理、把空位填满。
+            if not blacklist:
+                self.organized_at_presses = self.pickup_presses
             return self.round_success('容器内背包整理完成')
         log.warning('贝果容器内整理背包未完成：%s；留待退出前处理', result.status)
         return self.round_success('容器内整理跳过')

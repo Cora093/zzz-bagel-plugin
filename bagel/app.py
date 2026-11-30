@@ -719,9 +719,9 @@ class BagelApp(ZApplication):
             else:
                 log.info('贝果已在最后一个容器内整理背包，退出前不再打开背包')
         else:
+            # 路线已结束，退出前兜底整理不再套用入箱黑名单，按优先级填满安全箱空位。
             organized = BagelOrganizeBackpack(
                 self.ctx, blueprint_priority=self.config.blueprint_priority, ledger=self._round_ledger,
-                store_blacklist=self.config.store_blacklist,
             ).execute()
             if not organized.success:
                 log.warning('贝果整理背包未完成：%s；照常退出', organized.status)
