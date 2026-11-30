@@ -347,19 +347,26 @@ def test_low_yield_skip_by_point_kind(scene: Scene, monkeypatch: pytest.MonkeyPa
     walker.routes = [BagelRoute('r', '测试', 's', points=[
         BagelRoutePoint(0, 0, '测试/L', 'mechanical_safe'),
         BagelRoutePoint(10, 0, '测试/L', 'box'),
+        BagelRoutePoint(20, 0, '测试/L', 'briefcase'),
     ])]
     walker.cursor = 0
     assert walker._low_yield_max() is None
+    assert walker._low_yield_first_quality() is None
     walker.skip_low_yield = True
     assert walker._low_yield_max() == 3
+    assert walker._low_yield_first_quality() is None
     walker.cursor = 1
     assert walker._low_yield_max() is None
+    assert walker._low_yield_first_quality() is None
+    walker.cursor = 2
+    assert walker._low_yield_max() == 1
+    assert walker._low_yield_first_quality() == (2, 'A')
 
     walker.cursor = 0
-    received: list[int | None] = []
+    received: list[tuple[int | None, tuple[int, str] | None]] = []
 
     def fake_store(ctx, **kwargs):
-        received.append(kwargs['low_yield_max'])
+        received.append((kwargs['low_yield_max'], kwargs['low_yield_first_quality']))
         op = Mock()
         op.last_screenshot = None
         op.result_centers = ()
@@ -369,10 +376,63 @@ def test_low_yield_skip_by_point_kind(scene: Scene, monkeypatch: pytest.MonkeyPa
     fake_store.STATUS_LOW_YIELD = BagelStoreSafe.STATUS_LOW_YIELD
     monkeypatch.setattr(route_walker, 'BagelStoreSafe', fake_store)
     assert walker.collect().status == '已入箱'
-    assert received == [3]
+    assert received == [(3, None)]
     presses = walker.pickup_presses
     assert walker.pick_all_rest().status == '低出货，跳过全部拾取'
     assert walker.pickup_presses == presses
+
+    walker.cursor = 2
+    assert walker.collect().status == '已入箱'
+    assert received == [(3, None), (1, (2, 'A'))]
+
+
+def test_low_yield_briefcase_two_slots_first_purple(monkeypatch: pytest.MonkeyPatch) -> None:
+    """公文包出货 2 格且第 1 格为紫（A）时跳过；第 1 格未揭示或品质未知先等待，非紫或超过 2 格照常搜查。"""
+    from bagel.operation import store as store_module
+    from bagel.vision.slots import SLOT_EMPTY, SLOT_ITEM, SLOT_LOADING
+
+    def make_store(states: list[str | None], required: set[int]) -> BagelStoreSafe:
+        op = BagelStoreSafe(Mock(), low_yield_max=1, low_yield_first_quality=(2, 'A'))
+        op.last_screenshot = np.zeros((8, 8, 3), np.uint8)
+        op._result_centers = (Point(1, 1), Point(2, 2))
+        op._search_progress.observe([SLOT_LOADING, SLOT_LOADING, SLOT_EMPTY, SLOT_EMPTY], 1.0, 0.0)
+        op._search_progress.observe(states, 2.0, 0.1)
+        op._search_progress.required = set(required)
+        return op
+
+    # 2 格但第 1 格还在加载：等待而不清空规则
+    quality_value = ['A']
+    monkeypatch.setattr(store_module, 'identify_quality', lambda *_args: quality_value[0])
+    op = make_store([SLOT_LOADING, SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY], {0, 1})
+    res = op._check_low_yield()
+    assert res is not None and res.result == OperationRoundResultEnum.WAIT
+    assert op.low_yield_first_quality == (2, 'A')
+
+    # 第 1 格已显示物品但品质未知：等待而不清空规则
+    quality_value[0] = '?'
+    op._search_progress.observe([SLOT_ITEM, SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY], 3.0, 0.2)
+    res = op._check_low_yield()
+    assert res is not None and res.result == OperationRoundResultEnum.WAIT
+    assert op.low_yield_first_quality == (2, 'A')
+
+    # 第 1 格为紫色 A：直接跳过
+    quality_value[0] = 'A'
+    res = op._check_low_yield()
+    assert res is not None and res.is_success
+    assert res.status == BagelStoreSafe.STATUS_LOW_YIELD
+    assert op.low_yield_first_quality is None
+
+    # 2 格且第 1 格为金色 S：照常搜查，规则清空
+    quality_value[0] = 'S'
+    op = make_store([SLOT_ITEM, SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY], {0, 1})
+    assert op._check_low_yield() is None
+    assert op.low_yield_first_quality is None
+
+    # 3 格且第 1 格为紫色 A：照常搜查，规则清空
+    quality_value[0] = 'A'
+    op = make_store([SLOT_ITEM, SLOT_ITEM, SLOT_ITEM, SLOT_EMPTY], {0, 1, 2})
+    assert op._check_low_yield() is None
+    assert op.low_yield_first_quality is None
 
 
 def test_pick_all_rest_skips_empty_and_finishes_early_when_cleared(

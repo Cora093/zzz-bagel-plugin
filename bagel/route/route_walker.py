@@ -33,7 +33,12 @@ from one_dragon.utils import cal_utils, cv2_utils, str_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 
-from ..defs import INTERACT_TAP_SECONDS, LOW_YIELD_SKIP_MAX, MAP_JANUS
+from ..defs import (
+    INTERACT_TAP_SECONDS,
+    LOW_YIELD_FIRST_QUALITY_SKIP,
+    LOW_YIELD_SKIP_MAX,
+    MAP_JANUS,
+)
 from ..diag import diag
 from ..operation.close_search import BagelCloseSearch
 from ..operation.container import INTERACT_KEY_THRESHOLD
@@ -1888,6 +1893,7 @@ class BagelRouteWalker(BagelOperation):
         op = BagelStoreSafe(
             self.ctx, blueprint_priority=self.blueprint_priority, ledger=self.ledger,
             store_blacklist=blacklist, low_yield_max=self._low_yield_max(),
+            low_yield_first_quality=self._low_yield_first_quality(),
         )
         result = op.execute()
         self._adopt_screenshot(op)
@@ -1905,6 +1911,13 @@ class BagelRouteWalker(BagelOperation):
         if not self.skip_low_yield or point is None:
             return None
         return LOW_YIELD_SKIP_MAX.get(point.kind)
+
+    def _low_yield_first_quality(self) -> tuple[int, str] | None:
+        """当前路线点的按第 1 格品质额外跳过规则；开关关闭或无规则时为 None。"""
+        point = self._current_point()
+        if not self.skip_low_yield or point is None:
+            return None
+        return LOW_YIELD_FIRST_QUALITY_SKIP.get(point.kind)
 
     @node_from(from_name='收集入箱', status='已入箱')
     @operation_node(name='拾取剩余')
