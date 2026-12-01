@@ -23,6 +23,7 @@ import re
 import time
 from collections.abc import Mapping
 from math import atan2, cos, degrees, hypot, radians, sin
+from threading import Lock
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -560,6 +561,9 @@ class BagelRouteWalker(BagelOperation):
         """本局执行的路线快照；识别出生点后才确定，只含一条。"""
         self.spawn: BagelSpawnPoint | None = None
         """本局识别到的出生点。"""
+        self._clock_lock: Lock = Lock()
+        self._pause_since: float | None = None
+        self._paused_seconds: float = 0.0
         self.spawn_started_at: float | None = None
         """出生点识别的起始时刻。"""
         self.spawn_last_match: BagelSpawnMatch | None = None
@@ -905,7 +909,7 @@ class BagelRouteWalker(BagelOperation):
         定位缺失或命中多个出生点时等下一帧，超过 ``SPAWN_OBSERVE_SECONDS`` 仍无结论则失败，
         不按路线顺序任取一条。
         """
-        now = time.monotonic()
+        now = self._route_time()
         if self.spawn_started_at is None:
             self.spawn_started_at = now
         if now - self.spawn_started_at > SPAWN_OBSERVE_SECONDS:
@@ -1023,7 +1027,7 @@ class BagelRouteWalker(BagelOperation):
             return recovered
         self._release_forward()
         self.input_worker.submit_turn(None)
-        now = time.monotonic()
+        now = self._route_time()
         if self.target_wait_since is None:
             self.target_wait_since = now
         elapsed = now - self.target_wait_since
@@ -1147,8 +1151,8 @@ class BagelRouteWalker(BagelOperation):
             self.elevator_phase = ELEVATOR_PHASE_EXIT
             return self.round_wait('小地图已消失，这电梯没有楼层选项', wait=0.2)
         if self.elevator_since is None:
-            self.elevator_since = time.monotonic()
-        if time.monotonic() - self.elevator_since >= ELEVATOR_ENTRY_TIMEOUT:
+            self.elevator_since = self._route_time()
+        if self._route_time() - self.elevator_since >= ELEVATOR_ENTRY_TIMEOUT:
             self._release_forward()
             self.elevator_phase = None
             self.elevator_since = None
@@ -1226,12 +1230,12 @@ class BagelRouteWalker(BagelOperation):
             self._enter_point(self.route_index, self.cursor + 1)
             return self.round_success('已离开电梯')
         if self.elevator_since is None:
-            self.elevator_since = time.monotonic()
+            self.elevator_since = self._route_time()
         if point.elevator_exit == ELEVATOR_EXIT_BACKWARD:
             self.input_worker.hold_backward()
         else:
             self.input_worker.hold_forward()
-        elapsed = time.monotonic() - self.elevator_since
+        elapsed = self._route_time() - self.elevator_since
         return self.round_wait(f'出电梯 {elapsed:.1f}s', wait=0.15)
 
     def _release_backward(self) -> None:
@@ -1330,7 +1334,7 @@ class BagelRouteWalker(BagelOperation):
             return None
         if self.mechanical_lost_count >= MECHANICAL_PROMPT_LOST_LIMIT:
             return None
-        now = time.monotonic()
+        now = self._route_time()
         if self._interact_key_rows():
             self.mechanical_lost_since = None
             return None
@@ -1363,7 +1367,7 @@ class BagelRouteWalker(BagelOperation):
         说明没刷上，重按一次。
 
         """
-        now = time.monotonic()
+        now = self._route_time()
         if self.card_hold_started is not None:
             return self._check_card_hold(now)
         if self.card_verify_since is not None:
@@ -1396,7 +1400,7 @@ class BagelRouteWalker(BagelOperation):
         if now - self.card_stable_since < CARD_STABLE_SECONDS:
             return self.round_wait('刷卡提示已对准，等角色停稳', wait=0.1)
         self.card_stable_since = None
-        self.card_hold_started = time.monotonic()
+        self.card_hold_started = self._route_time()
         self.card_held = True
         self.card_pressed = True
         self.input_worker.hold_interact()
@@ -1646,7 +1650,7 @@ class BagelRouteWalker(BagelOperation):
         """只有返回 None 才能按 F。超时后禁止继续滚动或补按。"""
         self._release_forward()
         self.input_worker.submit_turn(None)
-        now = time.monotonic()
+        now = self._route_time()
         if self.select_since is None:
             self.select_since = now
         if now - self.select_since >= SELECT_TIMEOUT:
@@ -1709,7 +1713,7 @@ class BagelRouteWalker(BagelOperation):
         self.pickup_taps += 1
         self.pickup_presses += 1
         self.ground_pickup_presses += 1
-        self.pickup_tap_at = time.monotonic()
+        self.pickup_tap_at = self._route_time()
         self.input_worker.tap_interact(INTERACT_TAP_SECONDS)
         self._record_input()
 
@@ -1730,11 +1734,11 @@ class BagelRouteWalker(BagelOperation):
         """拾取后若列表重排导致误开面板，原地关闭并回到当前节点。"""
         if not self.pickup_pending:
             return None
-        if time.monotonic() - self.pickup_tap_at > 3:
+        if self._route_time() - self.pickup_tap_at > 3:
             self.pickup_pending = False
             return None
         if self._prompts().center is not None:
-            if time.monotonic() - self.pickup_tap_at >= PICKUP_TAP_WAIT:
+            if self._route_time() - self.pickup_tap_at >= PICKUP_TAP_WAIT:
                 self.pickup_pending = False
             return None
         if self._has('搜查安全箱') and (self._has('搜查容器标题') or self._has('电子保险箱标题')):
@@ -1769,7 +1773,7 @@ class BagelRouteWalker(BagelOperation):
             self.pickups += 1
             log.info('贝果拾取：「%s」已离开选中行，按已拾取计（本局第 %s 条）', self.pickup_text, self.pickups)
             if not moving and self.cleanup_since is not None:
-                self.cleanup_since = time.monotonic()
+                self.cleanup_since = self._route_time()
             self.pickup_text = None
             self.pickup_taps = 0
         if self.pickup_failures >= PICKUP_FAIL_LIMIT:
@@ -1777,12 +1781,12 @@ class BagelRouteWalker(BagelOperation):
         if row is not None and row.kind == 'pickup' and row.text not in self.pickup_ignored:
             if not stable:
                 return None if moving else self.round_wait('等待拾取物高亮稳定', wait=0.1)
-            remaining = PICKUP_TAP_WAIT - (time.monotonic() - self.pickup_tap_at)
+            remaining = PICKUP_TAP_WAIT - (self._route_time() - self.pickup_tap_at)
             if row.text == self.pickup_text and remaining > 0:
                 return None if moving else self.round_wait('等待拾取结果', wait=remaining)
             if not self._should_tap(row.text):
                 return None if moving else self.round_wait('跳过无法拾取的条目', wait=0.1)
-            since = time.monotonic() - self.pickup_tap_at
+            since = self._route_time() - self.pickup_tap_at
             self._tap_pickup(row.text)
             self.selection.reset(self.last_input_frame or self.last_screenshot_time)
             self.scanned_rows.clear()
@@ -2026,7 +2030,7 @@ class BagelRouteWalker(BagelOperation):
           错值每帧相同，连续两帧相同也挡不住；
         - 超过 ``FAIL_SURVEY_SECONDS`` 仍读不到稳定读数。
         """
-        now = time.monotonic()
+        now = self._route_time()
         if self.fail_survey_started is None:
             self.fail_survey_started = now
         if self.is_bagel_result():
@@ -2071,7 +2075,7 @@ class BagelRouteWalker(BagelOperation):
             return recovered
         self._release_forward()
         self.input_worker.submit_turn(None)
-        now = time.monotonic()
+        now = self._route_time()
         if self.cleanup_since is None:
             self.cleanup_since = now
         if now - self.cleanup_since < SELECT_TIMEOUT:
@@ -2119,8 +2123,8 @@ class BagelRouteWalker(BagelOperation):
             if self.last_position is None:
                 return self.round_retry('起步定位失败，重试', wait=0.3)
             if self.locate_miss_since is None:
-                self.locate_miss_since = time.monotonic()
-            if time.monotonic() - self.locate_miss_since < LOCATE_FAIL_SECONDS:
+                self.locate_miss_since = self._route_time()
+            if self._route_time() - self.locate_miss_since < LOCATE_FAIL_SECONDS:
                 self.locate_misses += 1
                 return self.round_wait('定位丢失，停下等待', wait=0.1)
             return self.round_recoverable_fail(
@@ -2208,7 +2212,7 @@ class BagelRouteWalker(BagelOperation):
         Returns:
             快轮的等待结果；要做完整一轮时返回 None。
         """
-        now = time.monotonic()
+        now = self._route_time()
         if self.pickup_fast_since is not None and now - self.pickup_fast_since >= PICKUP_FAST_SECONDS:
             self._end_pickup_fast('满时长')
             return None
@@ -2260,7 +2264,7 @@ class BagelRouteWalker(BagelOperation):
             return
         log.info(
             '贝果拾取快轮结束（%s）：%s 轮 %.2fs，点按 %s 次',
-            reason, self.pickup_fast_rounds, time.monotonic() - self.pickup_fast_since,
+            reason, self.pickup_fast_rounds, self._route_time() - self.pickup_fast_since,
             self.pickup_presses - self.pickup_fast_presses,
         )
         self.pickup_fast_since = None
@@ -2306,9 +2310,9 @@ class BagelRouteWalker(BagelOperation):
         self._release_forward()
         self.input_worker.submit_turn(None)
         if self.target_wait_since is None:
-            self.target_wait_since = time.monotonic()
+            self.target_wait_since = self._route_time()
             return self.round_wait('原地等待交互提示', wait=0.2)
-        elapsed = time.monotonic() - self.target_wait_since
+        elapsed = self._route_time() - self.target_wait_since
         if elapsed < SELECT_TIMEOUT:
             scan = self._scan_more()
             if scan is not None:
@@ -2366,8 +2370,8 @@ class BagelRouteWalker(BagelOperation):
             return None
         self._release_forward()
         if self.angle_miss_since is None:
-            self.angle_miss_since = time.monotonic()
-        missed = time.monotonic() - self.angle_miss_since
+            self.angle_miss_since = self._route_time()
+        missed = self._route_time() - self.angle_miss_since
         if missed >= ANGLE_FAIL_SECONDS:
             return self.round_recoverable_fail(
                 f'连续 {ANGLE_FAIL_SECONDS:.0f}s 识别不到镜头朝向，停止移动',
@@ -2570,9 +2574,9 @@ class BagelRouteWalker(BagelOperation):
             跳过结果；未超时返回 None。
         """
         if self.small_step_since is None:
-            self.small_step_since = time.monotonic()
+            self.small_step_since = self._route_time()
             return None
-        if time.monotonic() - self.small_step_since < SMALL_STEP_TIMEOUT:
+        if self._route_time() - self.small_step_since < SMALL_STEP_TIMEOUT:
             return None
         self.small_step_since = None
         self._release_forward()
@@ -2692,14 +2696,14 @@ class BagelRouteWalker(BagelOperation):
         朝线上的最近点挪一小步，让前进方向重新对上线。
         """
         if self.stuck_since is None:
-            self.stuck_since = (position, time.monotonic())
+            self.stuck_since = (position, self._route_time())
             return None
         origin, started = self.stuck_since
         if hypot(position[0] - origin[0], position[1] - origin[1]) >= STUCK_DISTANCE:
-            self.stuck_since = (position, time.monotonic())
+            self.stuck_since = (position, self._route_time())
             self.stuck_steps = 0
             return None
-        if time.monotonic() - started < STUCK_SECONDS:
+        if self._route_time() - started < STUCK_SECONDS:
             return None
         door = self._open_blocking_door()
         if door is not None:
@@ -2728,7 +2732,7 @@ class BagelRouteWalker(BagelOperation):
         慢步只在离点 10px 内用，按住前进的侧移判卡位管不到这里；
         不单独判的话，顶着扶手原地踏步要等单点超时才停。
         """
-        now = time.monotonic()
+        now = self._route_time()
         if self.slow_stuck_since is not None:
             origin, started = self.slow_stuck_since
             if hypot(position[0] - origin[0], position[1] - origin[1]) < STUCK_DISTANCE:
@@ -2781,7 +2785,7 @@ class BagelRouteWalker(BagelOperation):
         ):
             self.retreats += 1
             self.retreat_point = origin
-            self.retreat_since = time.monotonic()
+            self.retreat_since = self._route_time()
             self.point_started_at = self.retreat_since
             self._clear_stuck()
             log.warning(
@@ -2800,7 +2804,7 @@ class BagelRouteWalker(BagelOperation):
         """朝上一个点的坐标走，站准（或到时限）后回到当前点重走。"""
         target = self.retreat_point
         distance = hypot(target.x - position[0], target.y - position[1])
-        overdue = self.retreat_since is not None and time.monotonic() - self.retreat_since >= RETREAT_SECONDS
+        overdue = self.retreat_since is not None and self._route_time() - self.retreat_since >= RETREAT_SECONDS
         if distance < RETREAT_ARRIVE_RADIUS or overdue:
             self._release_forward()
             log.info(
@@ -2810,7 +2814,7 @@ class BagelRouteWalker(BagelOperation):
             )
             self.retreat_point = None
             self.retreat_since = None
-            self.point_started_at = time.monotonic()
+            self.point_started_at = self._route_time()
             self.steps = 0
             self.electronic_small_steps = False
             self.small_step_since = None
@@ -2862,10 +2866,10 @@ class BagelRouteWalker(BagelOperation):
     def _check_timeout(self, point: BagelRoutePoint) -> OperationRoundResult | None:
         """单点超时检查。"""
         if self.point_started_at is None:
-            self.point_started_at = time.monotonic()
+            self.point_started_at = self._route_time()
             return None
         limit = POINT_TIMEOUT.get(point.kind, POINT_TIMEOUT['default'])
-        if time.monotonic() - self.point_started_at >= limit:
+        if self._route_time() - self.point_started_at >= limit:
             self._release_forward()
             return self.round_recoverable_fail(
                 f'第 {self.cursor + 1} 点（{KIND_LABELS.get(point.kind, point.kind)}）超时 {limit:.0f}s',
@@ -2924,7 +2928,7 @@ class BagelRouteWalker(BagelOperation):
         """进入某个点：切换游标并清空单点状态。"""
         self.route_index = route_index
         self.cursor = point_index
-        self.point_started_at = time.monotonic()
+        self.point_started_at = self._route_time()
         self._reset_point_state()
 
     def _reset_point_state(self) -> None:
@@ -3036,6 +3040,12 @@ class BagelRouteWalker(BagelOperation):
             self.last_screenshot = op.last_screenshot
             self.last_screenshot_time = op.last_screenshot_time
 
+    def _route_time(self) -> float:
+        """路线判定用的单调时钟。暂停回调和节点执行可能并行，暂停期间读数冻结。"""
+        with self._clock_lock:
+            now = time.monotonic() if self._pause_since is None else self._pause_since
+            return now - self._paused_seconds
+
     def handle_pause(self) -> None:
         """暂停时松键，并让转向线程立刻停手。
 
@@ -3043,16 +3053,22 @@ class BagelRouteWalker(BagelOperation):
         这里主动清一次，不等那 1 秒，避免暂停瞬间按旧目标转镜头。
         排队中的侧移、长按 F 等即时动作随 ``release_all`` 作废，暂停期间不会再按下。
         """
+        with self._clock_lock:
+            if self._pause_since is None:
+                self._pause_since = time.monotonic()
         self.input_worker.set_turn_paused(True)
         self._release_forward()
         self.turning_in_place = False
         self.selection.reset(self.last_screenshot_time)
         self.select_since = None
+        self.door_missing_at = None
         self.card_stable_since = None
+        self.card_hold_lost_since = None
         if self.card_hold_started is not None:
             self.card_hold_started = None
             self.card_held = False
         self.mechanical_hold_until = None
+        self.mechanical_lost_since = None
         self.pickup_fast_since = None
         self._flush_decision_log()
         self.capture_stats.finish_round('其他', close=True)
@@ -3062,6 +3078,10 @@ class BagelRouteWalker(BagelOperation):
 
     def handle_resume(self) -> None:
         """恢复后等主线拍到新图再接受转向目标。"""
+        with self._clock_lock:
+            if self._pause_since is not None:
+                self._paused_seconds += time.monotonic() - self._pause_since
+                self._pause_since = None
         self._turn_resume_at = time.perf_counter()
         self.input_worker.set_turn_paused(False)
         super().handle_resume()

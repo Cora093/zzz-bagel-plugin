@@ -46,6 +46,22 @@ def test_prompt_gone_without_panel_is_left_to_search_wait(op: BagelUnlockSafe) -
     assert not result.is_fail
 
 
+def test_reappearing_prompt_resumes_same_ring_sequence(op: BagelUnlockSafe, monkeypatch: pytest.MonkeyPatch) -> None:
+    """漏一帧后，提示和标题同时恢复时立即处理当前光圈，随后继续时序点按。"""
+    op._init_network()
+    op._current_node = op._node_map['时序点按解锁']
+    result = op.timing_hits()
+    op._current_node = op._get_next_node(result)
+    assert op._current_node.cn == '等待电子保险箱搜查面板'
+    op.areas = {'大保险解锁提示', '电子保险箱标题'}
+    show_ring(monkeypatch, ('红', 200))
+    recovered = op.wait_search()
+    assert op._get_next_node(recovered).cn == '时序点按解锁'
+    assert op.hits_done == 1
+    op.timing_hits()
+    assert op.hits_done == 1
+
+
 def test_search_wait_still_fails_after_confirmed_return_to_hud(op: BagelUnlockSafe) -> None:
     """回到局内 HUD 持续 0.5 秒才判解锁被打断。"""
     op.areas = {'按键-普通攻击'}

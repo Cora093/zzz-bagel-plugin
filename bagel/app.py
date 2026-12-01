@@ -396,12 +396,7 @@ class BagelApp(ZApplication):
                 self._keycard_room_name = room_name
             else:
                 room_name = None
-                problems = catalog.selection_problems()
-                if problems:
-                    raise ValueError('；'.join(problems))
-                map_name = self.config.map_name
-                if catalog.active_count(map_name) == 0:
-                    raise ValueError(f'{map_name}没有开启的跑刀路线，先在路线编辑器里为{map_name}的出生点开启路线')
+                catalog.validate_run_selection(self.config.map_name)
         except (OSError, ValueError, BagelRouteConfigError) as error:
             return self.round_fail(f'贝果配置无效：{error}')
         if not self.config.is_keycard:
@@ -711,7 +706,7 @@ class BagelApp(ZApplication):
         退出只保留安全箱物资，整理把背包里更值钱的物品换进安全箱。
         跑刀与开房卡统一处理：已在最后一个容器内整理且之后未再拾取时直接跳过；
         若末点非容器、容器内整理未完成、或关面板后又触发了拾取，则在这里打开背包兜底整理。
-        整理失败不拦退出，安全箱里已有的物资不受影响。
+        整理中确认阵亡时走失败局结算，其他整理失败继续正常退出。
         """
         release_flow_inputs(self.ctx)
         if not self._round_needs_organize:
@@ -721,10 +716,15 @@ class BagelApp(ZApplication):
                 log.info('贝果已在最后一个容器内整理背包，退出前不再打开背包')
         else:
             # 路线已结束，退出前兜底整理不再套用入箱黑名单，按优先级填满安全箱空位。
-            organized = BagelOrganizeBackpack(
+            organizer = BagelOrganizeBackpack(
                 self.ctx, blueprint_priority=self.config.blueprint_priority, ledger=self._round_ledger,
-            ).execute()
+            )
+            organized = organizer.execute()
             if not organized.success:
+                if organized.status == BagelOperation.STATUS_DEFEATED:
+                    self.last_screenshot = organizer.last_screenshot
+                    self.last_screenshot_time = organizer.last_screenshot_time
+                    return self.round_by_op_result(organized)
                 log.warning('贝果整理背包未完成：%s；照常退出', organized.status)
         self._record_round_income(read_hud=True)
         operation = BagelExit(self.ctx)
@@ -818,6 +818,7 @@ class BagelApp(ZApplication):
     @node_from(from_name='执行局内流程', success=False, status=BagelOperation.STATUS_CONTAINER_FAILED)
     @node_from(from_name='执行局内流程', success=False, status=BagelOperation.STATUS_DEFEATED)
     @node_from(from_name='执行局内流程', success=False, status=BagelOperation.STATUS_INTERRUPTED)
+    @node_from(from_name='正常局退出', success=False, status=BagelOperation.STATUS_DEFEATED)
     @operation_node(name='失败局退出', screenshot_before_round=False)
     def exit_after_defeat(self) -> OperationRoundResult:
         """记住原始失败，释放输入并从新画面选择退出和结算路径。"""

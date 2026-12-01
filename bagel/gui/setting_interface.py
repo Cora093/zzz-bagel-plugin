@@ -548,16 +548,16 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.start_check.set_items(items)
 
     def _run_route_check(self) -> tuple[str, str]:
-        """跑刀：所选地图有没有出生点开启了路线，与启动检查同一判据。"""
+        """按正式启动规则校验跑刀路线，显示错误原因或所选地图可用的出生点数。"""
         assert self.config is not None
         map_name = self.config.map_name
         try:
-            count = BagelRouteStore(self.ctx).load_catalog().active_count(map_name)
-        except (OSError, ValueError, BagelRouteConfigError) as error:
+            count = BagelRouteStore(self.ctx).load_catalog().validate_run_selection(map_name)
+        except BagelRouteConfigError as error:
+            return 'error', f'无法启动：{error}'
+        except (OSError, ValueError) as error:
             log.error('贝果设置页读取路线开启情况失败', exc_info=True)
             return 'error', f'读取路线失败：{error}'
-        if count == 0:
-            return 'error', f'{map_name}没有开启的跑刀路线，无法启动。'
         return 'ok', f'{map_name}有 {count} 个出生点开启了跑刀路线。'
 
     def _keycard_check(self) -> tuple[str, str]:

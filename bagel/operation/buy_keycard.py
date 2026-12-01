@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 import time
+from threading import Event
 from typing import TYPE_CHECKING
 
 from one_dragon.base.geometry.point import Point
@@ -14,6 +16,7 @@ from .open_compendium import BagelOpenCompendium
 from .operation import BagelOperation
 
 if TYPE_CHECKING:
+    from one_dragon.base.operation.context_event_bus import ContextEventItem
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
 
@@ -35,6 +38,10 @@ CARD_LIST_RECT: Rect = Rect(400, 240, 1850, 950)
 """常驻战备商品列表区域；只在这里 OCR 找房卡标题。"""
 DIALOG_HEADER_RECT: Rect = Rect(500, 270, 1420, 370)
 """兑换确认弹窗标题行；「兑换确认」区域没认出时在这一行里再找一次。"""
+DIALOG_ITEM_RECT: Rect = Rect(782, 420, 1253, 474)
+"""兑换弹窗的「房间名 × 张数」，避开右侧时钟图标和下一行说明。"""
+DIALOG_COUNT_RECT: Rect = Rect(866, 591, 1055, 632)
+"""兑换弹窗灰条中的「兑换数量 × 张数」，独立复核商品行的张数。"""
 GAIN_TITLE_RECT: Rect = Rect(860, 390, 1060, 455)
 """购买后「获得」弹窗的标题区域，标题文字约在 (930,405)-(990,440)。
 
@@ -88,6 +95,7 @@ class BagelBuyKeycard(BagelOperation):
         self._scroll_count: int = 0
         self._dialog_checks: int = 0
         self._finish_checks: int = 0
+        self._exchange_paused: Event = Event()
 
     def handle_init(self) -> None:
         """每次运行重置计数与状态。"""
@@ -95,6 +103,12 @@ class BagelBuyKeycard(BagelOperation):
         self._scroll_count = 0
         self._dialog_checks = 0
         self._finish_checks = 0
+        self._exchange_paused.clear()
+
+    def _on_pause(self, e: ContextEventItem | None = None) -> None:
+        """记录暂停并要求重新核对兑换，即使回调到达时已经恢复。"""
+        self._exchange_paused.set()
+        super()._on_pause(e)
 
     def _in_shop(self) -> bool:
         """核对是否已在大富豪商店：标题或左栏「常驻商店」任一区域认出即可。"""
@@ -201,6 +215,8 @@ class BagelBuyKeycard(BagelOperation):
     @operation_node(name='查找并选择房卡', timeout_seconds=30)
     def find_and_select_card(self) -> OperationRoundResult:
         """在商品列表中查找对应房卡；未显示则下滑列表。"""
+        # 准备打开一笔新的兑换，先前在商品列表里的暂停不影响新弹窗的数量。
+        self._exchange_paused.clear()
         rect = self._match_card_rect()
         if rect is not None:
             click_point = Point(rect.center.x, rect.center.y + 40)
@@ -225,26 +241,83 @@ class BagelBuyKeycard(BagelOperation):
     @operation_node(name='兑换确认弹窗', timeout_seconds=20)
     def confirm_exchange(self) -> OperationRoundResult:
         """在兑换确认弹窗中设置数量并点击确认。"""
-        if not self._dialog_open():
+        resumed = self._exchange_paused.is_set()
+        current = 1
+        if resumed:
+            # 先清标记再截图。读图期间再次暂停，输入前仍会发现，需要再核对。
+            self._exchange_paused.clear()
+            time.sleep(0.3)  # 让暂停前最后一次加号刷新到画面。
+            current = self._read_exchange_count()
+            interrupted = self._exchange_interruption()
+            if interrupted is not None:
+                return interrupted
+            if current is None:
+                return self.round_fail('恢复买卡时无法确认目标房卡与兑换数量，请核对弹窗')
+            if current > self.count:
+                return self.round_fail(f'恢复买卡时已有 {current} 张，超过目标 {self.count} 张，请核对弹窗')
+            log.info('恢复买卡：已核对「%s」当前 %s 张，目标 %s 张', self.room_name, current, self.count)
+        elif not self._dialog_open():
             self._dialog_checks += 1
             if self._dialog_checks > 5:
                 return self.round_fail('未能呼出房卡兑换确认弹窗')
             return self.round_wait('等待兑换确认弹窗', wait=0.5)
 
         log.info('已呼出「%s」兑换确认弹窗，准备购买 %s 张', self.room_name, self.count)
-        # 默认数量为 1，若需要购买更多张，点击「+」按钮 (self.count - 1) 次
-        clicks_needed = min(self.count, 30) - 1
+        clicks_needed = self.count - current
         if clicks_needed > 0:
             log.info('连续点击「+」按钮 %s 次以调整购买数量', clicks_needed)
             for _ in range(clicks_needed):
-                self.ctx.controller.click(PLUS_BUTTON_POS)
+                failure = self._click_exchange(PLUS_BUTTON_POS)
+                if failure is not None:
+                    return failure
                 time.sleep(0.08)
+            interrupted = self._exchange_interruption()
+            if interrupted is not None:
+                return interrupted
             time.sleep(0.3)
+            if resumed and self._read_exchange_count() != self.count:
+                return self._exchange_interruption() or self.round_fail('恢复买卡后未能核对最终兑换数量，请核对弹窗')
 
         # 点击确认购买
-        self.ctx.controller.click(CONFIRM_BUTTON_POS)
+        failure = self._click_exchange(CONFIRM_BUTTON_POS)
+        if failure is not None:
+            return failure
         log.info('已点击兑换确认按钮')
         return self.round_success('已确认兑换', wait=1.0)
+
+    def _click_exchange(self, point: Point) -> OperationRoundResult | None:
+        """每次加号和成交确认前核对运行状态。"""
+        interrupted = self._exchange_interruption()
+        if interrupted is not None:
+            return interrupted
+        if not self.ctx.controller.click(point):
+            return self.round_fail('兑换按钮点击失败，请核对现场后重新运行')
+        return None
+
+    def _exchange_interruption(self) -> OperationRoundResult | None:
+        """停止即结束，暂停后交回框架等待恢复，再用新画面重读。"""
+        if self.ctx.run_context.is_context_stop:
+            return self.round_fail('人工结束')
+        if self._exchange_paused.is_set() or not self.ctx.run_context.is_context_running:
+            self._exchange_paused.set()
+            return self.round_wait('等待恢复后重新核对房卡和兑换数量')
+        return None
+
+    def _read_exchange_count(self) -> int | None:
+        """刷新画面，要求目标房间名完全匹配，商品行与兑换数量栏的张数一致。"""
+        if self._exchange_paused.is_set() or not self.ctx.run_context.is_context_running:
+            return None
+        self.screenshot()
+        if not self._dialog_open():
+            return None
+        item = ''.join(''.join(self._ocr_texts(DIALOG_ITEM_RECT)).split())
+        match = re.fullmatch(re.escape(self.room_name) + r'[×xX]([1-9][0-9]*)', item)
+        if match is None:
+            return None
+        label = ''.join(''.join(self._ocr_texts(DIALOG_COUNT_RECT)).split())
+        if not re.fullmatch(r'兑换数量[×xX]' + match[1], label):
+            return None
+        return int(match[1])
 
     @node_from(from_name='兑换确认弹窗', status='已确认兑换')
     @operation_node(name='处理购买结果并返回', timeout_seconds=25)

@@ -101,7 +101,10 @@ class BagelSettleWarehouse(BagelOperation):
         if not self.sell_due and not self.retry_deposit and pair[0] < pair[1]:
             log.info('贝果结算：未到出售间隔，本局只入仓；安全箱已空，仓库=%s/%s', pair[0], pair[1])
             return self.round_success(self.deposit_status)
-        if not self.filter_groups or any(not areas for areas in self.filter_groups):
+        if not self.filter_groups:
+            log.info('贝果结算：当前模式没有可执行的出售步骤，跳过出售')
+            return self.round_success(self.deposit_status)
+        if any(not areas for areas in self.filter_groups):
             return self.round_fail('自定义清理每一步都要同时选择类型和品质')
         reason = '残留物资' if self.retry_deposit else '仓库已满' if pair[0] >= pair[1] else '到期或正常结束'
         log.info('贝果结算：出售原因=%s，步骤=%s；安全箱占用=%s，仓库=%s/%s，需重试入仓=%s',
@@ -130,12 +133,12 @@ class BagelSettleWarehouse(BagelOperation):
         """只给有残留的结算一次再入仓机会，不能再次出售。"""
         if not self.retry_deposit:
             return self.round_success(self.deposit_status)
-        log.info('贝果结算：出售后重试一次入仓')
+        log.info('贝果结算：首次入仓有残留，重试一次入仓')
         result = self._deposit(retry=True)
         if not result.success:
             return self.round_by_op_result(result)
         if result.status == BagelDeposit.STATUS_FULL:
-            return self.round_fail('出售后重试入仓仍有残留，视为爆仓，停止并保留现场')
+            return self.round_fail('重试入仓仍有残留，视为爆仓，停止并保留现场')
         self.deposit_status = BagelDeposit.STATUS_DONE
         return self.round_success(self.deposit_status)
 

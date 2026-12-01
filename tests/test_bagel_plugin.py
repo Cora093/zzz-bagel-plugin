@@ -179,8 +179,11 @@ def test_default_routes_inside_plugin(empty_work_dir: Path) -> None:
 
     catalog = store.load_catalog()
     assert catalog.routes, '默认路线没有读出来'
-    active = [ref for ref in catalog.active.values() if ref is not None]
-    assert active, '空工作目录下没有初始化出任何开启路线，首次运行会直接判配置无效'
+    assert catalog.validate_run_selection('雅努斯幻境') > 0
+    active = next(route for route in catalog.routes if catalog.active_ref(route.spawn_id) == route.ref)
+    catalog.routes.remove(active)
+    with pytest.raises(store_module.BagelRouteConfigError, match='不存在或已损坏'):
+        catalog.validate_run_selection('雅努斯幻境')
 
 
 def _zip_plugin(target_zip: Path) -> Path:

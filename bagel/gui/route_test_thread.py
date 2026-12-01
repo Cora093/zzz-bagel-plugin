@@ -10,13 +10,18 @@
 from __future__ import annotations
 
 import time
+from copy import copy
 from pathlib import Path
-from threading import Event
-from typing import TYPE_CHECKING
+from threading import Event, Lock
+from typing import TYPE_CHECKING, Any
 
+from one_dragon.base.operation.application.application_run_context import (
+    ApplicationRunContextStateEventEnum,
+)
 from one_dragon.utils.log_utils import log
 from PySide6.QtCore import QThread, Signal
 
+from ..operation.operation import register_release_at_exit
 from ..route.route_model import BagelRouteRef
 from ..route.route_recorder import GAME_FOREGROUND_TIMEOUT, wait_foreground
 from ..route.route_walker import BagelRouteWalker
@@ -24,11 +29,84 @@ from ..vision.map_locator import load_map_locators
 from .run_overlay import KIND_LABELS
 
 if TYPE_CHECKING:
+    from one_dragon.base.operation.application.application_run_context import (
+        ApplicationRunContext,
+    )
+    from one_dragon.base.operation.context_event_bus import ContextEventItem
+    from one_dragon.base.operation.operation_base import OperationResult
     from PySide6.QtWidgets import QWidget
     from zzz_od.context.zzz_context import ZContext
 
 STATE_INTERVAL: float = 0.25
 """向悬浮窗推送状态的间隔（秒）。"""
+
+
+class _TrialRunState:
+    """把外部停止和正式任务接手固定为本次试跑的终点，供执行器及其子操作共用。"""
+
+    def __init__(self, shared: ApplicationRunContext) -> None:
+        self.shared: ApplicationRunContext = shared
+        self.stopped: Event = Event()
+        self._transferred: bool = False
+
+    def __getattr__(self, name: str) -> Any:
+        """通知与应用信息仍由主框架管理。"""
+        return getattr(self.shared, name)
+
+    def on_stop(self, _event: ContextEventItem) -> None:
+        self.stopped.set()
+
+    @property
+    def inputs_taken(self) -> bool:
+        """停止后共享上下文重新启动，或正式应用已接手时，不再碰游戏输入。"""
+        if self.shared.current_application is not None:
+            self.stopped.set()
+        if self.stopped.is_set() and not self.shared.is_context_stop:
+            self._transferred = True
+        return self._transferred
+
+    @property
+    def is_context_stop(self) -> bool:
+        if self.shared.is_context_stop or self.shared.current_application is not None:
+            self.stopped.set()
+        return self.stopped.is_set()
+
+    @property
+    def is_context_pause(self) -> bool:
+        return not self.is_context_stop and self.shared.is_context_pause
+
+    @property
+    def is_context_running(self) -> bool:
+        return not self.is_context_stop and self.shared.is_context_running
+
+
+class _TrialController:
+    """转发游戏控制器调用。已取出的定时动作在松键时也重新核对运行权。"""
+
+    def __init__(self, controller: Any, state: _TrialRunState) -> None:
+        self._controller: Any = controller
+        self._state: _TrialRunState = state
+
+    @property
+    def is_moving(self) -> bool:
+        return self._controller.is_moving
+
+    @is_moving.setter
+    def is_moving(self, value: bool) -> None:
+        if not self._state.inputs_taken:
+            self._controller.is_moving = value
+
+    def __getattr__(self, name: str) -> Any:
+        value = getattr(self._controller, name)
+        if not callable(value) or name in ('screenshot', 'get_screenshot'):
+            return value
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if self._state.is_context_stop and (self._state.inputs_taken or not kwargs.get('release')):
+                return None
+            return value(*args, **kwargs)
+
+        return call
 
 
 class BagelRouteTestThread(QThread):
@@ -56,33 +134,41 @@ class BagelRouteTestThread(QThread):
         self.ctx: ZContext = ctx
         self.route_ref: BagelRouteRef = route_ref
         self._stop_requested: Event = Event()
+        self._run_lock: Lock = Lock()
         self._owns_run: bool = False
         """本线程是否已取得共享运行状态；只有取得后，停止试跑才能结束运行状态。"""
-        self._walker: BagelRouteWalker | None = None
-        self._layer_images: dict[str, Path] = {}
+        self._state: _TrialRunState = _TrialRunState(ctx.run_context)
 
     def run(self) -> None:
         """切到游戏后执行一次路线，结束后恢复空闲状态。"""
         try:
-            if not self._activate_game():
-                self.done.emit(False, '游戏窗口未切到前台，未开始试跑')
-                return
-            self.status_changed.emit('试跑中，按打点顺序移动')
-            layers = load_map_locators()
-            self._layer_images = {item.name: item.image_path for item in layers}
-            # 先占用运行状态再创建执行器：执行器一创建就启动输入线程，
-            # 占用失败时不能留下没人收尾的线程。
-            if not self.ctx.run_context.start_running():
-                self.done.emit(False, '当前有其他功能在运行，请先结束它再试跑')
-                return
-            # 先登记运行权再检查停止请求：stop() 若在登记前到达，这里能看到停止请求；
-            # 若在登记后到达，stop() 会结束运行状态，执行器随即退出。
-            self._owns_run = True
             if self._stop_requested.is_set():
                 self.done.emit(False, '已手动停止试跑')
                 return
-            self._walker = BagelRouteWalker(self.ctx, route_ref=self.route_ref, map_layers=layers)
-            result = self._run_with_state()
+            if self.ctx.controller is None or not self.ctx.controller.is_game_window_ready:
+                self.done.emit(False, '游戏窗口未就绪，未开始试跑')
+                return
+            self._state.event_bus.listen_event(ApplicationRunContextStateEventEnum.STOP, self._state.on_stop)
+            shared = self.ctx.run_context
+            if shared.current_application is not None or not shared.start_running():
+                self.done.emit(False, '当前有其他功能在运行，请先结束它再试跑')
+                return
+            with self._run_lock:
+                self._owns_run = True
+            if not self._activate_game():
+                self.done.emit(False, '游戏窗口未切到前台，未开始试跑')
+                return
+            self.status_changed.emit('正在载入地图，准备试跑')
+            layers = load_map_locators()
+            if self._stop_requested.is_set() or self._state.is_context_stop:
+                self.done.emit(False, '已手动停止试跑')
+                return
+            register_release_at_exit(self.ctx)  # 进程退出钩子使用主上下文，不保留试跑临时视图。
+            trial_ctx = copy(self.ctx)
+            trial_ctx.run_context = self._state
+            trial_ctx.controller = _TrialController(self.ctx.controller, self._state)
+            walker = BagelRouteWalker(trial_ctx, route_ref=self.route_ref, map_layers=layers)
+            result = self._run_with_state(walker, {item.name: item.image_path for item in layers})
         except ValueError as error:
             self.done.emit(False, str(error))
             return
@@ -93,44 +179,43 @@ class BagelRouteTestThread(QThread):
         finally:
             self.overlay_state.emit(None)
             self._restore_idle()
+            self._state.event_bus.unlisten_all_event(self._state)
 
         if self._stop_requested.is_set():
             self.done.emit(False, '已手动停止试跑')
             return
         if result.success:
-            points = len(self._walker.routes[0].points) if self._walker and self._walker.routes else 0
+            points = len(walker.routes[0].points) if walker.routes else 0
             self.done.emit(True, f'试跑完成，{points} 点走完：{result.status}')
             return
         detail = f'：{result.data}' if isinstance(result.data, str) and result.data else ''
         self.done.emit(False, f'试跑失败：{result.status}{detail}')
 
-    def _run_with_state(self):
+    def _run_with_state(self, walker: BagelRouteWalker, layer_images: dict[str, Path]) -> OperationResult:
         """跑执行器，同时按固定间隔把状态推给悬浮窗。
 
         execute() 是阻塞调用，所以状态推送放在一个旁路线程里，
         靠停止事件退出，避免往主循环里插轮询。
         """
-        walker = self._walker
-        if walker is None:
-            raise ValueError('执行器未创建')
         reporter = _StateReporter(
-            walker, self.overlay_state, self._layer_images, self._stop_requested,
+            walker, self.overlay_state, layer_images, self._stop_requested,
         )
         reporter.start()
         try:
             return walker.execute()
         finally:
             reporter.request_stop()
-            reporter.wait(2000)
+            reporter.wait()
 
     def stop(self) -> None:
         """请求停止试跑；未取得运行状态时只设停止标记，不影响其他功能的运行。"""
         self._stop_requested.set()
-        if self._owns_run:
-            self.ctx.run_context.stop_running()
+        self._restore_idle()
 
     def _activate_game(self) -> bool:
         """把游戏窗口切到前台并等它真的在前台。"""
+        if self._stop_requested.is_set() or self._state.is_context_stop:
+            return False
         controller = self.ctx.controller
         game_win = controller.game_win
         hwnd = game_win.get_hwnd()
@@ -140,12 +225,19 @@ class BagelRouteTestThread(QThread):
         return wait_foreground(hwnd, GAME_FOREGROUND_TIMEOUT, self._stop_requested)
 
     def _restore_idle(self) -> None:
-        """试跑结束把运行上下文交回空闲，避免编辑器留着「运行中」。"""
+        """只有取得运行权的一次试跑能松键并停止共享上下文，手动停止与自然结束只清理一次。"""
+        with self._run_lock:
+            if not self._owns_run:
+                return
+            self._owns_run = False
+        if self._state.is_context_stop:
+            return
         try:
             self.ctx.controller.stop_moving_forward()
         except Exception:
             log.error('试跑收尾松开前进键失败', exc_info=True)
-        if not self.ctx.run_context.is_context_stop:
+        # 松键可能阻塞，期间正式应用可能已经接手。
+        if not self._state.is_context_stop:
             self.ctx.run_context.stop_running()
 
 
