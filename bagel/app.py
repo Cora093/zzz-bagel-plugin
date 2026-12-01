@@ -632,7 +632,7 @@ class BagelApp(ZApplication):
                 turn_memory=self._turn_memory,
                 organize_backpack=True,
                 map_layers=self._map_layers,
-                store_blacklist=self.config.store_blacklist,
+                store_blacklist=self.config.active_store_blacklist,
                 skip_low_yield=self.config.skip_low_yield,
             )
         except ValueError as error:
