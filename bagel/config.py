@@ -472,11 +472,11 @@ class BagelCleanQuality(Enum):
 
 
 def _check_store_blacklist(value: object) -> None:
-    """入箱黑名单必须是「已知类型 -> 已知品质」的对象。"""
+    """中途不入箱配置必须是「已知类型 -> 已知品质」的对象。"""
     if type(value) is not dict:
         raise ValueError('store_blacklist 必须是对象')
     for item_type, quality in value.items():
         if item_type not in STORE_BLACKLIST_TYPES:
-            raise ValueError(f'入箱黑名单类型不在可选范围：{item_type}')
+            raise ValueError(f'中途不入箱类型不在可选范围：{item_type}')
         if quality not in STORE_BLACKLIST_QUALITIES:
-            raise ValueError(f'入箱黑名单品质不在可选范围：{quality}')
+            raise ValueError(f'中途不入箱品质不在可选范围：{quality}')

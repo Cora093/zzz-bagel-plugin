@@ -85,7 +85,7 @@ _BLACKLIST_OPTIONS: tuple[tuple[str, str | None], ...] = (
     ('S 及以下', 'S'),
     ('全部', 'Z'),
 )
-"""入箱黑名单下拉项：显示文字与保存的品质上限，None 表示该类型不进黑名单。"""
+"""中途不入箱下拉项：显示文字与保存的品质上限，None 表示该类型不限制。"""
 
 
 class _UsageDialog(MessageBoxBase):
@@ -506,10 +506,10 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self._refresh_keycard_status()
 
     def _make_store_blacklist_card(self, parent: QWidget) -> QWidget:
-        """入箱黑名单：样式与自动出售一致，每种类型选一个品质上限，两组并排。"""
-        card, _header, body, layout = section_card(FluentIcon.FILTER, '入箱黑名单', parent)
+        """中途不入箱：样式与自动出售一致，每种类型选一个品质上限，两组并排。"""
+        card, _header, body, layout = section_card(FluentIcon.FILTER, '中途不入箱', parent)
         hint = CaptionLabel(
-            '中途开箱和整理背包时，名单内的物品不拖进安全箱，搜完随「全部拾取」进背包；'
+            '中途开箱和整理背包时，所选范围的物品不拖进安全箱，搜完随「全部拾取」进背包；'
             '安全箱留出的空位会自动装入地面和全部拾取的高价值物品。'
             '最后一个容器及退出前不再限制，按优先级填满安全箱。',
             body,
@@ -529,7 +529,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             box = QualityComboBox(body)
             for text, quality in _BLACKLIST_OPTIONS:
                 box.addItem(text, userData=quality)
-            box.setAccessibleName(f'入箱黑名单-{name}')
+            box.setAccessibleName(f'中途不入箱-{name}')
             box.currentIndexChanged.connect(self._on_blacklist_changed)
             table.addWidget(value_tag(name, body), row + 1, group * 2, Qt.AlignmentFlag.AlignLeft)
             table.addWidget(box, row + 1, group * 2 + 1, Qt.AlignmentFlag.AlignLeft)

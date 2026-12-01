@@ -513,7 +513,7 @@ class BagelOrganizeBackpack(BagelOperation):
             if mark.quality == QUALITY_UNKNOWN or store_blocked(mark, self.store_blacklist):
                 if mark.index not in self._logged_excluded:
                     self._logged_excluded.add(mark.index)
-                    reason = '品质认不出' if mark.quality == QUALITY_UNKNOWN else f'{mark.quality} 品质在入箱黑名单'
+                    reason = '品质认不出' if mark.quality == QUALITY_UNKNOWN else f'{mark.quality} 品质在中途不入箱范围'
                     log.info('贝果整理背包：背包格 %s %s（类型=%s），不拖', mark.index + 1, reason, mark.item_type)
                 continue
             marks.append(mark)

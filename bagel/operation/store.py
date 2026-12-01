@@ -387,7 +387,7 @@ class BagelStoreSafe(BagelOperation):
                 )
             elif store_blocked(mark, self.store_blacklist):
                 self._search_progress.mark_handled(
-                    mark.index, '黑名单跳过', self.operation_usage_time,
+                    mark.index, '中途不入箱跳过', self.operation_usage_time,
                 )
             elif mark.index not in self._swap_seen:
                 ready.append(mark)

@@ -43,7 +43,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ('选择角色', ROLE_HINT),
             (
                 '核对设置',
-                '设置只用于当前账号和应用组。切换后，请核对模式、地图、难度、次数、蓝图优先、入箱黑名单、自动出售和出售范围。',
+                '设置只用于当前账号和应用组。切换后，请核对模式、地图、难度、次数、蓝图优先、中途不入箱、自动出售和出售范围。',
             ),
             (
                 '挑战难度',
@@ -93,7 +93,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ),
     ),
     (
-        '入箱黑名单',
+        '中途不入箱',
         (
             ('默认不限制', '每种物品选一个品质上限。中途开箱和整理背包时，不高于上限的物品不拖进安全箱，搜完随「全部拾取」进背包；最后一个容器及退出前不再限制，按优先级填满安全箱。'),
             (
@@ -228,7 +228,7 @@ def log_start(config: BagelConfig, room_name: str | None = None) -> None:
     blacklist = config.store_blacklist
     if blacklist:
         log.info(
-            '入箱黑名单：%s。中途不拖进安全箱，搜完随「全部拾取」进背包；最后一个容器及退出前按优先级填满安全箱。',
+            '中途不入箱：%s。中途不拖进安全箱，搜完随「全部拾取」进背包；最后一个容器及退出前按优先级填满安全箱。',
             '；'.join(f'{name} {blacklist[name]} 及以下' for name in STORE_BLACKLIST_TYPES if name in blacklist),
         )
     if config.auto_clean_warehouse:
