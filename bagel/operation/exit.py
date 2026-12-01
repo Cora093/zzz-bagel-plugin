@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
 
+from ..vision.screen import warehouse_sale_state
 from .operation import BagelOperation
 from .wait_warehouse import BagelWaitWarehouse
 
@@ -22,6 +23,7 @@ class BagelExit(BagelOperation):
     def __init__(self, ctx: ZContext) -> None:
         """创建有界退出流程，不自动出售或返回研究站。"""
         super().__init__(ctx, op_name='贝果-退出到仓库', timeout_seconds=120)
+        self.recovery_reason: str | None = None
         self.panel_close_tries: int = 0
         """局内面板连关失败了几次，用来轮换「点搜查返回」和「按 ESC」。"""
         self.menu_esc_presses: int = 0
@@ -30,6 +32,7 @@ class BagelExit(BagelOperation):
     def handle_init(self) -> None:
         """同一操作再次运行时清零面板和菜单的按键计数。"""
         super().handle_init()
+        self.recovery_reason = None
         self.panel_close_tries = 0
         self.menu_esc_presses = 0
 
@@ -54,9 +57,34 @@ class BagelExit(BagelOperation):
             )
         )
 
+    @node_from(from_name='打开贝果暂停菜单', success=False, status='未识别贝果局内画面')
+    @node_from(from_name='打开贝果暂停菜单', success=False, status=BagelOperation.STATUS_TIMEOUT)
+    @node_from(from_name='点击贝果退出', success=False, status='未找到 按钮-退出战斗')
+    @node_from(from_name='点击贝果退出', success=False, status='点击失败 按钮-退出战斗')
+    @node_from(from_name='点击贝果退出', success=False, status=BagelOperation.STATUS_TIMEOUT)
+    @node_from(from_name='确认贝果退出', success=False, status='未识别贝果退出提示')
+    @node_from(from_name='确认贝果退出', success=False, status='未找到 确认')
+    @node_from(from_name='确认贝果退出', success=False, status='点击失败 确认')
+    @node_from(from_name='确认贝果退出', success=False, status=BagelOperation.STATUS_TIMEOUT)
+    @node_from(from_name='等待贝果结算', success=False, status='未找到 继续')
+    @node_from(from_name='等待贝果结算', success=False, status='点击失败 继续')
+    @node_from(from_name='等待贝果结算', success=False, status=BagelOperation.STATUS_TIMEOUT)
+    @node_from(from_name='等待结算仓库', success=False, status=BagelOperation.STATUS_TIMEOUT)
+    @operation_node(name='退出中断后等待画面', screenshot_before_round=False)
+    def recover_exit(self) -> OperationRoundResult:
+        """给过渡画面一次加载机会，沿用当前退出操作和已用按键次数。"""
+        reason = f'{self.previous_node.name}（{self.previous_node.status}）'
+        if self.recovery_reason is not None:
+            return self.round_fail(f'{self.recovery_reason}恢复后退出仍失败：{reason}')
+        self.recovery_reason = reason
+        return self.round_success(f'{reason}，重新识别退出画面', wait=1)
+
+    @node_from(from_name='退出中断后等待画面')
     @operation_node(name='打开贝果暂停菜单', is_start_node=True, timeout_seconds=15)
     def open_menu(self) -> OperationRoundResult:
         """由调用方确认贝果流程；普通攻击按钮出现后打开菜单，再核对专用退出提示。"""
+        if self.recovery_reason and warehouse_sale_state(self.ctx, self.last_screenshot):
+            return self.round_fail(f'{self.recovery_reason}恢复时发现仓库出售画面')
         if self._has('标题', '贝果-拟态单质提示'):
             return self.round_success('已到拟态单质提示')
         if self._at_settle_warehouse():
@@ -125,6 +153,8 @@ class BagelExit(BagelOperation):
                 until_not_find_all=[('贝果-结算', '继续')],
                 success_wait=1, retry_wait=1,
             )
+        if self._at_settle_warehouse() or self._has('标题', '贝果-拟态单质提示'):
+            return self.round_success('已进入仓库结算')
         if self.node_clicked:
             return self.round_success('结算已继续')
         return self.round_wait('等待贝果结算', wait=1)
