@@ -494,10 +494,7 @@ class BagelEnter(BagelOperation):
             return self.round_success(f'已进入{self.map_name}{self.difficulty}')
         # 开局会自动弹出局内大地图；识别后主动关闭，不空等约 30 秒自动关掉。
         if self._has('大地图图例', '贝果-局内'):
-            result = self.round_by_click_area('贝果-局内', '大地图返回')
-            if result.is_success:
-                return self.round_wait('关闭开局大地图', wait=1)
-            return self.round_retry('已识别开局大地图但未能关闭', wait=1)
+            return self._close_entry_map()
         if self._has('按键-普通攻击', '战斗画面'):
             if self.need_investment and not self.investment_confirmed:
                 return self.round_fail(f'未核对{self.difficulty}零投资，停止并保留现场')
@@ -576,16 +573,25 @@ class BagelEnter(BagelOperation):
                 return self.round_wait('补点前往空洞', wait=1)
         return self.round_wait('等待贝果加载完成', wait=1)
 
+    def _close_entry_map(self) -> OperationRoundResult:
+        """关闭已识别的开局地图，下一轮重新核对局内画面。"""
+        result = self.round_by_click_area('贝果-局内', '大地图返回', retry_wait=1)
+        if result.is_success:
+            return self.round_wait('关闭开局大地图', wait=1)
+        return result
+
     @node_from(from_name='确认入场并等待加载', success=False, status=BagelOperation.STATUS_TIMEOUT)
-    @operation_node(name='复核入场加载结果')
+    @operation_node(name='复核入场加载结果', timeout_seconds=10)
     def recover_entry_load(self) -> OperationRoundResult:
         """加载超时后用新画面确认已入场，沿用本次携带和投资核验。"""
         if self._resume_check or not self.zero_checked or (self.need_investment and not self.investment_confirmed):
             return self.round_fail('确认入场并等待加载超时，携带或投资核验无效')
         if self.is_bagel_result():
             return self.round_success(f'已进入{self.map_name}{self.difficulty}')
+        if self._has('大地图图例', '贝果-局内'):
+            return self._close_entry_map()
         if self._has('按键-普通攻击', '战斗画面'):
             timer = read_area(self.ctx, self.last_screenshot, '贝果-局内', '计时')
             if self._valid_battle_timer(timer):
                 return self.round_success(f'已进入{self.map_name}{self.difficulty}')
-        return self.round_fail('确认入场并等待加载超时，复核后仍不能确认入场')
+        return self.round_wait('入场超时后等待局内画面', wait=1)

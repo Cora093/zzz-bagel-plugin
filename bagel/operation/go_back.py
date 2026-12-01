@@ -34,15 +34,24 @@ class BagelReturn(BagelOperation):
     @node_from(from_name='返回研究站', success=False, status=BagelOperation.STATUS_TIMEOUT)
     @node_from(from_name='返回研究站', success=False, status='未找到 返回研究站')
     @node_from(from_name='等待返回入口', success=False, status=BagelOperation.STATUS_TIMEOUT)
-    @operation_node(name='返回中断后复核落点')
-    def recover_world(self) -> OperationRoundResult:
-        """重新识别已到达的页面，仅在识别到区域入口时调用通用返回。"""
+    @node_from(from_name='返回研究站', success=False, status='点击失败 返回研究站')
+    @node_from(from_name='等待返回入口', success=False, status='未找到 撤离奖励确认')
+    @node_from(from_name='等待返回入口', success=False, status='点击失败 撤离奖励确认')
+    @operation_node(name='返回中断后等待画面', screenshot_before_round=False)
+    def begin_recovery(self) -> OperationRoundResult:
+        """只在首次中断时进入观察，节点内换帧不消耗恢复机会。"""
         reason = f'{self.previous_node.name}（{self.previous_node.status}）'
         if self.recovery_reason is not None:
             return self.round_fail(f'{self.recovery_reason}恢复后仍未返回：{reason}')
         self.recovery_reason = reason
+        return self.round_success(f'{reason}，等待返回画面', wait=1)
+
+    @node_from(from_name='返回中断后等待画面')
+    @operation_node(name='返回中断后复核落点', timeout_seconds=10)
+    def recover_world(self) -> OperationRoundResult:
+        """持续核对落点和阻挡页，画面不能确认时只等待。"""
         if warehouse_sale_state(self.ctx, self.last_screenshot):
-            return self.round_fail(f'{reason}恢复时发现仓库出售画面')
+            return self.round_fail(f'{self.recovery_reason}恢复时发现仓库出售画面')
         if self._at_reward():
             return self.round_success('继续处理撤离奖励')
         arrived = self._arrival_status()
@@ -52,12 +61,12 @@ class BagelReturn(BagelOperation):
             return self.round_success('从已结算仓库返回')
         label = read_area(self.ctx, self.last_screenshot, '画面-通用', '左上角-区域')
         if ''.join(label.split()) not in {gt(word, 'game') for word in ('街区', '勘域', '区域')}:
-            return self.round_fail(f'{reason}复核后仍未识别返回落点')
+            return self.round_wait('返回中断后等待落点或已知阻挡页', wait=1)
         operation = BackToNormalWorld(self.ctx, ensure_normal_world=True)
         operation.timeout_seconds = min(20, max(0, self.timeout_seconds - self.operation_usage_time))
         result = execute_foreign_operation(operation)
         if not result.success:
-            return self.round_fail(f'{reason}通用返回失败：{result.status}', data=result.data)
+            return self.round_fail(f'{self.recovery_reason}通用返回失败：{result.status}', data=result.data)
         return self.round_success('已返回大世界')
 
     @node_from(from_name='返回中断后复核落点', status='从已结算仓库返回')

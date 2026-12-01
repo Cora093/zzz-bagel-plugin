@@ -60,9 +60,14 @@ class BagelExit(BagelOperation):
     @node_from(from_name='打开贝果暂停菜单', success=False, status='未识别贝果局内画面')
     @node_from(from_name='打开贝果暂停菜单', success=False, status=BagelOperation.STATUS_TIMEOUT)
     @node_from(from_name='点击贝果退出', success=False, status='未找到 按钮-退出战斗')
+    @node_from(from_name='点击贝果退出', success=False, status='点击失败 按钮-退出战斗')
     @node_from(from_name='点击贝果退出', success=False, status=BagelOperation.STATUS_TIMEOUT)
     @node_from(from_name='确认贝果退出', success=False, status='未识别贝果退出提示')
+    @node_from(from_name='确认贝果退出', success=False, status='未找到 确认')
+    @node_from(from_name='确认贝果退出', success=False, status='点击失败 确认')
     @node_from(from_name='确认贝果退出', success=False, status=BagelOperation.STATUS_TIMEOUT)
+    @node_from(from_name='等待贝果结算', success=False, status='未找到 继续')
+    @node_from(from_name='等待贝果结算', success=False, status='点击失败 继续')
     @node_from(from_name='等待贝果结算', success=False, status=BagelOperation.STATUS_TIMEOUT)
     @node_from(from_name='等待结算仓库', success=False, status=BagelOperation.STATUS_TIMEOUT)
     @operation_node(name='退出中断后等待画面', screenshot_before_round=False)
@@ -107,8 +112,6 @@ class BagelExit(BagelOperation):
             self.menu_esc_presses += 1
             self.ctx.controller.btn_press('esc', press_time=0.1)
             return self.round_wait(f'ESC 打开暂停菜单（第 {self.menu_esc_presses} 次）', wait=1.2)
-        if self.recovery_reason:
-            return self.round_fail(f'{self.recovery_reason}恢复后仍无法识别退出画面')
         return self.round_retry('未识别贝果局内画面', wait=1)
 
     @node_from(from_name='打开贝果暂停菜单')
