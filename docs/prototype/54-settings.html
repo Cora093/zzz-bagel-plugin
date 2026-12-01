@@ -1,0 +1,598 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>原型 v2 · 贝果设置页 #54</title>
+<!--
+  PROTOTYPE，用完即弃。问题：贝果设置页（main @ d1ecb06）怎么重组。
+  4 个版本同页，?variant=0|A|B|C 切换，← → 键也能切。配置只在内存里，不写任何文件。
+  0 = 现状复刻；A = 分组折叠；B = 一屏句式 + 弹窗；C = 标签页 + 运行预览。
+-->
+<style>
+:root{
+  --accent:#009faa; --accent-soft:#e3f5f6; --text:#1a1a1a; --sub:#5f6368; --faint:#8a8f96;
+  --card:#ffffff; --line:#e5e7eb; --bg:#f3f4f6; --body:#fafbfc;
+  --ok:#0f7b3f; --ok-bg:#eaf6ee; --err:#a4262c; --err-bg:#fdecee; --warn:#805000; --warn-bg:#fff8eb;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:#dfe3e8;font:14px/1.5 "Microsoft YaHei UI","Segoe UI",sans-serif;color:var(--text)}
+button{font:inherit;color:inherit;cursor:pointer}
+select,input{font:inherit}
+
+/* 原型元信息条：不属于设计 */
+.meta{max-width:1280px;margin:14px auto 8px;display:flex;gap:12px;align-items:center;padding:0 4px}
+.meta b{font-size:15px}
+.meta .idea{color:#444;flex:1}
+.meta button{border:1px solid #b8bec6;background:#fff;border-radius:6px;padding:4px 12px}
+
+/* 一条龙窗口外壳 */
+.win{max-width:1280px;height:calc(100vh - 140px);min-height:680px;margin:0 auto 90px;background:var(--bg);border-radius:10px;box-shadow:0 10px 40px rgba(0,0,0,.18);display:flex;flex-direction:column;overflow:hidden;border:1px solid #c9ced6}
+.titlebar{height:38px;display:flex;align-items:center;padding:0 14px;font-size:12px;color:#555;gap:8px;flex:none}
+.titlebar .dots{margin-left:auto;letter-spacing:18px;color:#999}
+.shell{flex:1;display:flex;min-height:0}
+.rail{width:52px;flex:none;display:flex;flex-direction:column;align-items:center;gap:6px;padding-top:6px}
+.rail i{width:36px;height:36px;border-radius:6px;display:grid;place-items:center;color:#666}
+.rail i.cur{background:#e6e8eb;position:relative}
+.rail i.cur:before{content:"";position:absolute;left:-2px;top:11px;width:3px;height:14px;border-radius:2px;background:var(--accent)}
+.page{flex:1;background:#f9fafb;border-top-left-radius:8px;border:1px solid var(--line);border-right:0;border-bottom:0;overflow:auto;position:relative}
+.inner{max-width:1000px;margin:0 auto;padding:26px 36px 60px}
+.svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.svg.l{width:20px;height:20px}
+
+/* 通用控件 */
+.hdr{display:flex;align-items:flex-start;gap:10px;margin-bottom:18px}
+.hdr h1{font-size:22px;font-weight:600;margin:0}
+.hdr .cap{font-size:12px;color:var(--sub)}
+.hdr .sp{flex:1}
+.tbtn{border:0;background:transparent;padding:5px 10px;border-radius:5px;color:var(--text)}
+.tbtn:hover{background:#eceef1}
+.tbtn.acc{color:var(--accent)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px}
+.cap{font-size:12px;color:var(--sub)}
+.seg{display:inline-flex;background:#f1f2f4;border:1px solid var(--line);border-radius:6px;padding:2px;gap:2px}
+.seg button{border:0;background:transparent;padding:4px 14px;border-radius:4px;min-width:64px}
+.seg button.on{background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.12);color:var(--accent);font-weight:600}
+.seg button:disabled{color:#b5b9bf;cursor:not-allowed}
+.sw{width:40px;height:20px;border-radius:10px;border:1px solid #8a8f96;background:#fff;position:relative;padding:0;vertical-align:middle}
+.sw span{position:absolute;top:3px;left:3px;width:12px;height:12px;border-radius:50%;background:#5f6368;transition:.15s}
+.sw.on{background:var(--accent);border-color:var(--accent)}
+.sw.on span{left:23px;background:#fff}
+.swl{font-size:13px;color:var(--sub);margin-left:6px;min-width:14px;display:inline-block}
+.spin{display:inline-flex;align-items:center;border:1px solid #d0d4da;border-radius:5px;background:#fff;height:30px;vertical-align:middle}
+.spin input{width:52px;border:0;text-align:center;outline:none;background:transparent}
+.spin button{border:0;background:transparent;width:24px;height:28px;color:#555}
+.spin button:hover{background:#f1f2f4}
+select.sel{height:30px;border:1px solid #d0d4da;border-radius:5px;background:#fff;padding:0 8px;min-width:120px}
+.tag{display:inline-block;border:1px solid #dfe2e7;background:#fff;border-radius:4px;padding:1px 9px;font-size:12px;margin:2px 4px 2px 0}
+.q{font-weight:700;font-size:13px;min-width:26px;text-align:center}
+.q.C{color:#404650;background:#edf0f4;border-color:#bcc3cd}
+.q.B{color:#145b87;background:#e8f3fc;border-color:#8db9d9}
+.q.A{color:#6939a0;background:#f1eafb;border-color:#b99bd9}
+.q.S{color:#795200;background:#fff3d6;border-color:#d8b366}
+.q.Z{color:#a32849;background:#ffe9ef;border-color:#dd97aa}
+.chip{display:inline-flex;align-items:center;gap:4px;font-size:12px;border-radius:10px;padding:1px 9px;background:#f1f2f4;color:#444;margin:1px 4px 1px 0}
+.chip.on{background:var(--accent-soft);color:#00737b}
+.chip.mod{background:#fff3d6;color:#795200}
+.note{border-radius:6px;padding:8px 12px;font-size:13px}
+.note.ok{background:var(--ok-bg);color:var(--ok)}
+.note.err{background:var(--err-bg);color:var(--err)}
+.note.warn{background:var(--warn-bg);color:var(--warn);border:1px solid #e8d3a7}
+.note.info{background:#eef4fb;color:#24527a}
+.red{color:var(--err)} .grey{color:var(--faint)}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mt8{margin-top:8px}.mt12{margin-top:12px}.mt16{margin-top:16px}
+.link{color:var(--accent);background:none;border:0;padding:0}
+.link:hover{text-decoration:underline}
+
+/* 步骤编辑器 */
+.step{border:1px solid var(--line);border-radius:6px;padding:10px 12px;background:#fff;margin-bottom:8px;display:grid;grid-template-columns:56px 1fr auto;gap:6px 12px;align-items:start}
+.step .lbl{font-size:12px;color:var(--sub);padding-top:4px}
+.pick{border:1px solid #dfe2e7;background:#fff;border-radius:4px;padding:1px 9px;font-size:12px;margin:2px 4px 2px 0}
+.pick.sel{border-color:var(--accent);background:var(--accent-soft);color:#00737b;font-weight:600}
+.pick.q.sel{outline:2px solid var(--accent);outline-offset:0}
+.pick.q:not(.sel){opacity:.45}
+.ibtn{border:0;background:transparent;border-radius:4px;width:26px;height:26px;color:#666}
+.ibtn:hover{background:#f1f2f4}
+.mini-table{display:grid;grid-template-columns:auto 1fr 1fr;gap:6px 16px;align-items:center;font-size:13px}
+
+/* ===== 版本 0 现状 ===== */
+.v0 .blk{margin-bottom:18px}
+.v0 .grid3{display:grid;grid-template-columns:auto auto 1fr;gap:12px 16px;align-items:center;padding:16px 20px}
+.v0 .swcard{display:flex;align-items:center;gap:16px;padding:0 20px;height:88px}
+.v0 .swcard .t{flex:1}
+.v0 .sec-h{display:flex;align-items:center;gap:12px;padding:17px 22px 17px 20px;border-bottom:1px solid var(--line);font-weight:600}
+.v0 .sec-b{background:var(--body);padding:20px 22px 22px 60px;border-radius:0 0 8px 8px;display:flex;flex-direction:column;gap:14px}
+.v0 .bl{display:grid;grid-template-columns:auto 1fr auto 1fr;gap:12px 16px;align-items:center}
+
+/* ===== 版本 A 分组折叠 ===== */
+.va .glabel{font-size:13px;font-weight:600;color:#333;margin:20px 0 8px 2px;display:flex;align-items:center;gap:8px}
+.va .glabel .cap{font-weight:400}
+.va .rowcard{display:flex;align-items:center;gap:14px;padding:12px 18px;min-height:62px;border-top:1px solid var(--line)}
+.va .rowcard:first-child{border-top:0}
+.va .rowcard .ico{color:#444}
+.va .rowcard .t{flex:1;min-width:0}
+.va .rowcard .t .cap{margin-top:1px}
+.va .rowcard.sub{padding-left:52px;background:var(--body);min-height:52px}
+.va .exp{margin-bottom:6px}
+.va .exp-h{display:flex;align-items:center;gap:14px;padding:12px 18px;min-height:66px;cursor:pointer;user-select:none}
+.va .exp-h:hover{background:#fcfcfd}
+.va .exp-h .t{flex:1;min-width:0}
+.va .exp-h .chev{transition:.15s;color:#666}
+.va .exp.open .exp-h .chev{transform:rotate(180deg)}
+.va .exp-b{display:none;border-top:1px solid var(--line);background:var(--body);border-radius:0 0 8px 8px}
+.va .exp.open .exp-b{display:block}
+.va .exp-b .in{padding:14px 18px 16px 52px;border-top:1px solid #eef0f2}
+.va .exp-b .in:first-child{border-top:0}
+.va .bl2{display:grid;grid-template-columns:repeat(4,auto 1fr);gap:10px 12px;align-items:center}
+.va .badge{font-size:11px;border-radius:9px;padding:0 8px}
+.va .badge.def{background:#f1f2f4;color:#777}
+.va .badge.mod{background:#fff3d6;color:#795200}
+
+/* ===== 版本 B 句式 + 弹窗 ===== */
+.vb .hero{padding:22px 26px}
+.vb .sentence{font-size:18px;line-height:2.4;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
+.vb .pill{appearance:none;border:1px solid #c9e7ea;background:var(--accent-soft);color:#00646b;font-weight:600;border-radius:16px;padding:2px 28px 2px 14px;font-size:16px;height:34px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%2300646b' fill='none' stroke-width='1.5'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center}
+.vb .pill:disabled{background-color:#f1f2f4;border-color:#e1e3e6;color:#777;background-image:none;padding-right:14px}
+.vb .spin.big{height:34px;border-radius:17px;border-color:#c9e7ea;background:var(--accent-soft)}
+.vb .spin.big input{font-weight:600;color:#00646b;font-size:16px;width:56px}
+.vb .spin.big button{color:#00646b;height:32px;line-height:1}
+.vb .pill,.vb .spin input,.vb .spin button{line-height:1.2}
+.vb .spin{line-height:1.2}
+.vb .sentence>span{line-height:1.4}
+.vb .sub-sentence{font-size:15px;line-height:2.3;color:#333;border-top:1px dashed var(--line);margin-top:10px;padding-top:8px;display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+.vb .sub-sentence .pill{font-size:14px;height:30px}
+.vb .checks{display:flex;flex-direction:column;gap:6px;margin-top:14px}
+.vb .ck{display:flex;align-items:center;gap:8px;font-size:13px}
+.vb .ck.ok{color:var(--ok)} .vb .ck.err{color:var(--err)} .vb .ck.warn{color:var(--warn)} .vb .ck.info{color:#24527a}
+.vb .list{margin-top:20px}
+.vb .lh{font-size:13px;font-weight:600;margin:0 0 8px 2px;display:flex;gap:8px;align-items:baseline}
+.vb .li{display:grid;grid-template-columns:22px 120px 1fr auto auto;gap:12px;align-items:center;padding:12px 18px;border-top:1px solid var(--line)}
+.vb .li:first-child{border-top:0}
+.vb .li .name{font-weight:600}
+.vb .li .sum{color:#444;font-size:13px}
+.vb .mask{position:fixed;inset:0;background:rgba(0,0,0,.28);display:flex;align-items:center;justify-content:center;z-index:5}
+.vb .dlg{width:640px;max-height:90%;overflow:auto;background:#fff;border-radius:10px;box-shadow:0 20px 50px rgba(0,0,0,.25)}
+.vb .dlg-h{padding:20px 24px 4px;font-size:18px;font-weight:600}
+.vb .dlg-b{padding:8px 24px 18px;display:flex;flex-direction:column;gap:12px}
+.vb .dlg-f{background:#f3f4f6;padding:14px 24px;display:flex;justify-content:flex-end;gap:8px;border-radius:0 0 10px 10px}
+.vb .btn{border:1px solid #d0d4da;background:#fff;border-radius:5px;padding:5px 18px}
+.vb .btn.pri{background:var(--accent);border-color:var(--accent);color:#fff}
+.vb .bl2{display:grid;grid-template-columns:auto 1fr auto 1fr;gap:10px 14px;align-items:center}
+.vb .presets{display:flex;gap:8px;flex-wrap:wrap}
+
+/* ===== 版本 C 标签页 + 运行预览 ===== */
+.vc .cols{display:grid;grid-template-columns:1fr 310px;gap:20px;align-items:start}
+.vc .tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:14px}
+.vc .tabs button{border:0;background:transparent;padding:8px 14px;position:relative;color:#555}
+.vc .tabs button.on{color:var(--text);font-weight:600}
+.vc .tabs button.on:after{content:"";position:absolute;left:14px;right:14px;bottom:-1px;height:3px;border-radius:2px;background:var(--accent)}
+.vc .tabs .dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#d99b00;margin-left:5px;vertical-align:middle}
+.vc .tabs .dot.err{background:var(--err)}
+.vc .fr{display:grid;grid-template-columns:150px 1fr;gap:6px 18px;padding:14px 20px;border-top:1px solid var(--line);align-items:start}
+.vc .fr:first-child{border-top:0}
+.vc .fr .k{font-weight:600;padding-top:4px}
+.vc .fr .k .cap{font-weight:400;display:block}
+.vc .side{position:sticky;top:0;padding:16px 18px}
+.vc .side h3{margin:0 0 10px;font-size:15px}
+.vc .pv{display:flex;flex-direction:column;gap:2px}
+.vc .pv button{display:flex;gap:8px;text-align:left;border:0;background:transparent;padding:6px 8px;border-radius:5px;font-size:13px;line-height:1.55}
+.vc .pv button:hover{background:#f1f2f4}
+.vc .pv .n{color:var(--faint);flex:none;width:14px}
+.vc .side .ck{font-size:13px;display:flex;gap:6px;align-items:flex-start;margin:4px 0}
+.vc .side .ck.ok{color:var(--ok)} .vc .side .ck.err{color:var(--err)} .vc .side .ck.warn{color:var(--warn)} .vc .side .ck.info{color:#24527a}
+.vc .bl2{display:grid;grid-template-columns:auto 1fr auto 1fr;gap:10px 14px;align-items:center}
+
+/* 原型浮动切换条 */
+.switcher{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#1d2026;color:#fff;border-radius:22px;display:flex;align-items:center;gap:6px;padding:5px 8px;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:50;font-size:13px}
+.switcher button{background:transparent;border:0;color:#fff;width:30px;height:30px;border-radius:15px;font-size:16px}
+.switcher button:hover{background:#3a3f48}
+.switcher .lab{min-width:220px;text-align:center}
+.switcher .sep{width:1px;height:18px;background:#4a4f58;margin:0 4px}
+.switcher .txt{width:auto;padding:0 12px;font-size:13px}
+.drawer{position:fixed;right:16px;top:16px;bottom:78px;width:480px;background:#fff;border:1px solid #c9ced6;border-radius:10px;box-shadow:0 10px 40px rgba(0,0,0,.2);z-index:40;overflow:auto;padding:16px 18px;display:none;font-size:13px}
+.drawer.show{display:block}
+.drawer h3{margin:4px 0 10px;font-size:15px}
+.drawer table{border-collapse:collapse;width:100%}
+.drawer td,.drawer th{border-bottom:1px solid #eee;padding:6px 6px;text-align:left;vertical-align:top}
+.drawer th{font-size:12px;color:#666;font-weight:600}
+.drawer pre{background:#f6f7f9;border-radius:6px;padding:10px;font-size:12px;white-space:pre-wrap}
+.toast{position:fixed;left:50%;top:70px;transform:translateX(-50%);background:#323232;color:#fff;padding:8px 16px;border-radius:6px;z-index:60;font-size:13px;display:none}
+</style>
+</head>
+<body>
+<div class="meta"><b id="mTitle"></b><span class="idea" id="mIdea"></span><button data-act="drawer" data-k="ana">设计分析</button><button data-act="drawer" data-k="state">配置值</button></div>
+<div class="win">
+  <div class="titlebar"><span>一条龙</span><span class="grey">· 应用设置 · 贝果计划</span><span class="dots">— ▢ ✕</span></div>
+  <div class="shell">
+    <div class="rail"><i>⌂</i><i>▶</i><i class="cur">☰</i><i>◷</i><i>⚙</i></div>
+    <div class="page" id="page"></div>
+  </div>
+</div>
+<div class="drawer" id="drawer"></div>
+<div class="toast" id="toast"></div>
+<div class="switcher">
+  <button data-act="prev">←</button><span class="lab" id="sLab"></span><button data-act="next">→</button>
+  <span class="sep"></span><button class="txt" data-act="resetall">恢复默认值</button>
+</div>
+
+<script>
+// ---------- 数据（与 defs.py / config.py 一致；路线与房间就绪情况是模拟的） ----------
+const MODES=[['run','跑刀'],['keycard','开房卡']];
+const MAPS=['雅努斯幻境','城郊幻境'];
+const DIFFS=['高危','困难','常规'];
+const ROOMS={'风蚀公路汽车旅馆二层':['风蚀公路_低','风蚀公路_高'],'无力野人镇芝邦邦餐厅':['野人镇_东','野人镇_西'],'无力野人镇仓储中心二层板房':[]};
+const RUN_ROUTES={'雅努斯幻境':3,'城郊幻境':0}; // 模拟：城郊没有开启的跑刀路线
+const BL_TYPES=['材料','战术道具','装备','战术棱镜','门禁卡','蓝图','贵重物品','特殊奖励'];
+const BL_OPTS=[['不限制',''],['C','C'],['B 及以下','B'],['A 及以下','A'],['S 及以下','S'],['全部','Z']];
+const CLEAN_TYPES=['贵重物品','战术棱镜','其他','装备','战术道具','门禁卡'];
+const QUALS=['C','B','A','S','Z'];
+const DEFAULT_STEPS=[[['贵重物品','战术棱镜'],['C','B','A','S']],[['其他'],['C','B','A']]];
+const DEF={mode:'run',map:'雅努斯幻境',difficulty:'高危',room:'风蚀公路汽车旅馆二层',reserve:0,autoBuy:false,buyCount:1,
+  success:1,failure:5,blueprint:true,blacklist:{},skipLow:false,autoSale:true,interval:5,cleanMode:'default',steps:[]};
+const GROUPS={run:['mode','map','difficulty','success'],keycard:['room','reserve','autoBuy','buyCount'],stop:['failure'],
+  pickup:['blueprint','blacklist','skipLow'],sale:['autoSale','interval','cleanMode','steps']};
+let S=JSON.parse(JSON.stringify(DEF));
+const UI={open:new Set(['A-run']),tab:'run',modal:null,showDefault:false,drawer:null};
+const VARIANTS=[
+  ['0','现状（main）','把 main 的设置页按原顺序复刻，作为对照：8 块内容全部平铺展开。'],
+  ['A','分组折叠','常用项平铺在上；策略类收进可折叠分组，标题行显示当前值摘要和「已修改」标记。'],
+  ['B','一屏句式 + 弹窗','一句话写清「跑什么、跑几次」，下面一张清单列策略摘要；少改的明细进弹窗编辑。'],
+  ['C','标签页 + 运行预览','左侧按「运行 / 拾取 / 出售」分标签，右侧常驻用自然语言写的「本次会怎么跑」和启动检查。'],
+];
+const QP=new URLSearchParams(location.search);
+let cur=QP.get('variant')||'A';
+// 截图辅助参数：mode / open / modal / tab
+if(QP.get('mode'))S.mode=QP.get('mode');
+if(QP.get('open'))QP.get('open').split(',').forEach(x=>UI.open.add('A-'+x));
+if(QP.get('modal'))UI.modal=QP.get('modal');
+if(QP.get('tab'))UI.tab=QP.get('tab');
+if(!VARIANTS.some(v=>v[0]===cur)) cur='A';
+
+// ---------- 小工具 ----------
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const keycard=()=>S.mode==='keycard';
+const diff=()=>keycard()?'高危':S.difficulty;
+const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+const modified=g=>GROUPS[g].some(k=>!same(S[k],DEF[k]));
+const IC={
+  play:'<path d="M6 4l10 6-10 6z"/>',map:'<path d="M3 5l5-2 4 2 5-2v12l-5 2-4-2-5 2z"/><path d="M8 3v12M12 5v12"/>',
+  gauge:'<path d="M3 14a7 7 0 1 1 14 0"/><path d="M10 14l3-4"/>',count:'<path d="M4 4h12v12H4z"/><path d="M8 8h4M8 12h4"/>',
+  stop:'<circle cx="10" cy="10" r="7"/><path d="M7.5 7.5h5v5h-5z"/>',doc:'<path d="M5 3h7l3 3v11H5z"/><path d="M12 3v3h3"/>',
+  filter:'<path d="M3 4h14l-5 6v5l-4 2v-7z"/>',skip:'<path d="M4 4l8 6-8 6zM15 4v12"/>',tag:'<path d="M3 3h7l7 7-7 7-7-7z"/><circle cx="7" cy="7" r="1.2"/>',
+  key:'<circle cx="7" cy="10" r="3.5"/><path d="M10.5 10H17M14 10v3M16 10v2"/>',cart:'<path d="M3 4h2l2 9h9l2-6H6"/><circle cx="8" cy="16" r="1"/><circle cx="15" cy="16" r="1"/>',
+  box:'<path d="M3 6l7-3 7 3v8l-7 3-7-3z"/><path d="M3 6l7 3 7-3M10 9v8"/>',chev:'<path d="M5 8l5 5 5-5"/>',
+  check:'<path d="M4 10l4 4 8-8"/>',warn:'<path d="M10 3l8 14H2z"/><path d="M10 8v4M10 14.5v.5"/>',info:'<circle cx="10" cy="10" r="7"/><path d="M10 9v5M10 6.5v.5"/>',
+  x:'<path d="M5 5l10 10M15 5L5 15"/>',up:'<path d="M5 12l5-5 5 5"/>',down:'<path d="M5 8l5 5 5-5"/>',edit:'<path d="M4 16l1-4 8-8 3 3-8 8z"/>',
+  shield:'<path d="M10 2l6 3v5c0 4-3 6.5-6 8-3-1.5-6-4-6-8V5z"/>',
+};
+const ic=(n,cls='')=>`<svg class="svg ${cls}" viewBox="0 0 20 20">${IC[n]}</svg>`;
+function seg(k,opts,val,disabled=[]){return `<span class="seg">${opts.map(o=>{const [v,t]=Array.isArray(o)?o:[o,o];
+  return `<button class="${v===val?'on':''}" data-act="set" data-k="${k}" data-v="${esc(v)}" ${disabled.includes(v)?'disabled':''}>${esc(t)}</button>`}).join('')}</span>`}
+const sw=(k,lbl=true)=>`<button class="sw ${S[k]?'on':''}" data-act="toggle" data-k="${k}"><span></span></button>${lbl?`<span class="swl">${S[k]?'开':'关'}</span>`:''}`;
+const spin=(k,min,max,cls='')=>`<span class="spin ${cls}"><button data-act="inc" data-k="${k}" data-d="-1" data-min="${min}" data-max="${max}">−</button><input data-bind="${k}" data-min="${min}" data-max="${max}" value="${S[k]}"><button data-act="inc" data-k="${k}" data-d="1" data-min="${min}" data-max="${max}">+</button></span>`;
+const sel=(k,opts,cls='sel',disabled=false)=>`<select class="${cls}" data-bind="${k}" ${disabled?'disabled':''}>${opts.map(o=>{const [v,t]=Array.isArray(o)?o:[o,o];return `<option value="${esc(v)}" ${String(v)===String(S[k])?'selected':''}>${esc(t)}</option>`}).join('')}</select>`;
+const tag=t=>`<span class="tag ${QUALS.includes(t)?'q '+t:''}">${esc(t)}</span>`;
+const tags=a=>a.map(tag).join('');
+const blSel=t=>`<select class="sel" data-bl="${t}">${BL_OPTS.map(([txt,v])=>`<option value="${v}" ${(S.blacklist[t]||'')===v?'selected':''}>${txt}</option>`).join('')}</select>`;
+const roomOpts=()=>Object.keys(ROOMS);
+
+// ---------- 摘要与检查 ----------
+function blSummary(){const e=Object.entries(S.blacklist);if(!e.length)return '不限制';
+  return e.map(([t,q])=>`${t}${q==='Z'?'全部':q==='C'?' C':' ≤'+q}`).join('、');}
+function saleSummary(){if(!S.autoSale)return '关闭 · 只入仓，不出售';
+  return `每 ${S.interval} 次入仓出售 · ${S.cleanMode==='default'?'默认方案':`自定义 ${S.steps.length} 步`}`;}
+function stopSummary(){return `成功 ${S.success||'不限'} 次 · 连续失败 ${S.failure} 次`;}
+function runSentence(){return `${keycard()?'开房卡':'跑刀'} · ${S.map} · ${diff()}`;}
+function checks(){
+  const out=[];
+  if(keycard()){
+    const sp=ROOMS[S.room]||[];
+    out.push(sp.length?['ok',`房间就绪：可用出生点 ${sp.join('、')}`]:['err',`${S.room}：没有出生点开启入口段，无法启动`]);
+  }else{
+    const n=RUN_ROUTES[S.map];
+    out.push(n?['ok',`${S.map}已开启 ${n} 条跑刀路线`]:['err',`${S.map}没有开启的跑刀路线，无法启动`]);
+    if(S.difficulty!=='高危') out.push(['warn','困难 / 常规需改开「-非高危」路线']);
+  }
+  if(S.autoSale&&S.cleanMode==='custom'){
+    const bad=S.steps.map((s,i)=>(!s.types.length||!s.quals.length)?i+1:0).filter(Boolean);
+    if(!S.steps.length) out.push(['err','自定义出售还没有步骤，无法启动']);
+    else if(bad.length) out.push(['err',`自定义出售第 ${bad.join('、')} 步未选全，无法启动`]);
+    const z=S.steps.some(s=>s.quals.includes('Z'));const gold=S.steps.some(s=>s.types.includes('其他')&&s.quals.includes('S'));
+    if(z) out.push(['warn','会出售红色（Z）物品']);
+    if(gold) out.push(['warn','会出售金色蓝图']);
+  }
+  if(!S.success) out.push(['info','不限成功次数：直到连续失败上限、满仓异常或手动停止']);
+  return out;
+}
+const ckIcon={ok:'check',err:'x',warn:'warn',info:'info'};
+
+// ---------- 共用片段（只共享小块，不共享布局） ----------
+function defaultSchemeTable(){
+  return `<div class="mini-table"><span class="cap">顺序</span><span class="cap">物品类型</span><span class="cap">品质</span>
+  ${DEFAULT_STEPS.map(([t,q],i)=>`<span class="cap">第 ${i+1} 步</span><span>${tags(t)}</span><span>${tags(q)}</span>`).join('')}</div>`;
+}
+const defaultKeepLine=()=>`<span class="cap">保留：金色蓝图（S 其他）、全部 Z 品质、装备、战术道具、门禁卡</span>`;
+function stepsEditor(){
+  return `${S.steps.map((s,i)=>`<div class="step">
+    <span class="lbl">第 ${i+1} 步</span>
+    <div><div>${CLEAN_TYPES.map(t=>`<button class="pick ${s.types.includes(t)?'sel':''}" data-act="stype" data-i="${i}" data-v="${t}">${t}</button>`).join('')}</div>
+      <div>${QUALS.map(q=>`<button class="pick q ${q} ${s.quals.includes(q)?'sel':''}" data-act="squal" data-i="${i}" data-v="${q}">${q}</button>`).join('')}</div></div>
+    <div class="row"><button class="ibtn" data-act="smove" data-i="${i}" data-d="-1" ${i?'':'disabled'}>${ic('up')}</button><button class="ibtn" data-act="smove" data-i="${i}" data-d="1" ${i<S.steps.length-1?'':'disabled'}>${ic('down')}</button><button class="ibtn" data-act="sdel" data-i="${i}">${ic('x')}</button></div>
+  </div>`).join('')}${S.steps.length?'':'<div class="cap">还没有步骤。每步选类型和品质，同时符合才出售，从上到下执行。</div>'}
+  <button class="tbtn acc" data-act="sadd">＋ 新增出售步骤</button>`;
+}
+function saleWarnings(){
+  const w=checks().filter(c=>c[0]!=='ok'&&c[0]!=='info'&&/出售/.test(c[1]));
+  return w.map(([lv,t])=>`<div class="note ${lv==='err'?'err':'warn'}">${t}</div>`).join('');
+}
+
+// ========== 版本 0：现状 ==========
+function V0(){
+  const kc=keycard();
+  const mapHint=kc?'<span class="cap">雅努斯幻境还没有登记开房卡房间</span>':(RUN_ROUTES[S.map]?'':`<span class="cap red">${S.map}没有开启的跑刀路线，无法启动。</span>`);
+  const sp=ROOMS[S.room]||[];
+  return `<div class="v0">
+  <div class="hdr"><div><h1>贝果计划</h1><div class="cap">设置仅用于当前账号和应用组</div></div><span class="sp"></span><button class="tbtn">使用说明</button><button class="tbtn">打开路线编辑器</button></div>
+  <div class="card blk grid3">
+    <span>模式</span>${seg('mode',MODES,S.mode)}<span></span>
+    <span>地图</span>${seg('map',MAPS,S.map,kc?['雅努斯幻境']:[])}<span>${mapHint}</span>
+    <span>难度</span>${seg('difficulty',DIFFS,diff(),kc?['困难','常规']:[])}<span class="cap">${kc?'开房卡固定高危':''}</span>
+  </div>
+  ${kc?`<div class="card blk" style="padding:16px 20px;display:flex;flex-direction:column;gap:10px">
+    <div class="row" style="gap:12px">房间 ${sel('room',roomOpts())}</div>
+    <div class="cap ${sp.length?'':'red'}">${sp.length?'可用出生点：'+sp.join('、'):'没有出生点开启入口段'}</div>
+    <div class="row">仓库保留 ${spin('reserve',0,999)} 张门禁卡</div>
+    <div class="row" style="gap:12px">是否自动购买房卡 ${sw('autoBuy')}</div>
+    <div class="row" style="${S.autoBuy?'':'opacity:.45'}">确定购买房卡数量 ${spin('buyCount',1,30)} 张</div>
+    <div class="cap">上限30张</div></div>`:''}
+  <div class="card blk" style="padding:18px">
+    <div class="row">累计成功 ${spin('success',0,1000)} 次 或 连续失败 ${spin('failure',1,10)} 次后结束任务</div>
+    <div class="cap mt8">成功次数为 0 表示不限；全局或同一路线连续失败达到上限时结束。</div></div>
+  <div class="card blk swcard">${ic('doc','l')}<div class="t">蓝图优先<div class="cap">局内优先拾取蓝图</div></div>${sw('blueprint')}</div>
+  <div class="card blk"><div class="sec-h">${ic('filter','l')}入箱黑名单</div><div class="sec-b">
+    <div class="cap">中途开箱和整理背包时，名单内的物品不拖进安全箱，搜完随「全部拾取」进背包；安全箱留出的空位会自动装入地面和全部拾取的高价值物品。最后一个容器及退出前不再限制，按优先级填满安全箱。</div>
+    <div class="bl"><span class="cap">物品类型</span><span class="cap">品质上限</span><span class="cap">物品类型</span><span class="cap">品质上限</span>
+    ${BL_TYPES.map(t=>`${tag(t)}<span>${blSel(t)}</span>`).join('')}</div></div></div>
+  <div class="card blk swcard">${ic('skip','l')}<div class="t">低出货跳过<div class="cap">机械保险箱出货不超过 3 格、公文包不超过 1 格时直接关闭，不搬运也不全部拾取</div></div>${sw('skipLow')}</div>
+  <div class="card blk"><div class="sec-h">${ic('tag','l')}<span style="flex:1">自动出售</span>${sw('autoSale')}</div>
+    ${S.autoSale?`<div class="sec-b">
+      <div class="row">每累计入仓 ${spin('interval',1,999)} 次后出售</div>
+      <div><b style="color:#805000">已有库存也会出售</b><div class="cap">安全箱内符合出售条件的物品也可能被出售。</div></div>
+      <hr style="border:0;border-top:1px solid var(--line);margin:0">
+      <div class="row" style="gap:20px"><b>出售范围</b>${seg('cleanMode',[['default','默认'],['custom','自定义']],S.cleanMode)}</div>
+      ${S.cleanMode==='default'?`<div class="cap">按以下顺序出售，每一步都需同时符合物品类型和品质。</div>${defaultSchemeTable()}
+        <div class="note ok" style="border:1px solid #b6d8c2">金色蓝图默认保留</div><div class="cap">同时保留全部 <b>Z</b> 品质，以及装备、战术道具和门禁卡。</div>`
+       :`<div class="cap">每步都要选择类型和品质，同时符合才出售。按从上到下的顺序执行。</div>${stepsEditor()}${saleWarnings()}`}
+    </div>`:`<div class="cap" style="padding:13px 22px 15px 60px">只入仓，不出售。</div>`}
+  </div></div>`;
+}
+
+// ========== 版本 A：分组折叠 ==========
+function expA(id,icon,title,sub,body,{right='',group}={}){
+  const open=UI.open.has('A-'+id);const mod=group&&modified(group);
+  return `<div class="card exp ${open?'open':''}"><div class="exp-h" data-act="open" data-k="A-${id}">
+    <span class="ico">${ic(icon,'l')}</span><div class="t"><div class="row" style="gap:8px">${title}${group?`<span class="badge ${mod?'mod':'def'}">${mod?'已修改':'默认'}</span>`:''}</div><div class="cap">${sub}</div></div>
+    ${right?`<span data-stop>${right}</span>`:''}<span class="chev">${ic('chev')}</span></div>
+    <div class="exp-b">${body}</div></div>`;
+}
+function VA(){
+  const kc=keycard();const ck=checks();const bad=ck.filter(c=>c[0]==='err');
+  const top=bad.length?bad[0]:ck[0];
+  return `<div class="va">
+  <div class="hdr"><div><h1>贝果计划</h1><div class="cap">设置只对当前账号和应用组生效</div></div><span class="sp"></span><button class="tbtn">使用说明</button><button class="tbtn">路线编辑器</button></div>
+  <div class="note ${top[0]==='err'?'err':top[0]==='ok'?'ok':'warn'} row">${ic(ckIcon[top[0]])}${top[1]}${ck.length>1?`<span class="grey" style="margin-left:auto">另有 ${ck.length-1} 条提示</span>`:''}</div>
+
+  <div class="glabel">本次运行</div>
+  <div class="card">
+    <div class="rowcard"><span class="ico">${ic('play','l')}</span><div class="t">运行模式<div class="cap">${kc?'安全箱带 1 张门禁卡，开指定房间':'零携带、零投资入场'}</div></div>${seg('mode',MODES,S.mode)}</div>
+    <div class="rowcard"><span class="ico">${ic('map','l')}</span><div class="t">地图<div class="cap">${kc?'开房卡跟随房间，雅努斯幻境还没有登记房间':'两张图都可跑'}</div></div>${seg('map',MAPS,S.map,kc?['雅努斯幻境']:[])}</div>
+    <div class="rowcard"><span class="ico">${ic('gauge','l')}</span><div class="t">难度<div class="cap">${kc?'开房卡固定高危':S.difficulty==='高危'?'推荐装备价值 258000':'需改开「-非高危」路线，切换时会弹 10 秒提醒'}</div></div>${kc?'<span class="cap" style="font-size:14px;color:#333">高危</span>':seg('difficulty',DIFFS,S.difficulty)}</div>
+    <div class="rowcard"><span class="ico">${ic('count','l')}</span><div class="t">成功入仓次数<div class="cap">达到后结束任务；0 表示不限</div></div>${spin('success',0,1000)}</div>
+    ${kc?`<div class="rowcard"><span class="ico">${ic('key','l')}</span><div class="t">房间<div class="cap">${(ROOMS[S.room]||[]).length?'可用出生点 '+ROOMS[S.room].join('、'):'<span class="red">没有出生点开启入口段</span>'}</div></div>${sel('room',roomOpts())}</div>
+    <div class="rowcard"><span class="ico">${ic('box','l')}</span><div class="t">仓库保留<div class="cap">仓库里本房间的卡不多于这个数就结束；0 = 用到没卡</div></div>${spin('reserve',0,999)}<span>张</span></div>
+    <div class="rowcard"><span class="ico">${ic('cart','l')}</span><div class="t">没卡时自动购买<div class="cap">${S.autoBuy?`在商店买 ${S.buyCount} 张（上限 30）`:'关闭时没卡就结束任务'}</div></div>${S.autoBuy?`${spin('buyCount',1,30)}<span>张</span>`:''}${sw('autoBuy')}</div>`:''}
+  </div>
+
+  <div class="glabel">策略 <span class="cap">通常保持默认，展开可改</span></div>
+  ${expA('pickup','box','局内拾取',`蓝图优先 ${S.blueprint?'开':'关'} · 入箱黑名单 ${blSummary()} · 低出货跳过 ${S.skipLow?'开':'关'}`,`
+    <div class="in row"><div style="flex:1"><b>蓝图优先</b><div class="cap">蓝图优先于全部非蓝图入箱</div></div>${sw('blueprint')}</div>
+    <div class="in row"><div style="flex:1"><b>低出货跳过</b><div class="cap">机械保险箱 ≤3 格、公文包 ≤1 格时直接关闭，不搬运也不全部拾取</div></div>${sw('skipLow')}</div>
+    <div class="in"><div class="row"><b style="flex:1">入箱黑名单</b><span class="cap">每类选品质上限，不高于上限的不拖进安全箱，给地面高价值物品留空位；最后一个容器不限制</span></div>
+      <div class="bl2 mt12">${BL_TYPES.map(t=>`${tag(t)}<span>${blSel(t)}</span>`).join('')}</div></div>`,{group:'pickup'})}
+  ${expA('sale','tag','自动出售',saleSummary(),S.autoSale?`
+    <div class="in row"><span style="flex:1">每累计入仓</span>${spin('interval',1,999)}<span>次后出售</span></div>
+    <div class="in"><div class="row"><b style="flex:1">出售范围</b>${seg('cleanMode',[['default','默认'],['custom','自定义']],S.cleanMode)}</div>
+      <div class="mt12">${S.cleanMode==='default'?`${defaultSchemeTable()}<div class="mt8">${defaultKeepLine()}</div>`:stepsEditor()+saleWarnings()}</div></div>
+    <div class="in cap" style="color:#805000">⚠ 按范围出售整个仓库，已有库存和安全箱带回的物品也会被卖。</div>`
+    :`<div class="in cap">只入仓，不出售。</div>`,{right:sw('autoSale',false),group:'sale'})}
+  ${expA('stop','shield','失败保护',`连续失败 ${S.failure} 次停止`,`
+    <div class="in row"><div style="flex:1">连续失败上限<div class="cap">全局或同一路线连续失败达到上限就结束；成功入仓后清零。填 1 = 首次失败结算后停止</div></div>${spin('failure',1,10)}<span>次</span></div>`,{group:'stop'})}
+  </div>`;
+}
+
+// ========== 版本 B：一屏句式 + 弹窗 ==========
+function VB(){
+  const kc=keycard();
+  const items=[
+    ['shield','失败保护',`连续失败 ${S.failure} 次停止`,'stop','dlg-stop',''],
+    ['doc','蓝图优先',S.blueprint?'蓝图先入箱':'按品质与类型排序','pickup',null,sw('blueprint',false)],
+    ['filter','入箱黑名单',blSummary(),'pickup','dlg-bl',''],
+    ['skip','低出货跳过',S.skipLow?'保险箱 ≤3 格、公文包 ≤1 格直接关':'全部搜完','pickup',null,sw('skipLow',false)],
+    ['tag','自动出售',saleSummary(),'sale','dlg-sale',sw('autoSale',false)],
+  ];
+  const isMod=(name)=>({ '失败保护':!same(S.failure,DEF.failure),'蓝图优先':S.blueprint!==DEF.blueprint,'入箱黑名单':!same(S.blacklist,{}),
+     '低出货跳过':S.skipLow!==DEF.skipLow,'自动出售':['autoSale','interval','cleanMode','steps'].some(k=>!same(S[k],DEF[k]))})[name];
+  return `<div class="vb">
+  <div class="hdr"><div><h1>贝果计划</h1><div class="cap">设置只对当前账号和应用组生效</div></div><span class="sp"></span><button class="tbtn">使用说明</button><button class="tbtn">路线编辑器</button></div>
+  <div class="card hero">
+    <div class="sentence">${sel('mode',MODES,'pill')}<span>进入</span>${sel('map',kc?['城郊幻境']:MAPS,'pill',kc)}${kc?'<select class="pill" disabled><option>高危</option></select>':sel('difficulty',DIFFS,'pill')}
+      <span>，成功入仓</span>${spin('success',0,1000,'big')}<span>次后结束</span><span class="cap" style="font-size:12px">（0 = 不限）</span></div>
+    ${kc?`<div class="sub-sentence">开房间 ${sel('room',roomOpts(),'pill')}，仓库剩 ${spin('reserve',0,999)} 张时停；没卡时
+      ${sel('autoBuy',[['false','直接结束'],['true','自动买']],'pill')}${S.autoBuy?`${spin('buyCount',1,30)} 张`:''}</div>`:''}
+    <div class="checks">${checks().map(([lv,t])=>`<div class="ck ${lv}">${ic(ckIcon[lv])}${t}</div>`).join('')}</div>
+  </div>
+  <div class="list"><div class="lh">其他设置<span class="cap">首次核对一遍，之后很少需要改</span></div>
+    <div class="card">${items.map(([i,n,sum,_g,dlg,ctl])=>`<div class="li">${ic(i)}<span class="name">${n}</span><span class="sum">${esc(sum)}</span>
+      <span>${isMod(n)?'<span class="chip mod">已修改</span>':'<span class="chip">默认</span>'}</span>
+      <span class="row" style="justify-content:flex-end;min-width:110px">${ctl}${dlg?`<button class="tbtn acc" data-act="modal" data-k="${dlg}">调整</button>`:''}</span></div>`).join('')}</div>
+  </div>
+  ${UI.modal?modalB():''}</div>`;
+}
+function modalB(){
+  const m=UI.modal;let title='',body='';
+  if(m==='dlg-stop'){title='失败保护';body=`<div class="row">全局或同一路线连续失败 ${spin('failure',1,10)} 次后结束任务</div><div class="cap">成功入仓后清零；填 1 表示首次失败结算后就停止。</div>`;}
+  if(m==='dlg-bl'){title='入箱黑名单';body=`<div class="cap">中途开箱和整理背包时，不高于上限的物品不拖进安全箱，留出空位给地面拾取的高价值物品；最后一个容器及退出前不限制。</div>
+    <div class="presets"><span class="cap" style="align-self:center">快速设置：</span><button class="btn" data-act="blpreset" data-k="none">全部不限制</button><button class="btn" data-act="blpreset" data-k="low">低价值类 B 及以下（示例）</button></div>
+    <div class="bl2">${BL_TYPES.map(t=>`${tag(t)}<span>${blSel(t)}</span>`).join('')}</div>`;}
+  if(m==='dlg-sale'){title='自动出售';body=`<div class="row">开启 ${sw('autoSale')}</div>${S.autoSale?`
+    <div class="row">每累计入仓 ${spin('interval',1,999)} 次后出售一轮</div>
+    <div class="row" style="gap:16px"><b>出售范围</b>${seg('cleanMode',[['default','默认'],['custom','自定义']],S.cleanMode)}</div>
+    ${S.cleanMode==='default'?defaultSchemeTable()+defaultKeepLine():stepsEditor()+saleWarnings()}
+    <div class="note warn">按范围出售整个仓库，已有库存和安全箱带回的物品也会被卖。</div>`:'<div class="cap">只入仓，不出售。</div>'}`;}
+  return `<div class="mask" data-act="closemodal"><div class="dlg" data-stop><div class="dlg-h">${title}</div><div class="dlg-b">${body}</div>
+    <div class="dlg-f"><span class="cap" style="margin-right:auto;align-self:center">改动即时保存</span><button class="btn pri" data-act="closemodal">完成</button></div></div></div>`;
+}
+
+// ========== 版本 C：标签页 + 运行预览 ==========
+function VC(){
+  const kc=keycard();const ck=checks();
+  const tabErr=t=>ck.some(c=>c[0]==='err'&&(t==='sale'?/出售/.test(c[1]):!/出售/.test(c[1])));
+  const tabMod=t=>({run:modified('run')||modified('keycard')||modified('stop'),pickup:modified('pickup'),sale:modified('sale')})[t];
+  const tabs=[['run','运行'],['pickup','局内拾取'],['sale','仓库出售']];
+  let body='';
+  if(UI.tab==='run') body=`
+    <div class="fr"><div class="k">运行模式</div><div>${seg('mode',MODES,S.mode)}<div class="cap mt8">${kc?'安全箱带 1 张门禁卡，开指定房间':'零携带、零投资入场'}</div></div></div>
+    <div class="fr"><div class="k">地图</div><div>${seg('map',MAPS,S.map,kc?['雅努斯幻境']:[])}${kc?'<div class="cap mt8">雅努斯幻境还没有登记开房卡房间</div>':''}</div></div>
+    <div class="fr"><div class="k">难度</div><div>${kc?'<span>高危</span><span class="cap">（开房卡固定）</span>':seg('difficulty',DIFFS,S.difficulty)}</div></div>
+    ${kc?`<div class="fr"><div class="k">房间</div><div>${sel('room',roomOpts())}</div></div>
+    <div class="fr"><div class="k">门禁卡<span class="cap">保留与补货</span></div><div style="display:flex;flex-direction:column;gap:10px">
+      <div class="row">仓库剩 ${spin('reserve',0,999)} 张时结束 <span class="cap">0 = 用到没卡</span></div>
+      <div class="row">${sw('autoBuy',false)} 没卡时自动购买 ${S.autoBuy?`${spin('buyCount',1,30)} 张 <span class="cap">上限 30</span>`:''}</div></div></div>`:''}
+    <div class="fr"><div class="k">结束条件</div><div style="display:flex;flex-direction:column;gap:10px">
+      <div class="row">成功入仓 ${spin('success',0,1000)} 次 <span class="cap">0 = 不限</span></div>
+      <div class="row">连续失败 ${spin('failure',1,10)} 次 <span class="cap">全局或同一路线；成功后清零</span></div></div></div>`;
+  if(UI.tab==='pickup') body=`
+    <div class="fr"><div class="k">蓝图优先</div><div class="row">${sw('blueprint')}<span class="cap">蓝图优先于全部非蓝图入箱</span></div></div>
+    <div class="fr"><div class="k">低出货跳过</div><div class="row">${sw('skipLow')}<span class="cap">机械保险箱 ≤3 格、公文包 ≤1 格时直接关闭</span></div></div>
+    <div class="fr"><div class="k">入箱黑名单<span class="cap">品质上限</span></div><div><div class="cap" style="margin-bottom:10px">中途不高于上限的物品不拖进安全箱，给地面高价值物品留空位；最后一个容器不限制。</div>
+      <div class="bl2">${BL_TYPES.map(t=>`${tag(t)}<span>${blSel(t)}</span>`).join('')}</div></div></div>`;
+  if(UI.tab==='sale') body=`
+    <div class="fr"><div class="k">自动出售</div><div class="row">${sw('autoSale')}${S.autoSale?'':'<span class="cap">只入仓，不出售</span>'}</div></div>
+    ${S.autoSale?`<div class="fr"><div class="k">出售间隔</div><div class="row">每累计入仓 ${spin('interval',1,999)} 次</div></div>
+    <div class="fr"><div class="k">出售范围</div><div>${seg('cleanMode',[['default','默认'],['custom','自定义']],S.cleanMode)}
+      <div class="mt12">${S.cleanMode==='default'?defaultSchemeTable()+'<div class="mt8">'+defaultKeepLine()+'</div>':stepsEditor()}</div>
+      <div class="note warn mt12">按范围出售整个仓库，已有库存和安全箱带回的物品也会被卖。</div></div></div>`:''}`;
+  const pv=[
+    ['run',`${kc?'开房卡':'跑刀'}：${S.map} · ${diff()}${kc?`，房间「${S.room}」`:'，零携带入场'}`],
+    ['run',`成功入仓 ${S.success||'不限'} 次${S.success?'':'（不限）'}，或连续失败 ${S.failure} 次后结束`],
+    ...(kc?[['run',`仓库剩 ${S.reserve} 张卡时结束；没卡时${S.autoBuy?`自动买 ${S.buyCount} 张`:'直接结束'}`]]:[]),
+    ['pickup',`${S.blueprint?'蓝图优先入箱':'不区分蓝图'}；入箱黑名单：${blSummary()}`],
+    ['pickup',S.skipLow?'跳过低出货的机械保险箱和公文包':'每个容器都搜完'],
+    ['sale',S.autoSale?`每 ${S.interval} 次入仓按${S.cleanMode==='default'?'默认方案':`自定义 ${S.steps.length} 步`}出售整个仓库`:'只入仓，不出售'],
+  ];
+  return `<div class="vc">
+  <div class="hdr"><div><h1>贝果计划</h1><div class="cap">设置只对当前账号和应用组生效</div></div></div>
+  <div class="cols"><div>
+    <div class="tabs">${tabs.map(([k,t])=>`<button class="${UI.tab===k?'on':''}" data-act="tab" data-k="${k}">${t}${tabErr(k)?'<span class="dot err"></span>':tabMod(k)?'<span class="dot" title="已修改"></span>':''}</button>`).join('')}</div>
+    <div class="card">${body}</div>
+  </div>
+  <div class="card side">
+    <h3>本次会怎么跑</h3>
+    <div class="pv">${pv.map(([t,s],i)=>`<button data-act="tab" data-k="${t}"><span class="n">${i+1}</span><span>${esc(s)}</span></button>`).join('')}</div>
+    <h3 style="margin-top:18px">启动检查</h3>
+    ${ck.map(([lv,t])=>`<div class="ck ${lv}">${ic(ckIcon[lv])}<span>${t}</span></div>`).join('')}
+    <div class="row mt16"><button class="tbtn acc">使用说明</button><button class="tbtn acc">路线编辑器</button></div>
+  </div></div></div>`;
+}
+
+// ---------- 设计分析抽屉 ----------
+function analysis(){
+  const rows=[
+    ['模式 / 地图 / 难度','每次可能改','跑刀·雅努斯·高危','首屏；开房卡时难度改为只读文字，不放置灰的分段按钮'],
+    ['成功次数','每次可能改','1','首屏'],
+    ['房间 / 保留张数','开房卡时每次','首个房间 / 0','首屏，仅开房卡显示'],
+    ['自动购买 + 数量','偶尔','关 / 1','合成一行「没卡时自动购买 N 张」，关闭时不显示数量'],
+    ['连续失败上限','几乎不改','5','收起：「失败保护」'],
+    ['蓝图优先','几乎不改','开','收起：「局内拾取」'],
+    ['入箱黑名单（8 项）','进阶','全部不限制','收起：标题行显示受限摘要，如「材料 ≤B」'],
+    ['低出货跳过','进阶','关','收起：「局内拾取」'],
+    ['自动出售开关 + 间隔','首次设置','开 / 5','收起：摘要「每 5 次入仓 · 默认方案」，开关留在标题行'],
+    ['出售范围 + 默认方案表','首次设置','默认','收起；默认方案缩成表格 + 一行保留说明'],
+    ['路线 / 房间就绪、出售步骤不全','—','—','合并成一处「启动检查」，不再散在各行右侧'],
+  ];
+  return `<h3>设置项分级（三版共用的结论）</h3><table><tr><th>设置项</th><th>改动频率</th><th>默认值</th><th>建议位置</th></tr>
+  ${rows.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</table>
+  <h3 class="mt16">三版的区别</h3>
+  <p><b>A 分组折叠</b>：最接近 qfluentwidgets 的 SettingCardGroup / ExpandGroupSettingCard，改造成本最低；页面仍需滚动，但默认状态一屏能看完。</p>
+  <p><b>B 一屏句式 + 弹窗</b>：首屏最短，常用项读起来像一句话；代价是弹窗里改东西时看不到整体，下拉框要做成胶囊样式。</p>
+  <p><b>C 标签页 + 运行预览</b>：右栏把全部设置翻译成「本次会怎么跑」，最利于核对；代价是改动最大，标签页把出售风险藏到第三页，需要靠预览栏和红点补回来。</p>
+  <p class="grey">模拟数据：城郊幻境没有开启跑刀路线；「无力野人镇仓储中心二层板房」没有出生点。B 的黑名单「示例预设」只是演示位置，具体档位待定。</p>`;
+}
+
+// ---------- 渲染与事件 ----------
+function render(){
+  if(keycard()) S.map='城郊幻境';
+  const v=VARIANTS.find(x=>x[0]===cur);
+  document.getElementById('mTitle').textContent=`原型 · 版本 ${v[0]}：${v[1]}`;
+  document.getElementById('mIdea').textContent=v[2];
+  document.getElementById('sLab').textContent=`${v[0]}（${v[1]}）  ${VARIANTS.findIndex(x=>x[0]===cur)+1}/${VARIANTS.length}`;
+  const page=document.getElementById('page');const top=page.scrollTop;
+  page.innerHTML=`<div class="inner">${({'0':V0,A:VA,B:VB,C:VC})[cur]()}</div>`;
+  page.scrollTop=top;
+  const d=document.getElementById('drawer');
+  d.classList.toggle('show',!!UI.drawer);
+  if(UI.drawer==='ana') d.innerHTML=analysis();
+  if(UI.drawer==='state') d.innerHTML=`<h3>当前配置值（内存，不落盘）</h3><pre>${esc(JSON.stringify({...S,difficulty_effective:diff()},null,2))}</pre>`;
+}
+function go(d){const i=VARIANTS.findIndex(x=>x[0]===cur);cur=VARIANTS[(i+d+VARIANTS.length)%VARIANTS.length][0];
+  history.replaceState(null,'','?variant='+cur);UI.modal=null;render();}
+function toast(t){const e=document.getElementById('toast');e.textContent=t;e.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>e.style.display='none',2600);}
+function setVal(k,v){
+  const old=S[k];S[k]=v;
+  if(k==='difficulty'&&v!=='高危'&&old==='高危') toast('（现有行为）这里会弹 10 秒「困难和常规需要换路线」提醒');
+}
+document.addEventListener('click',e=>{
+  const t=e.target.closest('[data-act]');
+  if(!t){return;}
+  // 弹窗内部点击不触发遮罩关闭；折叠标题行里的开关不触发展开
+  const stop=e.target.closest('[data-stop]');
+  if(stop&&stop.contains(t)===false&&t.dataset.act==='closemodal') return;
+  if(t.dataset.act==='open'&&e.target.closest('[data-stop]')) return;
+  const a=t.dataset.act,k=t.dataset.k;
+  if(a==='prev') return go(-1);
+  if(a==='next') return go(1);
+  if(a==='set') setVal(k,t.dataset.v);
+  if(a==='toggle') S[k]=!S[k];
+  if(a==='inc'){S[k]=Math.min(+t.dataset.max,Math.max(+t.dataset.min,S[k]+ +t.dataset.d));}
+  if(a==='open') UI.open.has(k)?UI.open.delete(k):UI.open.add(k);
+  if(a==='tab') UI.tab=k;
+  if(a==='modal') UI.modal=k;
+  if(a==='closemodal'){ if(e.target.closest('.dlg')&&!t.matches('.btn')) return; UI.modal=null; }
+  if(a==='drawer') UI.drawer=UI.drawer===k?null:k;
+  if(a==='resetall'){S=JSON.parse(JSON.stringify(DEF));}
+  if(a==='blpreset') S.blacklist=k==='none'?{}:{'材料':'B','战术道具':'B','装备':'B'};
+  if(a==='sadd') S.steps.push({types:[],quals:[]});
+  if(a==='sdel') S.steps.splice(+t.dataset.i,1);
+  if(a==='smove'){const i=+t.dataset.i,j=i+ +t.dataset.d;[S.steps[i],S.steps[j]]=[S.steps[j],S.steps[i]];}
+  if(a==='stype'||a==='squal'){const s=S.steps[+t.dataset.i],arr=a==='stype'?s.types:s.quals,v=t.dataset.v,ix=arr.indexOf(v);ix<0?arr.push(v):arr.splice(ix,1);}
+  render();
+});
+document.addEventListener('change',e=>{
+  const t=e.target;
+  if(t.dataset.bl!==undefined){t.value?S.blacklist[t.dataset.bl]=t.value:delete S.blacklist[t.dataset.bl];}
+  else if(t.dataset.bind){const k=t.dataset.bind;let v=t.value;
+    if(typeof DEF[k]==='number'){v=parseInt(v,10);if(isNaN(v))v=S[k];v=Math.min(+t.dataset.max,Math.max(+t.dataset.min,v));}
+    if(typeof DEF[k]==='boolean') v=v==='true';
+    setVal(k,v);}
+  render();
+});
+document.addEventListener('keydown',e=>{
+  if(e.target.closest('input,textarea,select,[contenteditable]')) return;
+  if(e.key==='ArrowLeft') go(-1);
+  if(e.key==='ArrowRight') go(1);
+  if(e.key==='Escape'&&UI.modal){UI.modal=null;render();}
+});
+render();
+</script>
+</body>
+</html>
