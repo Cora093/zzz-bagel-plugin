@@ -1,11 +1,13 @@
 """逐帧驱动真实路线节点，检查鼠标和 F 的顺序、次数与停止条件。"""
 
 from dataclasses import dataclass, field
+from itertools import product
 from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
 from one_dragon.base.geometry.point import Point
+from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
 
@@ -14,6 +16,7 @@ from bagel.operation import container, organize_backpack
 from bagel.operation.container import ContainerRecovery
 from bagel.operation.operation import BagelOperation
 from bagel.operation.organize_backpack import BagelOrganizeBackpack
+from bagel.operation.store import BagelStoreSafe
 from bagel.operation.unlock_safe import BagelUnlockSafe
 from bagel.route import route_walker
 from bagel.route.input_worker import STEP_REST_SECONDS, BagelInputWorker
@@ -565,3 +568,79 @@ def test_turn_sample_uses_original_capture_start_and_frame(scene: Scene) -> None
     scene.worker.submit_turn.reset_mock()
     walker._submit_turn(90.0, 40.0)
     scene.worker.submit_turn.assert_not_called()
+
+
+def test_store_checks_text_again_when_a_pixel_changes() -> None:
+    """图内一个像素变化就重读，保留面板出现和消失两种变化。"""
+    ctx = Mock()
+    ctx.screen_loader.get_area.return_value.rect = Rect(2, 2, 4, 4)
+    store = BagelStoreSafe(ctx)
+    store.last_screenshot = np.zeros((8, 8, 3), np.uint8)
+    read = Mock(side_effect=[Mock(is_success=False), Mock(is_success=True), Mock(is_success=False)])
+    store.round_by_find_area = read
+    assert not store._has('搜查安全箱')
+    store.last_screenshot = store.last_screenshot.copy()
+    store.last_screenshot[0, 0] = 255
+    assert not store._has('搜查安全箱')
+    store.last_screenshot[2, 3, 1] = 1
+    assert store._has('搜查安全箱')
+    store.last_screenshot[2, 3, 1] = 0
+    assert not store._has('搜查安全箱')
+    assert read.call_count == 3
+
+
+def test_container_checks_keep_original_panel_priority() -> None:
+    """各区域可同时出现；短路识别不能把半开面板判成局内或已打开。"""
+    areas = ('搜查容器标题', '电子保险箱标题', '大保险解锁提示', '搜查安全箱', '搜查完成', '按键-普通攻击')
+    op = Mock()
+    for flags in product((False, True), repeat=len(areas)):
+        evidence = dict(zip(areas, flags, strict=True))
+        op._has.side_effect = lambda area, _screen='', values=evidence: values[area]
+        box, safe, unlocking, slots, take_all, hud = flags
+        for target in ('box', 'safe'):
+            correct_title = box and not safe if target == 'box' else safe and not box
+            if target == 'safe' and unlocking and not box or correct_title and slots and take_all:
+                expected = 'ready'
+            elif any(flags[:-1]):
+                expected = 'panel'
+            else:
+                expected = 'field' if hud else 'unknown'
+            assert container.container_state(op, target) == expected
+
+
+def test_store_panel_ready_skips_defeat_and_title_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """入箱面板就绪时只核对安全箱与全部拾取，面板消失才查失败结算。"""
+    from bagel.operation import store as store_module
+
+    ctx = Mock()
+    store = BagelStoreSafe(ctx)
+    store.last_screenshot = np.zeros((8, 8, 3), np.uint8)
+    store.last_screenshot_time = 1.0
+    checked: list[tuple[str, str]] = []
+    present: set[tuple[str, str]] = {
+        ('贝果-局内', '搜查安全箱'),
+        ('贝果-局内', '全部拾取_单行'),
+    }
+
+    def fake_has(area: str, screen_name: str = '贝果-局内') -> bool:
+        checked.append((screen_name, area))
+        return (screen_name, area) in present
+
+    store._has = fake_has  # type: ignore[method-assign]
+    store._check_collection_deadline = Mock(return_value=None)  # type: ignore[method-assign]
+    store._panel_guard.observe = Mock(return_value=True)
+    store._panel_guard.result_centers = (Point(1, 1),)
+    monkeypatch.setattr(store_module, 'result_slot_states', lambda *_args: [None])
+    assert store._check_search_panel() is None
+    assert ('贝果-结算', '失败') not in checked
+    assert ('贝果-局内', '搜查容器标题') not in checked
+    assert ('贝果-局内', '电子保险箱标题') not in checked
+
+    # 面板消失且出现 DEFEAT 时立刻报撤离失败。
+    checked.clear()
+    present.clear()
+    present.add(('贝果-结算', '失败'))
+    result = store._check_search_panel()
+    assert result is not None and result.is_fail
+    assert result.status == store.STATUS_DEFEATED
+    assert ('贝果-结算', '失败') in checked

@@ -37,8 +37,17 @@ def highlight_center(screen: MatLike) -> int | None:
     crop = screen[430:760, 1320:1631]
     if crop.shape[:2] != (330, 311):
         return None
-    hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
+    edges = np.concatenate((crop[:, :17], crop[:, -17:]), axis=1)
+    return _highlight_from_edges(edges)
+
+
+def _highlight_from_edges(edges: MatLike) -> int | None:
+    """只看提示框左右边缘，各占 17 列。"""
+    hsv = cv2.cvtColor(edges, cv2.COLOR_RGB2HSV)
     mask = cv2.inRange(hsv, (24, 100, 120), (43, 255, 255))
+    # 至少 30 行同时在两侧各有 2 个像素，才可能组成高亮行。
+    if cv2.countNonZero(mask) < 30 * 2 * 2:
+        return None
     left = np.count_nonzero(mask[:, :17], axis=1) >= 2
     right = np.count_nonzero(mask[:, -17:], axis=1) >= 2
     ys = np.flatnonzero(left & right)
