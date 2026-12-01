@@ -64,6 +64,11 @@ BOX_CATEGORIES: dict[str, str] = {
     'suitcase': '行李箱',
     'handbag': '提包',
     'cabinet': '单斗柜',
+    'briefcase': '公文包',
+    'weapon_box': '武备箱',
+    'toolbox': '工具箱',
+    'file_cabinet': '文件柜',
+    'locker': '储物柜',
 }
 """普通箱子的具体容器类别，只用于在路线内容里标注。
 
@@ -75,11 +80,6 @@ CONTAINER_KINDS: frozenset[str] = frozenset(
     {'electronic_safe', 'mechanical_safe', 'box', *BOX_CATEGORIES},
 )
 """会打开搜查面板的容器类点类型。"""
-
-KIND_ALIASES: dict[str, str] = {
-    'briefcase': 'box',
-}
-"""旧路线文件里的类型名到当前类型名；改名后仍能读回。"""
 
 KIND_LABELS: dict[str, str] = dict(POINT_KINDS.values())
 KIND_LABELS.update(BOX_CATEGORIES)
@@ -178,7 +178,7 @@ class BagelRoutePoint:
         if not isinstance(item, dict):
             raise ValueError('点位不是对象')
         try:
-            kind = KIND_ALIASES.get(str(item['kind']), str(item['kind']))
+            kind = str(item['kind'])
             layer = str(item['layer'])
             x = float(item['x'])
             y = float(item['y'])
