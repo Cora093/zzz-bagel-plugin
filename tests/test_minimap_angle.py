@@ -56,3 +56,10 @@ def test_yellow_poster_background(record: dict) -> None:
 def test_no_minimap_returns_none(record: dict) -> None:
     """没有小地图的画面读不到朝向。"""
     assert _read(record['file']) is None
+
+def test_only_outer_yellow_retains_full_image_gate() -> None:
+    """只有采样圈外有黄时保留原有的零分投票；整张图无黄才是无方向。"""
+    screen = np.zeros((201, 201, 3), np.uint8)
+    assert analyze(screen)[2] is None
+    screen[0, 0] = (255, 220, 0)
+    assert analyze(screen)[2] is not None

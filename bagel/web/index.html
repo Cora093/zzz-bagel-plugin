@@ -176,6 +176,11 @@ const KIND_COLORS = {
   suitcase: BOX_COLOR,
   handbag: BOX_COLOR,
   cabinet: BOX_COLOR,
+  briefcase: BOX_COLOR,
+  weapon_box: BOX_COLOR,
+  toolbox: BOX_COLOR,
+  file_cabinet: BOX_COLOR,
+  locker: BOX_COLOR,
   door: '#238495',
   elevator: '#bc2f5e',
   keycard_door: '#518a10'
@@ -192,6 +197,11 @@ const KIND_LABELS = {
   suitcase: '行李箱',
   handbag: '提包',
   cabinet: '单斗柜',
+  briefcase: '公文包',
+  weapon_box: '武备箱',
+  toolbox: '工具箱',
+  file_cabinet: '文件柜',
+  locker: '储物柜',
   door: '门',
   elevator: '电梯',
   keycard_door: '房卡门'
@@ -199,7 +209,8 @@ const KIND_LABELS = {
 // 路线内容的类型下拉按组排列；普通箱子的具体容器类别都归在「普通箱子」下面。
 const KIND_GROUPS = [
   { label: '', kinds: ['beacon', 'electronic_safe', 'mechanical_safe'] },
-  { label: '普通箱子', kinds: ['box', 'cardboard_box', 'crate', 'trash_can', 'medical_station', 'suitcase', 'handbag', 'cabinet'] },
+  { label: '普通箱子', kinds: ['box', 'cardboard_box', 'crate', 'trash_can', 'medical_station', 'suitcase', 'handbag', 'cabinet',
+    'briefcase', 'weapon_box', 'toolbox', 'file_cabinet', 'locker'] },
   { label: '', kinds: ['door', 'elevator', 'keycard_door'] }
 ];
 // 漏进分组的类型追加在末尾：新增类型时忘了改这里，下拉框也不会丢掉当前类型。

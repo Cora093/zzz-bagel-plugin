@@ -36,7 +36,7 @@ class BagelExit(BagelOperation):
     def _at_settle_warehouse(self) -> bool:
         """结算仓库的两个按钮都在才算到仓库，避免过渡画面误判。"""
         return all(
-            self.round_by_find_area(self.last_screenshot, '贝果-仓库', area).is_success
+            self._has(area, '贝果-仓库')
             for area in ('放入仓库', '返回研究站')
         )
 
@@ -76,7 +76,7 @@ class BagelExit(BagelOperation):
                 return self.round_wait('点击搜查返回关闭局内面板', wait=0.6)
             self.ctx.controller.btn_press('esc', press_time=0.1)
             return self.round_wait('ESC 关闭局内面板', wait=0.6)
-        if self.round_by_find_area(self.last_screenshot, '战斗画面', '按键-普通攻击').is_success:
+        if self._has('按键-普通攻击', '战斗画面'):
             # 按完不直接进下一节点：ESC 没生效时「点击贝果退出」找不到按钮，只能等到超时。
             # 留在本节点看到「退出战斗」才算打开；间隔要长于菜单弹出动画，否则重按会把菜单关掉。
             if self.menu_esc_presses >= self.MENU_ESC_LIMIT:
@@ -104,7 +104,7 @@ class BagelExit(BagelOperation):
         """必须看到仅保留安全箱的专用提示，不能确认普通战斗弹窗。"""
         if self.is_bagel_result():
             return self.round_success('已到贝果结算')
-        if not self.round_by_find_area(self.last_screenshot, '贝果-退出确认', '提示').is_success:
+        if not self._has('提示', '贝果-退出确认'):
             if self.node_clicked:
                 return self.round_success('退出确认已消失')
             return self.round_retry('未识别贝果退出提示', wait=1)

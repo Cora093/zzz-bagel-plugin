@@ -159,15 +159,15 @@ def inspect_safe_slots(
     template = _safe_lock_template()
     if template is None:
         return None
-    gray = cv2.cvtColor(screen, cv2.COLOR_RGB2GRAY)
     occupied: list[int] = []
     empty: list[int] = []
     locked: list[int] = []
     for index, center in enumerate(centers):
-        search = slot_crop(gray, center, half=48)
-        crop = slot_crop(gray, center)
-        if search is None or search.shape != (96, 96) or crop is None or crop.shape != (64, 64):
+        rgb = slot_crop(screen, center, half=48)
+        if rgb is None or rgb.shape[:2] != (96, 96):
             return None
+        search = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        crop = search[48 - _SLOT_HALF:48 + _SLOT_HALF, 48 - _SLOT_HALF:48 + _SLOT_HALF]
         score = float(cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED).max())
         if score >= _LOCK_MATCH_MIN:
             locked.append(index)

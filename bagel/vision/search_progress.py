@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 class BagelSearchProgress:
     """只在同一组格心的新截图上更新；输入动作与面板定位由收集操作负责。"""
 
+    LATE_ACTIVE_CONFIRM_SECONDS: float = 0.5
+    """登记完成后，已判空格须按截图时间持续非空满该时长才升级为必须揭示，排除邻格揭示光效。"""
+
     def __init__(self) -> None:
         """每次收集独立登记，不跨容器复用。"""
         self.states: tuple[str | None, ...] = ()
@@ -29,6 +32,7 @@ class BagelSearchProgress:
         self.frame_time: float | None = None
         self._frames: int = 0
         self._empty_frames: list[int] = []
+        self._active_since: list[float | None] = []
         self._mark_candidates: dict[int, tuple[str, str]] = {}
         self._mark_frame_time: float | None = None
         self._confirmed_once: set[int] = set()
@@ -39,25 +43,29 @@ class BagelSearchProgress:
         return self._frames >= 2
 
     def observe(self, states: list[str | None], frame_time: float, elapsed: float) -> None:
-        """登记加载证据；已判空格的单帧异常先阻止结束，再观察是否持续。"""
+        """登记加载证据；已判空格的单帧异常先阻止结束，持续满时长才永久升级。"""
         if self.frame_time is not None and frame_time <= self.frame_time:
             return
         if self.states and len(states) != len(self.states):
             raise ValueError('结果格数量变化，不能沿用原搜查登记')
         if not self.states:
             self._empty_frames = [0] * len(states)
+            self._active_since = [None] * len(states)
         was_registered = self.registered
-        previous = self.states
         active = (SLOT_LOADING, SLOT_REVEALING, SLOT_ITEM)
         for index, state in enumerate(states):
             if index in self.handled:
                 continue
             self._empty_frames[index] = min(2, self._empty_frames[index] + 1) if state == SLOT_EMPTY else 0
-            # 开箱阶段保留任一帧的加载证据；已登记为空的格子要持续异常才升为待确认。
-            if state in active and (
-                not was_registered or previous[index] in active
-            ):
-                self.required.add(index)
+            # 开箱阶段保留任一帧的加载证据；登记完成后按持续时长升级，避免快轮询把邻格光效当出货。
+            if state in active:
+                if self._active_since[index] is None:
+                    self._active_since[index] = frame_time
+                if (not was_registered
+                        or frame_time - self._active_since[index] >= self.LATE_ACTIVE_CONFIRM_SECONDS):
+                    self.required.add(index)
+            else:
+                self._active_since[index] = None
             if state != SLOT_ITEM:
                 self.confirmed.pop(index, None)
                 self._mark_candidates.pop(index, None)
@@ -66,6 +74,20 @@ class BagelSearchProgress:
         self._frames += 1
         if not was_registered and self.registered:
             self.last_progress_time = elapsed
+
+    def output_count(self) -> int | None:
+        """出货格数：登记后出现过加载、揭示或物品迹象的格子数。
+
+        面板一打开总格数就定了。其余格子都已连续两帧判空才返回；还有格子没定下来时返回 None。
+        """
+        if not self.registered:
+            return None
+        if any(
+            index not in self.required and self._empty_frames[index] < 2
+            for index in range(len(self.states))
+        ):
+            return None
+        return len(self.required)
 
     def ready_items(self, marks: list[BagelSlotMark], elapsed: float) -> list[BagelSlotMark]:
         """两张新截图的类型和品质一致才确认；重复确认同一格不刷新计时。"""

@@ -33,7 +33,12 @@ from one_dragon.utils import cal_utils, cv2_utils, str_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 
-from ..defs import INTERACT_TAP_SECONDS, MAP_JANUS
+from ..defs import (
+    INTERACT_TAP_SECONDS,
+    LOW_YIELD_FIRST_ITEM_SKIP,
+    LOW_YIELD_SKIP_MAX,
+    MAP_JANUS,
+)
 from ..diag import diag
 from ..operation.close_search import BagelCloseSearch
 from ..operation.container import INTERACT_KEY_THRESHOLD
@@ -507,6 +512,7 @@ class BagelRouteWalker(BagelOperation):
         organize_backpack: bool = False,
         map_layers: list[MapLocator] | None = None,
         store_blacklist: Mapping[str, str] | None = None,
+        skip_low_yield: bool = False,
     ) -> None:
         """加载出生点清单并准备定位。
 
@@ -525,6 +531,7 @@ class BagelRouteWalker(BagelOperation):
             map_layers: 调用方已加载的只读地图层，多局共用；None 表示本执行器自己加载。
                 每层约 6 MiB，23 层合计约 135 MiB，逐局加载会让内存随局数上涨。
             store_blacklist: 入箱黑名单（类型 -> 品质上限），开箱入箱与整理背包共用。
+            skip_low_yield: 是否按 `LOW_YIELD_SKIP_MAX` 跳过低出货容器；路线试跑默认关闭。
 
         Raises:
             ValueError: 出生点清单无法读取，或指定路线不存在、损坏、绑定的出生点未登记。
@@ -561,6 +568,7 @@ class BagelRouteWalker(BagelOperation):
         """连续得出相同出生点结论的新截图次数。"""
         self.blueprint_priority: bool = blueprint_priority
         self.store_blacklist: Mapping[str, str] = store_blacklist or {}
+        self.skip_low_yield: bool = skip_low_yield
         self.locator: MultiMapLocator = MultiMapLocator(
             load_map_locators() if map_layers is None else map_layers,
         )
@@ -647,6 +655,8 @@ class BagelRouteWalker(BagelOperation):
         self._last_result_centers: tuple[Point, ...] = ()
         """最近一次入箱已定位的结果格心，用于跳过空箱全部拾取及轮询清空。"""
         self._pick_all_sent_at: float | None = None
+        self._low_yield_skipped: bool = False
+        """本容器按出货格数跳过了搬运；「拾取剩余」据此不按全部拾取。"""
         """本次「全部拾取」点按 F 的时刻（monotonic）；等待生效期间不为 None。"""
         self._last_pick_all_at: float | None = None
         """最近一次「全部拾取」点按 F 的时刻，供容器内整理空包复核使用。"""
@@ -1882,21 +1892,40 @@ class BagelRouteWalker(BagelOperation):
         blacklist = None if self._is_last_container() else self.store_blacklist
         op = BagelStoreSafe(
             self.ctx, blueprint_priority=self.blueprint_priority, ledger=self.ledger,
-            store_blacklist=blacklist,
+            store_blacklist=blacklist, low_yield_max=self._low_yield_max(),
+            low_yield_first_item=self._low_yield_first_item(),
         )
         result = op.execute()
         self._adopt_screenshot(op)
         self._pick_all_sent_at = None
+        self._low_yield_skipped = result.success and result.status == BagelStoreSafe.STATUS_LOW_YIELD
         if result.success:
             self._last_result_centers = op.result_centers
             return self.round_success('已入箱')
         self._last_result_centers = ()
         return self._fail_after_survey(f'入箱失败：{result.status}')
 
+    def _low_yield_max(self) -> int | None:
+        """当前路线点的出货格数上限；开关关闭、路线末尾现场交互或类型不在规则表里时为 None。"""
+        point = self._current_point()
+        if not self.skip_low_yield or point is None:
+            return None
+        return LOW_YIELD_SKIP_MAX.get(point.kind)
+
+    def _low_yield_first_item(self) -> tuple[int, str, str] | None:
+        """当前路线点的按第 1 格品质与类型额外跳过规则；开关关闭或无规则时为 None。"""
+        point = self._current_point()
+        if not self.skip_low_yield or point is None:
+            return None
+        return LOW_YIELD_FIRST_ITEM_SKIP.get(point.kind)
+
     @node_from(from_name='收集入箱', status='已入箱')
     @operation_node(name='拾取剩余')
     def pick_all_rest(self) -> OperationRoundResult:
         """用新截图确认搜查面板有剩余物品且可拾取，点按 F 并轮询结果格清空。"""
+        if self._low_yield_skipped:
+            self._low_yield_skipped = False
+            return self.round_success('低出货，跳过全部拾取')
         now = time.monotonic()
         if self._pick_all_sent_at is not None:
             elapsed = now - self._pick_all_sent_at
@@ -2848,7 +2877,7 @@ class BagelRouteWalker(BagelOperation):
 
         菜单盖满整屏，小地图也被盖住，打开时定位必然失败，所以定位失败那一轮
         总是检查（``force``）。其余移动轮按 ``HUD_CHECK_INTERVAL`` 节流兜底，
-        防菜单弹出动画的中间帧被误定位。这次 OCR 约 70ms，不再每轮都做；
+        防菜单弹出动画的中间帧被误定位。定期检查先找菜单返回图标，命中才读退出文字；
         碎步节拍由 ``STEP_REST_SECONDS`` 管，不依赖轮次耗时。
 
         这里不能因为没识别到普通攻击按钮就松前进键。长距离行进时
@@ -2863,6 +2892,10 @@ class BagelRouteWalker(BagelOperation):
             return None
         self.hud_checked_at = now
         with self.perf.measure('HUD'):
+            if not force and not self.round_by_find_area(
+                self.last_screenshot, '战斗-菜单', '菜单-返回',
+            ).is_success:
+                return None
             paused = self.round_by_find_area(
                 self.last_screenshot, '战斗-菜单', '按钮-退出战斗',
             ).is_success

@@ -206,14 +206,14 @@ class BagelEnter(BagelOperation):
         sale_state = warehouse_sale_state(self.ctx, self.last_screenshot)
         if sale_state is not None:
             return self.round_fail(f'检测到仓库出售状态（{sale_state}），停止并保留现场')
-        if not self.round_by_find_area(self.last_screenshot, '贝果-仓库', '放入仓库').is_success:
+        if not self._has('放入仓库', '贝果-仓库'):
             return self.round_success()
         if not self.allow_clear_loadout:
             return self.round_fail('本次入场不允许清空仓库遗留物资')
         if (read_carried_backpack(self.ctx, self.last_screenshot) is None
                 or parse_capacity_pair(read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量')) is None):
             return self.round_retry('无法核对启动仓库数量', wait=0.5)
-        settlement = self.round_by_find_area(self.last_screenshot, '贝果-仓库', '返回研究站').is_success
+        settlement = self._has('返回研究站', '贝果-仓库')
         stored = BagelSettleWarehouse(
             self.ctx, self.recovery_auto_clean,
             filter_groups=self.recovery_filter_groups,
@@ -235,13 +235,13 @@ class BagelEnter(BagelOperation):
         sale_state = warehouse_sale_state(self.ctx, self.last_screenshot)
         if sale_state is not None:
             return self.round_fail(f'检测到仓库出售状态（{sale_state}），停止并保留现场')
-        if self.round_by_find_area(self.last_screenshot, '贝果-备战', '预设组合').is_success:
+        if self._has('预设组合', '贝果-备战'):
             return self.round_success()
         if self._at_main_page():
             return self.round_success()
         if self.node_clicked:
             return self.round_retry('等待仓库返回备战或主页面', wait=0.5)
-        if not self.round_by_find_area(self.last_screenshot, '贝果-仓库', '放入仓库').is_success:
+        if not self._has('放入仓库', '贝果-仓库'):
             return self.round_retry('未识别可返回的启动仓库', wait=0.5)
         result = self.round_by_click_area('菜单', '返回')
         if result.is_success:
@@ -317,7 +317,7 @@ class BagelEnter(BagelOperation):
     @operation_node(name='打开贝果选图', timeout_seconds=20)
     def open_map(self) -> OperationRoundResult:
         """只接受主页面或选图页，不从未知备战直接进局。"""
-        if self.round_by_find_area(self.last_screenshot, '贝果-选图', '前往备战').is_success:
+        if self._has('前往备战', '贝果-选图'):
             return self.round_success()
         if not self._at_main_page():
             return self.round_retry('请从贝果计划-主页面开始', wait=1)
@@ -332,9 +332,9 @@ class BagelEnter(BagelOperation):
     @operation_node(name='备战返回选图', timeout_seconds=15)
     def return_to_map(self) -> OperationRoundResult:
         """直接从备战启动时先返回选图，不能沿用未经核对的地图和难度。"""
-        if self.round_by_find_area(self.last_screenshot, '贝果-选图', '前往备战').is_success:
+        if self._has('前往备战', '贝果-选图'):
             return self.round_success()
-        if not self.round_by_find_area(self.last_screenshot, '贝果-备战', '预设组合').is_success:
+        if not self._has('预设组合', '贝果-备战'):
             return self.round_retry('等待备战返回选图', wait=0.5)
         return self.round_by_find_and_click_area(
             self.last_screenshot, '菜单', '返回',
@@ -381,7 +381,7 @@ class BagelEnter(BagelOperation):
     @operation_node(name='打开备战', timeout_seconds=20)
     def open_prepare(self) -> OperationRoundResult:
         """地图和难度确认之后才打开备战。"""
-        if self.round_by_find_area(self.last_screenshot, '贝果-备战', '预设组合').is_success:
+        if self._has('预设组合', '贝果-备战'):
             return self.round_success()
         state = self._map_state()
         if self._resume_check or state == 'wrong':
@@ -401,7 +401,7 @@ class BagelEnter(BagelOperation):
         """未知先重读；首次非零转入清空，其余入场继续拒绝残留。"""
         if self._resume_check:
             return self.round_success('重新核对选图')
-        if not self.round_by_find_area(self.last_screenshot, '贝果-备战', '预设组合').is_success:
+        if not self._has('预设组合', '贝果-备战'):
             return self.round_retry('未识别备战页', wait=1)
         values = read_containers(self.ctx, self.last_screenshot)
         states = [carried_slot_state(self.last_screenshot, center) for center in LOADOUT_CENTERS]
@@ -489,16 +489,16 @@ class BagelEnter(BagelOperation):
             # 入场加载期间已经死亡也属于本局，让正式任务的出生检查进入失败结算。
             return self.round_success(f'已进入{self.map_name}{self.difficulty}')
         # 开局会自动弹出局内大地图；识别后主动关闭，不空等约 30 秒自动关掉。
-        if self.round_by_find_area(self.last_screenshot, '贝果-局内', '大地图图例').is_success:
+        if self._has('大地图图例', '贝果-局内'):
             result = self.round_by_click_area('贝果-局内', '大地图返回')
             if result.is_success:
                 return self.round_wait('关闭开局大地图', wait=1)
             return self.round_retry('已识别开局大地图但未能关闭', wait=1)
-        if self.round_by_find_area(self.last_screenshot, '战斗画面', '按键-普通攻击').is_success:
+        if self._has('按键-普通攻击', '战斗画面'):
             if self.need_investment and not self.investment_confirmed:
                 return self.round_fail(f'未核对{self.difficulty}零投资，停止并保留现场')
             return self.round_success(f'已进入{self.map_name}{self.difficulty}')
-        if self.round_by_find_area(self.last_screenshot, '贝果-入场确认', '投资标题').is_success:
+        if self._has('投资标题', '贝果-入场确认'):
             self._pending_warning = None
             if self.investment_confirmed:
                 # 慢机开始加载时画面可能停住，投资页残留不代表点击无效；只等待，不重复点击。
@@ -553,7 +553,7 @@ class BagelEnter(BagelOperation):
                 self.confirmed_warnings.add(warning)
                 return self.round_wait(warning, wait=0.25)
             return result
-        if text and self.round_by_find_area(self.last_screenshot, '贝果-入场确认', '确认').is_success:
+        if text and self._has('确认', '贝果-入场确认'):
             return self.round_fail('未知入场确认，停止并保留现场')
         if self._pending_warning is not None:
             # 慢机下一个弹窗可能出现得晚，只等待，由节点超时兜底。
@@ -564,7 +564,7 @@ class BagelEnter(BagelOperation):
             return self.round_wait('等待入场提示切换', wait=0.25)
         if (not self.confirmed_warnings and not self._entry_reclicked
                 and self.operation_usage_time - self._entry_clicked_at >= _ENTRY_RECLICK_SECONDS
-                and self.round_by_find_area(self.last_screenshot, '贝果-备战', '预设组合').is_success):
+                and self._has('预设组合', '贝果-备战')):
             # 「前往空洞」点击后一直没有弹窗、仍停在备战页时，补点一次；之后只等待。
             result = self.round_by_find_and_click_area(self.last_screenshot, '贝果-备战', '前往空洞')
             if result.is_success:

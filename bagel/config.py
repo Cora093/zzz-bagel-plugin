@@ -228,6 +228,18 @@ class BagelConfig(ApplicationConfig):
         self.update('store_blacklist', dict(value))
 
     @property
+    def skip_low_yield(self) -> bool:
+        """是否跳过低出货容器：机械保险箱不超过 3 格、公文包不超过 1 格；缺项关闭。"""
+        return self.get('skip_low_yield', False)
+
+    @skip_low_yield.setter
+    def skip_low_yield(self, value: bool) -> None:
+        """保存低出货跳过开关。"""
+        if type(value) is not bool:
+            raise ValueError('skip_low_yield 必须是布尔值')
+        self.update('skip_low_yield', value)
+
+    @property
     def auto_clean_warehouse(self) -> bool:
         """是否按当前出售方案清理仓库。"""
         return self.get('auto_clean_warehouse', True)
@@ -401,6 +413,8 @@ class BagelConfig(ApplicationConfig):
         if type(self.blueprint_priority) is not bool:
             raise ValueError('blueprint_priority 必须是布尔值')
         _check_store_blacklist(self.store_blacklist)
+        if type(self.skip_low_yield) is not bool:
+            raise ValueError('skip_low_yield 必须是布尔值')
         if type(self.auto_clean_warehouse) is not bool:
             raise ValueError('auto_clean_warehouse 必须是布尔值')
         if self.clean_mode not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):

@@ -45,7 +45,7 @@ class BagelReturn(BagelOperation):
     @operation_node(name='返回研究站', is_start_node=True, timeout_seconds=15)
     def return_station(self) -> OperationRoundResult:
         """游戏按钮名为「返回研究站」，但实际落点由游戏的入场来源决定。"""
-        if not self.round_by_find_area(self.last_screenshot, '贝果-仓库', '放入仓库').is_success:
+        if not self._has('放入仓库', '贝果-仓库'):
             return self.round_retry('未到结算仓库', wait=1)
         return self.round_by_find_and_click_area(
             self.last_screenshot, '贝果-仓库', '返回研究站', success_wait=1,

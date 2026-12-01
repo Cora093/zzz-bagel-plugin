@@ -64,22 +64,22 @@ BOX_CATEGORIES: dict[str, str] = {
     'suitcase': '行李箱',
     'handbag': '提包',
     'cabinet': '单斗柜',
+    'briefcase': '公文包',
+    'weapon_box': '武备箱',
+    'toolbox': '工具箱',
+    'file_cabinet': '文件柜',
+    'locker': '储物柜',
 }
-"""普通箱子的具体容器类别，只用于在路线内容里标注。
+"""普通箱子的具体容器类别，在路线内容里标注这里是什么容器。
 
-这几种容器的搜索面板、格子和「全部拾取」按钮位置都一样，执行时与普通箱子
-完全相同；分类只记下这里是什么容器，不改变走法和收集规则。
+这几种容器的搜索面板、格子和「全部拾取」按钮位置都一样，执行时走法与普通箱子
+相同。唯一的例外是低出货跳过：打开开关时，公文包按 `LOW_YIELD_SKIP_MAX` 判断。
 """
 
 CONTAINER_KINDS: frozenset[str] = frozenset(
     {'electronic_safe', 'mechanical_safe', 'box', *BOX_CATEGORIES},
 )
 """会打开搜查面板的容器类点类型。"""
-
-KIND_ALIASES: dict[str, str] = {
-    'briefcase': 'box',
-}
-"""旧路线文件里的类型名到当前类型名；改名后仍能读回。"""
 
 KIND_LABELS: dict[str, str] = dict(POINT_KINDS.values())
 KIND_LABELS.update(BOX_CATEGORIES)
@@ -178,7 +178,7 @@ class BagelRoutePoint:
         if not isinstance(item, dict):
             raise ValueError('点位不是对象')
         try:
-            kind = KIND_ALIASES.get(str(item['kind']), str(item['kind']))
+            kind = str(item['kind'])
             layer = str(item['layer'])
             x = float(item['x'])
             y = float(item['y'])

@@ -26,6 +26,8 @@ from qfluentwidgets import (
     ComboBox,
     FluentIcon,
     FluentStyleSheet,
+    IconWidget,
+    InfoBarIcon,
     MessageBox,
     MessageBoxBase,
     PushButton,
@@ -231,7 +233,19 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         help_button.clicked.connect(self._show_usage)
         header.addWidget(help_button, 0, Qt.AlignmentFlag.AlignTop)
         # 路线编辑器依赖源码目录与网页资源，打包运行时没有这些文件，只在源码模式提供入口。
-        if not os_utils.run_in_exe():
+        if os_utils.run_in_exe():
+            hint_row = QHBoxLayout()
+            hint_row.setContentsMargins(0, 0, 0, 0)
+            hint_row.setSpacing(6)
+            icon = IconWidget(InfoBarIcon.INFORMATION, widget)
+            icon.setFixedSize(16, 16)
+            hint_row.addWidget(icon)
+            hint_row.addWidget(CaptionLabel('集成启动器暂不支持路线编辑器。', widget))
+            hint_widget = QWidget(widget)
+            hint_widget.setLayout(hint_row)
+            hint_widget.setFixedHeight(help_button.sizeHint().height())
+            header.addWidget(hint_widget, 0, Qt.AlignmentFlag.AlignTop)
+        else:
             editor_button = TransparentPushButton('打开路线编辑器', widget)
             editor_button.clicked.connect(self._open_route_editor)
             header.addWidget(editor_button, 0, Qt.AlignmentFlag.AlignTop)
@@ -250,6 +264,14 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.blueprint_priority.setFixedHeight(88)
         layout.addWidget(self.blueprint_priority)
         layout.addWidget(self._make_store_blacklist_card(widget))
+        self.skip_low_yield: SwitchSettingCard = SwitchSettingCard(
+            icon=FluentIcon.SKIP_FORWARD,
+            title='低出货跳过',
+            content='机械保险箱出货不超过 3 格、公文包不超过 1 格时直接关闭，不搬运也不全部拾取',
+            parent=widget,
+        )
+        self.skip_low_yield.setFixedHeight(88)
+        layout.addWidget(self.skip_low_yield)
         layout.addWidget(self._make_sale_group(widget))
         layout.addStretch(1)
         self._refresh_clean_options()
@@ -850,6 +872,9 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         )
         self.blueprint_priority.init_with_adapter(
             get_prop_adapter(self.config, 'blueprint_priority'),
+        )
+        self.skip_low_yield.init_with_adapter(
+            get_prop_adapter(self.config, 'skip_low_yield'),
         )
         problem = self.config.stored_mode_map_problem()
         if problem is not None:
