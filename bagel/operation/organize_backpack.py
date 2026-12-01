@@ -469,13 +469,16 @@ class BagelOrganizeBackpack(BagelOperation):
     @node_from(from_name='定位背包格', success=False)
     @node_from(from_name='逐件换入安全箱', success=False)
     @node_from(from_name='核对整理变化', success=False)
-    @operation_node(name='关闭背包', timeout_seconds=10)
+    @operation_node(name='关闭背包', timeout_seconds=10, screenshot_before_round=False)
     def close_backpack(self) -> OperationRoundResult:
         """独立背包页按 esc 关回局内；容器搜查面板模式保留面板交给关闭面板步骤。"""
+        previous = self._previous_round_result
+        if previous is not None and previous.is_fail and previous.status == self.STATUS_DEFEATED:
+            return previous  # 保留已确认的阵亡画面，供应用记录失败现场。
+        self.screenshot()
         if self.is_bagel_result():
             return self.round_fail(self.STATUS_DEFEATED)
         if self.in_search_panel:
-            previous = self._previous_round_result
             if previous is not None and not previous.is_success:
                 return self.round_fail(previous.status or '容器内整理背包失败', data=previous.data)
             if self._backpack_open():

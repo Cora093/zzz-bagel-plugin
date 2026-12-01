@@ -175,8 +175,7 @@ class BagelRouteEditor(QDialog):
         self.locate_thread: Any = None
         self.track_thread: Any = None
         """地图工具栏「定位」开关打开时的持续定位线程。"""
-        self._locate_index: int = -1
-        """正在定位替换的点序号；-1 表示没有进行中的定位。"""
+        self._locate_request_id: int | None = None
         self.run_overlay: BagelRunOverlay | None = None
         self._page_ready: bool = False
         self._render_terminated: bool = False
@@ -485,14 +484,17 @@ class BagelRouteEditor(QDialog):
             'delete': self._cmd_delete,
             'record': self._cmd_record,
             'test': self._cmd_test,
-            'locate': self._cmd_locate,
             'track_start': self._cmd_track_start,
         }
-        handler = handlers.get(cmd)
-        if handler is None:
-            self._reply(request_id, False, f'不支持的命令：{cmd}')
-            return
         try:
+            if cmd == 'locate':
+                # 定位结束后回复原请求，由发起方核对草稿和目标点。
+                self._start_locate(int(request_id))
+                return
+            handler = handlers.get(cmd)
+            if handler is None:
+                self._reply(request_id, False, f'不支持的命令：{cmd}')
+                return
             message, data = handler(args)
         except (BagelRouteConfigError, ValueError, KeyError, TypeError) as error:
             log.warning('贝果路线编辑器命令 %s 失败：%s', cmd, error)
@@ -607,12 +609,6 @@ class BagelRouteEditor(QDialog):
         self._start_test(self.store.load_route(ref))
         return f'正在切到游戏，准备试跑「{route.name}」', None
 
-    def _cmd_locate(self, args: dict[str, Any]) -> tuple[str, Any]:
-        """切到游戏定位一次，结果写进网页草稿。"""
-        index = int(args['index'])
-        self._start_locate(index)
-        return f'正在切到游戏定位第 {index + 1} 点…', None
-
     def _cmd_track_start(self, args: dict[str, Any]) -> tuple[str, Any]:
         """打开地图工具栏的「定位」开关：切到游戏持续定位，坐标推给网页显示。"""
         self._start_track()
@@ -630,6 +626,7 @@ class BagelRouteEditor(QDialog):
         thread.position_changed.connect(self._on_track_position)
         thread.done.connect(self._on_track_done)
         thread.finished.connect(self._clear_track_thread)
+        thread.finished.connect(thread.deleteLater)
         thread.start()
 
     def _stop_track(self) -> None:
@@ -664,20 +661,17 @@ class BagelRouteEditor(QDialog):
 
     # ---------- 定位 ----------
 
-    def _start_locate(self, index: int) -> None:
-        """切到游戏定位一次，把结果写到第 index 个点。
-
-        Args:
-            index: 要替换坐标的点序号，从 0 开始。
-        """
+    def _start_locate(self, request_id: int) -> None:
+        """切到游戏定位一次，完成后回复发起定位的请求。"""
         from .locate_thread import BagelLocateThread
 
         thread = BagelLocateThread(self.ctx, self)
         self.locate_thread = thread
-        self._locate_index = index
+        self._locate_request_id = request_id
         thread.status_changed.connect(self.status_label.setText)
         thread.done.connect(self._on_locate_done)
         thread.finished.connect(self._clear_locate_thread)
+        thread.finished.connect(thread.deleteLater)
         thread.start()
 
     def _clear_locate_thread(self) -> None:
@@ -696,14 +690,11 @@ class BagelRouteEditor(QDialog):
             layer_name: 命中的分层名。
             global_xy: 全局坐标；失败时为 None。
         """
-        index = self._locate_index
-        self._locate_index = -1
-        self.status_label.setText(message)
-        if not ok or not isinstance(global_xy, tuple):
-            return
-        self._call_js(
-            'setPointPosition', index, layer_name, [round(global_xy[0]), round(global_xy[1])],
-        )
+        data = None
+        if ok and isinstance(global_xy, tuple):
+            data = {'layer': layer_name, 'x': round(global_xy[0]), 'y': round(global_xy[1])}
+        self._reply(self._locate_request_id, data is not None, message, data)
+        self._locate_request_id = None
 
     # ---------- 试跑 ----------
 
@@ -721,6 +712,7 @@ class BagelRouteEditor(QDialog):
         thread.overlay_state.connect(self._on_run_state)
         thread.done.connect(self._on_test_done)
         thread.finished.connect(self._clear_test_thread)
+        thread.finished.connect(thread.deleteLater)
         self._set_buttons()
         self._call_js('setBusy', {'trial': True})
         thread.start()
@@ -778,8 +770,6 @@ class BagelRouteEditor(QDialog):
 
     def _clear_test_thread(self) -> None:
         """线程退出后清引用，允许再次试跑。"""
-        if self.test_thread is not None:
-            self.test_thread.wait()
         self.test_thread = None
         self._set_buttons()
         self._call_js('setBusy', {'trial': False})
@@ -830,6 +820,7 @@ class BagelRouteEditor(QDialog):
         self.thread.angles_changed.connect(self._on_angles)
         self.thread.stats_changed.connect(self._on_stats)
         self.thread.done.connect(self._on_recording_done)
+        self.thread.finished.connect(self.thread.deleteLater)
         self.thread.start()
 
     def _stop_recording(self) -> None:
@@ -942,7 +933,7 @@ class BagelRouteEditor(QDialog):
             self.overlay = None
         self.status_label.setText(message)
         if self.thread is not None:
-            self.thread.wait(3000)
+            self.thread.wait()
         self.thread = None
         saved = self.recorder.saved_route if self.recorder is not None else None
         self.recorder = None
@@ -1000,6 +991,7 @@ class BagelRouteEditor(QDialog):
             return False
         if not self._closing:
             self._closing = True
+            self.setEnabled(False)
             self.status_label.setText('正在停止后台任务，结束后自动关闭编辑器…')
             if self.recorder is not None:
                 self.recorder.request_stop()

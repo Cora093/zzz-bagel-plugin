@@ -98,6 +98,7 @@ class BagelUnlockSafe(BagelContainerOperation):
 
     @node_from(from_name='进入大保险解锁', status='已在解锁界面')
     @node_from(from_name='等待解锁界面', status='已在解锁界面')
+    @node_from(from_name='等待电子保险箱搜查面板', status='已在解锁界面')
     @operation_node(name='时序点按解锁', timeout_seconds=20)
     def timing_hits(self) -> OperationRoundResult:
         """每轮光圈在命中半径内点按一次，避免固定间隔逐轮漂移。
@@ -135,17 +136,17 @@ class BagelUnlockSafe(BagelContainerOperation):
     @node_from(from_name='时序点按解锁', status=STATUS_UNLOCKED)
     @operation_node(name='等待电子保险箱搜查面板', timeout_seconds=20)
     def wait_search(self) -> OperationRoundResult:
-        """解锁成功后进入电子保险箱搜查；不补按 F，避免全部拾取。"""
+        """等待搜查面板。解锁提示再现时恢复光圈点按，进入搜查后避免触发全部拾取。"""
         if self._search_ready():
             return self.round_success(self.STATUS_UNLOCKED)
         if self.is_bagel_result():
             return self.round_fail(self.STATUS_DEFEATED)
+        if self._has('大保险解锁提示'):
+            self.search_hud_since = None
+            return self._unlock_ready()
         if self._has('电子保险箱标题'):
             self.search_hud_since = None
             return self.round_wait('等待电子保险箱搜查状态', wait=0.5)
-        if self._has('大保险解锁提示'):
-            self.search_hud_since = None
-            return self.round_wait('解锁中，等待进入搜查', wait=0.5)
         if self._has('按键-普通攻击', '战斗画面'):
             if self.search_hud_since is None:
                 self.search_hud_since = self.last_screenshot_time

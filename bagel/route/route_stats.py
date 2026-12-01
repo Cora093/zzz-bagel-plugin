@@ -23,6 +23,7 @@ from ..stats import (
     format_duration,
     format_value,
 )
+from .route_store import BagelRouteConfigError
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -134,12 +135,13 @@ class BagelRouteRecorder:
             path = self.path()
             if not path.is_file():
                 return
-            lines = path.read_text(encoding='utf-8').splitlines()
-            kept = [line for line in lines if self._parse(line, self._cutoff(now)) is not None]
+            lines = path.read_bytes().splitlines()
+            cutoff = self._cutoff(now)
+            kept = [line for line in lines if self._parse(line, cutoff) is not None]
             if len(kept) == len(lines):
                 return
             tmp = path.with_suffix('.tmp')
-            tmp.write_text(''.join(f'{line}\n' for line in kept), encoding='utf-8')
+            tmp.write_bytes(b''.join(line + b'\n' for line in kept))
             tmp.replace(path)
             log.info('贝果路线数据：删除 %s 条过期或无法读取的记录', len(lines) - len(kept))
         except OSError:
@@ -155,7 +157,7 @@ class BagelRouteRecorder:
             path = self.path()
             if not path.is_file():
                 return []
-            lines = path.read_text(encoding='utf-8').splitlines()
+            lines = path.read_bytes().splitlines()
         except OSError:
             log.warning('读取贝果路线数据记录失败', exc_info=True)
             return []
@@ -168,14 +170,15 @@ class BagelRouteRecorder:
         return (now or datetime.now().astimezone()) - timedelta(days=RETENTION_DAYS)
 
     @staticmethod
-    def _parse(line: str, cutoff: datetime) -> BagelRouteRecord | None:
+    def _parse(line: bytes, cutoff: datetime) -> BagelRouteRecord | None:
         """解析一行；过期或无法读取时返回 None。"""
         try:
-            record = BagelRouteRecord.from_json(json.loads(line))
+            record = BagelRouteRecord.from_json(json.loads(line.decode('utf-8')))
             if datetime.fromisoformat(record.ended_at) < cutoff:
                 return None
             return record
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as error:
+            log.warning('跳过无法读取的贝果路线记录：%s', error)
             return None
 
 
@@ -219,7 +222,7 @@ def report_lines(records: list[BagelRouteRecord], catalog: BagelRouteCatalog) ->
 
 
 def _map_lines(map_id: str, records: list[BagelRouteRecord], catalog: BagelRouteCatalog) -> list[str]:
-    """一张地图的汇总行：第一行是全局数据，之后每个出生点一行。"""
+    """先汇总全图，再按出生点和实际开启的路线分别统计。"""
     known = [record for record in records if record.income is not None]
     known_seconds = sum(record.seconds for record in known)
     global_hourly = (
@@ -237,28 +240,42 @@ def _map_lines(map_id: str, records: list[BagelRouteRecord], catalog: BagelRoute
     for spawn in catalog.spawns:
         if spawn.map_id != map_id:
             continue
-        ref = catalog.active_ref(spawn.spawn_id)
-        route = catalog.route(ref) if ref is not None else None
-        if route is None:
-            own = [record for record in restarts if record.spawn_id == spawn.spawn_id]
+        routes = _spawn_routes(catalog, spawn.spawn_id)
+        for route in routes:
+            version = route_version(route)
+            rows = [
+                record for record in records
+                if record.spawn_id == spawn.spawn_id and record.route_source == route.source
+                and record.route_id == route.route_id and record.route_version == version
+            ]
+            summary = _route_text(rows, restart_seconds, global_hourly) if rows else '暂无记录'
+            lines.append(f'{spawn.name} · {route.name}（{version}） · {summary}')
+        own = [record for record in restarts if record.spawn_id == spawn.spawn_id]
+        if own or not routes:
             lines.append(f'{spawn.name} · 直接重开 · {_restart_text(own)}')
-            continue
-        version = route_version(route)
-        rows = [
-            record for record in records
-            if record.spawn_id == spawn.spawn_id and record.route_source == route.source
-            and record.route_id == route.route_id and record.route_version == version
-        ]
-        head = f'{spawn.name} · {route.name}（{version}）'
-        if not rows:
-            lines.append(f'{head} · 暂无记录')
-            continue
-        lines.append(f'{head} · {_route_text(rows, restart_seconds, global_hourly)}')
 
     unregistered = [record for record in restarts if record.spawn_id is None]
     if unregistered:
         lines.append(f'未登记 · 直接重开 · {_restart_text(unregistered)}')
     return lines
+
+
+def _spawn_routes(catalog: BagelRouteCatalog, spawn_id: str) -> list[BagelRoute]:
+    """列出出生点开启的跑刀路线及各房间可执行的组合路线。"""
+    ref = catalog.active_ref(spawn_id)
+    route = catalog.route(ref) if ref is not None else None
+    routes = [route] if route is not None and catalog.selection_problem(spawn_id) is None else []
+    for room_id, selection in catalog.keycard.items():
+        if selection.entries.get(spawn_id) is None:
+            continue
+        try:
+            combined = catalog.keycard_route(room_id, spawn_id)
+        except BagelRouteConfigError as error:
+            log.warning('路线汇总跳过无效的开房卡选择：%s', error)
+            continue
+        if combined is not None:
+            routes.append(combined)
+    return routes
 
 
 def _restart_text(rows: list[BagelRouteRecord]) -> str:

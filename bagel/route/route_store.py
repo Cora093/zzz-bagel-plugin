@@ -234,6 +234,8 @@ class BagelRouteCatalog:
         route = self.route(ref)
         if route is None:
             return f'{spawn.name}开启的路线 {ref} 不存在或已损坏'
+        if route.keycard is not None:
+            return f'「{route.name}」是开房卡{route.keycard.label}，不能作为跑刀路线开启'
         if route.spawn_id != spawn_id:
             return f'{spawn.name}开启的路线「{route.name}」绑定的是其他出生点'
         problem = check_route_start(route, spawn) or check_run_points(route)
@@ -257,6 +259,16 @@ class BagelRouteCatalog:
             if self.active.get(spawn.spawn_id) is not None
             and (map_id is None or spawn.map_id == map_id)
         )
+
+    def validate_run_selection(self, map_id: str) -> int:
+        """校验全部跑刀开启选择，返回所选地图的可用出生点数。"""
+        problems = self.selection_problems()
+        if problems:
+            raise BagelRouteConfigError('；'.join(problems))
+        count = self.active_count(map_id)
+        if not count:
+            raise BagelRouteConfigError(f'{map_id}没有开启的跑刀路线，请先在路线编辑器中开启路线')
+        return count
 
     def room_maps(self) -> list[str]:
         """登记了开房卡房间的地图，按房间清单里第一次出现的顺序。"""
@@ -466,6 +478,9 @@ class BagelRouteStore:
             BagelRouteConfigError: 路线不存在，或入口段所属房间没有可用房间段。
         """
         route = self.load_route(ref)
+        problem = check_run_points(route)
+        if problem is not None:
+            raise BagelRouteConfigError(f'路线「{route.name}」无法试跑：{problem}')
         if not route.is_entry_segment or route.keycard is None:
             return route
         catalog = self.load_catalog()
@@ -597,6 +612,9 @@ class BagelRouteStore:
             points=list(points),
             keycard=keycard,
         )
+        problem = check_route_start(route, anchor) or check_run_points(route)
+        if problem is not None:
+            raise ValueError(problem)
         self._write_route(route)
         if activate:
             if keycard is None:

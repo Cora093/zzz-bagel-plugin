@@ -31,9 +31,10 @@ if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
 
 
-def scroll_interaction_row(down: bool) -> None:
+def scroll_interaction_row(ctx: ZContext, down: bool) -> None:
     """发送一格垂直滚轮，保持光标和镜头原位。"""
-    ctypes.windll.user32.mouse_event(0x0800, 0, 0, -120 if down else 120, 0)
+    if ctx.run_context.is_context_running:
+        ctypes.windll.user32.mouse_event(0x0800, 0, 0, -120 if down else 120, 0)
 
 
 def is_bagel_result(operation: Operation) -> bool:
@@ -43,6 +44,8 @@ def is_bagel_result(operation: Operation) -> bool:
 
 def release_flow_inputs(ctx: ZContext, *, release_mouse: bool = True) -> None:
     """释放流程输入；暂停回调不松鼠标，让当前拖拽自行完成。"""
+    if getattr(getattr(ctx, 'run_context', None), 'inputs_taken', False) is True:
+        return  # 旧试跑不能重置已经接手的任务所用的键鼠。
     controller = ctx.controller
     controller.is_moving = False
     if release_mouse:

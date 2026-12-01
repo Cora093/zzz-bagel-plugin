@@ -82,6 +82,27 @@ def scene(monkeypatch: pytest.MonkeyPatch) -> Scene:
     return result
 
 
+def test_pause_preserves_spawn_and_point_deadlines(scene: Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+    """暂停期间不扣路线预算，重复暂停通知也只扣一次，恢复后仍按原时限结束。"""
+    walker = scene.walker
+    monkeypatch.setattr(walker, 'locate', lambda: None)
+    scene.target(BEACON)
+    walker._enter_point(0, 0)
+    assert not walker.anchor().is_fail
+    scene.now = 105
+    walker.handle_pause()
+    scene.now = 130
+    walker.handle_pause()
+    scene.now = 200
+    walker.handle_resume()
+    assert not walker.anchor().is_fail
+    assert walker._check_timeout(walker.routes[0].points[0]) is None
+    scene.now = 206
+    assert walker.anchor().status == walker.STATUS_SPAWN_FAILED
+    scene.now = 240
+    assert walker.navigate().is_fail
+
+
 @pytest.mark.parametrize(('item', 'neighbor'), [
     (KEYCARD, SEARCHED),
     (PromptRow(515, 'pickup', '纳米纤维×4'), ELECTRONIC),
@@ -682,6 +703,7 @@ def test_organize_backpack_in_search_panel_and_empty_recheck(
     monkeypatch.setattr(organize_backpack.time, 'monotonic', lambda: clock[0])
     op = BagelOrganizeBackpack(ctx, in_search_panel=True, pickup_at=99.9)
     op.last_screenshot = np.zeros((1080, 1920, 3), np.uint8)
+    monkeypatch.setattr(op, 'screenshot', Mock())
     monkeypatch.setattr(op, 'is_bagel_result', lambda: False)
 
     # 面板已关闭：直接失败、不按 B/esc，关闭节点透传失败
