@@ -28,6 +28,8 @@ from .defs import (
     MODE_KEYCARD,
     MODE_RUN,
     MODES,
+    STORE_BLACKLIST_QUALITIES,
+    STORE_BLACKLIST_TYPES,
 )
 
 
@@ -214,6 +216,18 @@ class BagelConfig(ApplicationConfig):
         self.update('blueprint_priority', value)
 
     @property
+    def store_blacklist(self) -> dict[str, str]:
+        """入箱黑名单：类型 -> 品质上限；缺项为空，即全部按优先级入箱。"""
+        value = self.get('store_blacklist', {})
+        return dict(value) if type(value) is dict else value
+
+    @store_blacklist.setter
+    def store_blacklist(self, value: dict[str, str]) -> None:
+        """保存入箱黑名单；只接受已知类型和品质。"""
+        _check_store_blacklist(value)
+        self.update('store_blacklist', dict(value))
+
+    @property
     def skip_low_yield(self) -> bool:
         """是否跳过低出货容器：机械保险箱不超过 3 格、公文包不超过 1 格；缺项关闭。"""
         return self.get('skip_low_yield', False)
@@ -398,6 +412,7 @@ class BagelConfig(ApplicationConfig):
             raise ValueError('max_consecutive_failures 必须是 1 至 10 的整数')
         if type(self.blueprint_priority) is not bool:
             raise ValueError('blueprint_priority 必须是布尔值')
+        _check_store_blacklist(self.store_blacklist)
         if type(self.skip_low_yield) is not bool:
             raise ValueError('skip_low_yield 必须是布尔值')
         if type(self.auto_clean_warehouse) is not bool:
@@ -468,3 +483,14 @@ class BagelCleanQuality(Enum):
     A = ConfigItem('A', 'A')
     S = ConfigItem('S', 'S')
     Z = ConfigItem('Z', 'Z')
+
+
+def _check_store_blacklist(value: object) -> None:
+    """中途不入箱配置必须是「已知类型 -> 已知品质」的对象。"""
+    if type(value) is not dict:
+        raise ValueError('store_blacklist 必须是对象')
+    for item_type, quality in value.items():
+        if item_type not in STORE_BLACKLIST_TYPES:
+            raise ValueError(f'中途不入箱类型不在可选范围：{item_type}')
+        if quality not in STORE_BLACKLIST_QUALITIES:
+            raise ValueError(f'中途不入箱品质不在可选范围：{quality}')

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -141,6 +141,21 @@ def is_strictly_better(
 ) -> bool:
     """按同一开关比较两件物品，优先级相等则不替换。"""
     return left.priority(blueprint_priority) > right.priority(blueprint_priority)
+
+
+def store_blocked(mark: BagelSlotMark, blacklist: Mapping[str, str]) -> bool:
+    """是否在入箱黑名单里：该类型有品质上限，且品质不高于上限。
+
+    品质未知时不拦：认不出品质的可能是高品质物品，交给原有规则处理。
+
+    Args:
+        mark: 一格物品。
+        blacklist: 类型 -> 品质上限。
+    """
+    ceiling = blacklist.get(mark.item_type)
+    if ceiling is None or mark.quality == QUALITY_UNKNOWN:
+        return False
+    return mark.quality_rank <= QUALITY_RANK[ceiling]
 
 
 def identify_quality(screen: MatLike, center: Point) -> str:

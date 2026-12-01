@@ -12,6 +12,7 @@ from .defs import (
     CLEAN_QUALITIES,
     CLEAN_TYPES,
     DIFFICULTY_HAZARD,
+    STORE_BLACKLIST_TYPES,
 )
 
 if TYPE_CHECKING:
@@ -42,7 +43,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ('选择角色', ROLE_HINT),
             (
                 '核对设置',
-                '设置只用于当前账号和应用组。切换后，请核对模式、地图、难度、次数、蓝图优先、低出货跳过、自动出售和出售范围。',
+                '设置只用于当前账号和应用组。切换后，请核对模式、地图、难度、次数、蓝图优先、中途不入箱、低出货跳过、自动出售和出售范围。',
             ),
             (
                 '挑战难度',
@@ -89,6 +90,18 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ('关闭开关', '先比非材料，再比品质和类型。同品质时，特殊奖励 > 贵重物品 > 蓝图 > 门禁卡 > 战术棱镜 > 装备 > 战术道具 > 其他。'),
             ('识别限制', '只看物品格角标，不按名称或解锁状态判断。角标未识别时按其他处理，无法保证蓝图优先。'),
             ('仅影响局内入箱', '不改变收集范围，不因获得蓝图停止。仓库是否出售取决于自动出售开关和出售方案。'),
+        ),
+    ),
+    (
+        '中途不入箱',
+        (
+            ('默认不限制', '每种物品选一个品质上限。中途开箱和整理背包时，不高于上限的物品不拖进安全箱，搜完随「全部拾取」进背包；最后一个容器及退出前不再限制，按优先级填满安全箱。'),
+            (
+                '为什么要留空位',
+                '地面拾取和全部拾取时，游戏会把金及以上的贵重物品和门禁卡自动放进安全箱的空格；'
+                '安全箱满了就进背包，不会换出箱内的低价值物品。背包里的物品要整理才能带出，中途被打断就会丢。',
+            ),
+            ('品质认不出', '认不出品质的物品不拦，照常按优先级处理。'),
         ),
     ),
     (
@@ -220,6 +233,12 @@ def log_start(config: BagelConfig, room_name: str | None = None) -> None:
         '蓝图优先：%s。仅影响局内入箱，仓库出售按当前方案执行。',
         '开启' if config.blueprint_priority else '关闭',
     )
+    blacklist = config.store_blacklist
+    if blacklist:
+        log.info(
+            '中途不入箱：%s。中途不拖进安全箱，搜完随「全部拾取」进背包；最后一个容器及退出前按优先级填满安全箱。',
+            '；'.join(f'{name} {blacklist[name]} 及以下' for name in STORE_BLACKLIST_TYPES if name in blacklist),
+        )
     if config.skip_low_yield:
         log.info('低出货跳过：开启。机械保险箱不超过 3 格、公文包不超过 1 格或 2 格且第 1 格为紫色材料时直接关闭。')
     if config.auto_clean_warehouse:

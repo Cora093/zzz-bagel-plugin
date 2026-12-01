@@ -75,6 +75,13 @@ DEFAULT_CLEAN_FILTER_GROUPS: tuple[tuple[str, ...], ...] = tuple(
     for types, qualities in DEFAULT_CLEAN_STEPS
 )
 
+# 入箱黑名单：类型 -> 品质上限，该类型品质不高于上限的物品不拖进安全箱，搜完随「全部拾取」进背包。
+# 名称与物品识别的类型角标一致；金币本来就不入箱，「其他」未认出角标、本来就不拖。
+STORE_BLACKLIST_TYPES: tuple[str, ...] = (
+    '材料', '战术道具', '装备', '战术棱镜', '门禁卡', '蓝图', '贵重物品', '特殊奖励',
+)
+STORE_BLACKLIST_QUALITIES: tuple[str, ...] = ('C', 'B', 'A', 'S', 'Z')
+
 # 低出货跳过：路线点类型 -> 出货格数上限，不超过上限就直接关面板，不搬运也不全部拾取。
 LOW_YIELD_SKIP_MAX: dict[str, int] = {
     'mechanical_safe': 3,

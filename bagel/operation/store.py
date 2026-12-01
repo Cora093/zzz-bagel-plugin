@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from one_dragon.base.controller.drag_timing import DragTiming
@@ -27,6 +28,7 @@ from ..vision.item_vision import (
     identify_type,
     inspect_occupied,
     stack_icon_unchanged,
+    store_blocked,
 )
 from ..vision.quantity import read_quantity
 from ..vision.search_panel import SearchPanelGuard
@@ -108,6 +110,7 @@ class BagelStoreSafe(BagelOperation):
     def __init__(
         self, ctx: ZContext, blueprint_priority: bool = True,
         ledger: BagelSafeLedger | None = None,
+        store_blacklist: Mapping[str, str] | None = None,
         low_yield_max: int | None = None,
         low_yield_first_item: tuple[int, str, str] | None = None,
     ) -> None:
@@ -117,6 +120,7 @@ class BagelStoreSafe(BagelOperation):
             ctx: 运行上下文。
             blueprint_priority: 蓝图是否优先入箱。
             ledger: 本局安全箱物品账本；给定时顺带记录带出的物品，只用于统计日志。
+            store_blacklist: 入箱黑名单（类型 -> 品质上限），名单内的物品留在结果区。
             low_yield_max: 出货格数上限；给定时，第一次拖拽前数出的出货格数不超过它，
                 就返回「低出货跳过」，不搬运。None 表示不按格数跳过。
             low_yield_first_item: 额外跳过规则 ``(出货格数, 第 1 格品质, 第 1 格类型)``；
@@ -125,6 +129,7 @@ class BagelStoreSafe(BagelOperation):
         """
         super().__init__(ctx, op_name='贝果-装入安全箱', timeout_seconds=self.TOTAL_TIMEOUT_SECONDS)
         self.blueprint_priority: bool = blueprint_priority
+        self.store_blacklist: Mapping[str, str] = store_blacklist or {}
         self.low_yield_max: int | None = low_yield_max
         """还没决定是否按格数跳过时为上限；数清格数或已经拖过一件后为 None。"""
         self.low_yield_first_item: tuple[int, str, str] | None = low_yield_first_item
@@ -384,12 +389,16 @@ class BagelStoreSafe(BagelOperation):
         log.info('贝果物品识别：%s，当前 %s 格；%s', area, len(items), '；'.join(details) or '无已识别物品')
 
     def _ready_results(self, results: list[BagelSlotMark]) -> list[BagelSlotMark]:
-        """确认结果格类型，金币记为已跳过，其他物品交给原优先级选择。"""
+        """确认结果格类型，金币和黑名单物品记为已跳过，其他物品交给原优先级选择。"""
         ready: list[BagelSlotMark] = []
         for mark in self._search_progress.ready_items(results, self.operation_usage_time):
             if mark.item_type == ITEM_TYPE_CURRENCY:
                 self._search_progress.mark_handled(
                     mark.index, '金币跳过', self.operation_usage_time,
+                )
+            elif store_blocked(mark, self.store_blacklist):
+                self._search_progress.mark_handled(
+                    mark.index, '中途不入箱跳过', self.operation_usage_time,
                 )
             elif mark.index not in self._swap_seen:
                 ready.append(mark)
