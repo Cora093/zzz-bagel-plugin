@@ -621,7 +621,7 @@ class BagelApp(ZApplication):
                 turn_memory=self._turn_memory,
                 organize_backpack=True,
                 map_layers=self._map_layers,
-                store_blacklist=self.config.active_store_blacklist,
+                low_priority=self.config.active_low_priority_items,
                 skip_low_yield=self.config.skip_low_yield,
             )
         except ValueError as error:
@@ -706,7 +706,7 @@ class BagelApp(ZApplication):
             else:
                 log.info('贝果已在最后一个容器内整理背包，退出前不再打开背包')
         else:
-            # 路线已结束，退出前兜底整理不再套用入箱黑名单，按优先级填满安全箱空位。
+            # 路线已结束，退出前兜底整理不再套用低优先级物品，按优先级填满安全箱空位。
             organizer = BagelOrganizeBackpack(
                 self.ctx, blueprint_priority=self.config.blueprint_priority, ledger=self._round_ledger,
             )

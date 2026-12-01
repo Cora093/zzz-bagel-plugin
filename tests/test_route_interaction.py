@@ -593,10 +593,10 @@ def test_organize_in_panel_after_ground_pickup(
 def test_last_container_lifts_blacklist_for_collect_and_organize(
     scene: Scene, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """中途容器入箱与整理套用黑名单；最后一个容器放开黑名单，中途整理不阻断终局填箱。"""
+    """中途容器入箱与整理套用低优先级限制；最后一个容器放开限制，中途整理不阻断终局填箱。"""
     walker = scene.walker
     walker.organize_backpack = True
-    walker.store_blacklist = {'材料': 'A'}
+    walker.low_priority = {'材料': 'A'}
     walker.routes = [BagelRoute('r', '测试', 's', points=[
         BagelRoutePoint(0, 0, '测试/L', 'box'),
         BagelRoutePoint(10, 0, '测试/L', 'box'),
@@ -626,46 +626,46 @@ def test_last_container_lifts_blacklist_for_collect_and_organize(
     )
     monkeypatch.setattr(route_walker, 'BagelOrganizeBackpack', fake_org)
 
-    # 第 1 个容器：入箱套黑名单，全部拾取后不触发整理
+    # 第 1 个容器：入箱套低优先级限制，全部拾取后不触发整理
     walker.cursor = 0
     assert walker.collect().is_success
-    assert store_calls[-1]['store_blacklist'] == {'材料': 'A'}
+    assert store_calls[-1]['low_priority'] == {'材料': 'A'}
     walker.pickup_presses += 1
     assert walker.organize_in_panel().status == '无需容器内整理'
 
-    # 路上地面拾取后在第 2 个（非最后）容器：整理套黑名单，不清平终局整理标记
+    # 路上地面拾取后在第 2 个（非最后）容器：整理套低优先级限制，不清平终局整理标记
     walker._tap_pickup('纳米纤维')
     walker.cursor = 1
     assert walker.organize_in_panel().status == '容器内背包整理完成'
-    assert org_calls[-1]['store_blacklist'] == {'材料': 'A'}
+    assert org_calls[-1]['low_priority'] == {'材料': 'A'}
     assert not walker.has_unorganized_ground_pickup
     assert walker.needs_backpack_organize
     # 没再地面拾取时，非最后容器不重复整理
     assert walker.organize_in_panel().status == '无需容器内整理'
 
-    # 第 3 个（最后）容器：入箱与整理都不套黑名单；即使本容器没再全部拾取也会整理填满
+    # 第 3 个（最后）容器：入箱与整理都不套低优先级限制；即使本容器没再全部拾取也会整理填满
     walker.cursor = 2
     assert walker.collect().is_success
-    assert store_calls[-1]['store_blacklist'] is None
+    assert store_calls[-1]['low_priority'] is None
     assert walker.organize_in_panel().status == '容器内背包整理完成'
-    assert org_calls[-1]['store_blacklist'] is None
+    assert org_calls[-1]['low_priority'] is None
     assert not walker.needs_backpack_organize
 
-    # 路线末尾现场交互容器同样不套黑名单
+    # 路线末尾现场交互容器同样不套低优先级限制
     walker.cursor = 3
     assert walker.collect().is_success
-    assert store_calls[-1]['store_blacklist'] is None
+    assert store_calls[-1]['low_priority'] is None
 
 
 def test_exit_after_success_fallback_organize_lifts_blacklist(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """路线结束后的退出前兜底整理不传黑名单，按优先级填满安全箱。"""
+    """路线结束后的退出前兜底整理不传低优先级限制，按优先级填满安全箱。"""
     from bagel import app as bagel_app
 
     app = object.__new__(bagel_app.BagelApp)
     app.ctx = Mock()
-    app.config = Mock(blueprint_priority=False, store_blacklist={'材料': 'A'})
+    app.config = Mock(blueprint_priority=False, low_priority={'材料': 'A'})
     app._round_ledger = Mock()
     app._round_needs_organize = True
     app._round_pickup_presses = 1
@@ -691,7 +691,7 @@ def test_exit_after_success_fallback_organize_lifts_blacklist(
 
     assert app.exit_after_success().success
     assert len(org_calls) == 1
-    assert not org_calls[0].get('store_blacklist')
+    assert not org_calls[0].get('low_priority')
 
 
 def test_organize_backpack_in_search_panel_and_empty_recheck(

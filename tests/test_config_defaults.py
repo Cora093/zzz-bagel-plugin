@@ -40,17 +40,17 @@ def test_strategy_defaults_match_missing_keys(empty_work_dir: Path) -> None:
         assert getattr(config, key) == value, key
 
 
-def test_store_blacklist_mode_follows_legacy_blacklist(empty_work_dir: Path) -> None:
-    """旧配置没有方案键：已存非空黑名单的按自定义，空的按默认；默认方案下不生效。"""
+def test_low_priority_mode_follows_legacy_blacklist(empty_work_dir: Path) -> None:
+    """旧配置没有方案键：已存非空低优先级名单的按自定义，空的按默认；默认方案下不生效。"""
     from bagel.config import BagelConfig
 
     config = BagelConfig(0, 'test_group')
-    config.store_blacklist = {'材料': 'B'}
-    assert config.store_blacklist_mode == 'custom'
-    assert config.active_store_blacklist == {'材料': 'B'}
-    config.store_blacklist_mode = 'default'
-    assert config.active_store_blacklist == {}
-    assert config.store_blacklist == {'材料': 'B'}
+    config.low_priority_items = {'材料': 'B'}
+    assert config.low_priority_mode == 'custom'
+    assert config.active_low_priority_items == {'材料': 'B'}
+    config.low_priority_mode = 'default'
+    assert config.active_low_priority_items == {}
+    assert config.low_priority_items == {'材料': 'B'}
 
 
 def test_settings_keep_custom_schemes_after_clearing(empty_work_dir: Path) -> None:
@@ -64,7 +64,7 @@ def test_settings_keep_custom_schemes_after_clearing(empty_work_dir: Path) -> No
     app = QApplication.instance() or QApplication(['bagel-test', '-platform', 'offscreen'])
     config = BagelConfig(0, 'test_group')
     config.clean_mode = 'custom'
-    config.store_blacklist = {'材料': 'C'}
+    config.low_priority_items = {'材料': 'C'}
     ctx = Mock()
     ctx.run_context.get_config.return_value = config
     ctx.get_plugin_data_dir.return_value = empty_work_dir / 'bagel'
@@ -78,16 +78,16 @@ def test_settings_keep_custom_schemes_after_clearing(empty_work_dir: Path) -> No
 
     page = open_settings()
     assert 'clean_steps' not in config.data
-    assert 'store_blacklist_mode' not in config.data
-    page.blacklist_ladders['材料'].quality_clicked.emit('C')
+    assert 'low_priority_mode' not in config.data
+    page.low_priority_ladders['材料'].quality_clicked.emit('C')
     page.clean_mode.setCurrentItem('default')
     page.clean_mode.setCurrentItem('custom')
     assert config.clean_filter_groups() == DEFAULT_CLEAN_FILTER_GROUPS
     config.clean_steps = []
     page = open_settings()
-    assert config.store_blacklist == {} and page.blacklist_mode.currentRouteKey() == 'custom'
+    assert config.low_priority_items == {} and page.low_priority_selector.currentRouteKey() == 'custom'
     assert config.clean_steps == []
-    assert page.sale_group.isExpand
+    assert page.sale_group.isExpand and page.advanced_header.is_expanded() and not page.advanced_body.isHidden()
     page.clean_mode.setCurrentItem('default')
     page.clean_mode.setCurrentItem('custom')
     assert config.clean_steps == []
@@ -97,3 +97,39 @@ def test_settings_keep_custom_schemes_after_clearing(empty_work_dir: Path) -> No
     page = open_settings()
     warning = page.sale_warning.text()
     assert '门禁卡' not in warning and '「其他」' in warning and '金色和红色蓝图' in warning
+
+
+def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:
+    """「恢复默认」只在有改动时显示；分组按钮只改回本组，自定义内容保留。"""
+    from PySide6.QtWidgets import QApplication
+
+    from bagel.config import STRATEGY_DEFAULTS, BagelConfig
+    from bagel.gui.setting_interface import BagelSettingInterface
+
+    app = QApplication.instance() or QApplication(['bagel-test', '-platform', 'offscreen'])
+    config = BagelConfig(0, 'test_group')
+    config.max_consecutive_failures = 10
+    config.sell_interval = 3
+    config.low_priority_mode = 'custom'
+    config.low_priority_items = {'材料': 'B'}
+    ctx = Mock()
+    ctx.run_context.get_config.return_value = config
+    ctx.get_plugin_data_dir.return_value = empty_work_dir / 'bagel'
+    page = BagelSettingInterface(ctx)
+    page.on_interface_shown()
+    app.processEvents()
+    app.processEvents()
+
+    visible = {keys: not button.isHidden() for button, keys in page._reset_buttons}
+    assert all(visible.values())
+    page._reset_keys(('max_consecutive_failures',))
+    app.processEvents()
+    app.processEvents()
+    assert config.max_consecutive_failures == STRATEGY_DEFAULTS['max_consecutive_failures']
+    assert config.sell_interval == 3 and config.low_priority_mode == 'custom'
+    assert page.failure_count.value() == STRATEGY_DEFAULTS['max_consecutive_failures']
+    stop_button = next(button for button, keys in page._reset_buttons if keys == ('max_consecutive_failures',))
+    assert stop_button.isHidden()
+
+    page._reset_keys(('low_priority_mode',))
+    assert config.low_priority_mode == 'default' and config.low_priority_items == {'材料': 'B'}
