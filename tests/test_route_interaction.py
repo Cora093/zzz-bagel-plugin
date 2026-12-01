@@ -341,6 +341,115 @@ def test_box_f_not_retapped_while_panel_opening(scene: Scene) -> None:
     assert scene.worker.tap_interact.call_count == 2
 
 
+def test_low_yield_skip_by_point_kind(scene: Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+    """开关打开时按点类型传出货上限；收集返回低出货后，「拾取剩余」不按 F。"""
+    walker = scene.walker
+    walker.routes = [BagelRoute('r', '测试', 's', points=[
+        BagelRoutePoint(0, 0, '测试/L', 'mechanical_safe'),
+        BagelRoutePoint(10, 0, '测试/L', 'box'),
+        BagelRoutePoint(20, 0, '测试/L', 'briefcase'),
+    ])]
+    walker.cursor = 0
+    assert walker._low_yield_max() is None
+    assert walker._low_yield_first_item() is None
+    walker.skip_low_yield = True
+    assert walker._low_yield_max() == 3
+    assert walker._low_yield_first_item() is None
+    walker.cursor = 1
+    assert walker._low_yield_max() is None
+    assert walker._low_yield_first_item() is None
+    walker.cursor = 2
+    assert walker._low_yield_max() == 1
+    assert walker._low_yield_first_item() == (2, 'A', '材料')
+
+    walker.cursor = 0
+    received: list[tuple[int | None, tuple[int, str, str] | None]] = []
+
+    def fake_store(ctx, **kwargs):
+        received.append((kwargs['low_yield_max'], kwargs['low_yield_first_item']))
+        op = Mock()
+        op.last_screenshot = None
+        op.result_centers = ()
+        op.execute.return_value = OperationResult(True, BagelStoreSafe.STATUS_LOW_YIELD)
+        return op
+
+    fake_store.STATUS_LOW_YIELD = BagelStoreSafe.STATUS_LOW_YIELD
+    monkeypatch.setattr(route_walker, 'BagelStoreSafe', fake_store)
+    assert walker.collect().status == '已入箱'
+    assert received == [(3, None)]
+    presses = walker.pickup_presses
+    assert walker.pick_all_rest().status == '低出货，跳过全部拾取'
+    assert walker.pickup_presses == presses
+
+    walker.cursor = 2
+    assert walker.collect().status == '已入箱'
+    assert received == [(3, None), (1, (2, 'A', '材料'))]
+
+
+def test_low_yield_briefcase_two_slots_first_purple_material(monkeypatch: pytest.MonkeyPatch) -> None:
+    """公文包出货 2 格且第 1 格确认为紫色材料时跳过；只按两帧确认结果判断，限时内确认不了照常搜查。"""
+    from bagel.defs import LOW_YIELD_FIRST_ITEM_WAIT_SECONDS
+    from bagel.vision.slots import SLOT_EMPTY, SLOT_ITEM, SLOT_LOADING
+
+    clock = [10.0]
+    monkeypatch.setattr(BagelStoreSafe, 'operation_usage_time', property(lambda _self: clock[0]))
+    rule = (2, 'A', '材料')
+
+    def make_store(states: list[str | None], required: set[int]) -> BagelStoreSafe:
+        op = BagelStoreSafe(Mock(), low_yield_max=1, low_yield_first_item=rule)
+        op._search_progress.observe([SLOT_LOADING, SLOT_LOADING, SLOT_EMPTY, SLOT_EMPTY], 1.0, 0.0)
+        op._search_progress.observe(states, 2.0, 0.1)
+        op._search_progress.required = set(required)
+        return op
+
+    def decide(op: BagelStoreSafe):
+        assert op._check_low_yield_count() is None
+        return op._check_low_yield_first_item()
+
+    # 格数符合但第 1 格还没确认：等待，不清空规则；单帧读数不参与判断
+    op = make_store([SLOT_LOADING, SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY], {0, 1})
+    res = decide(op)
+    assert res is not None and res.result == OperationRoundResultEnum.WAIT
+    assert op.low_yield_first_item == rule
+    assert op.low_yield_max is None
+
+    # 确认为紫色材料：跳过本容器
+    op._search_progress.confirmed[0] = ('材料', 'A')
+    res = decide(op)
+    assert res is not None and res.is_success
+    assert res.status == BagelStoreSafe.STATUS_LOW_YIELD
+    assert op.low_yield_first_item is None
+
+    # 紫色但不是材料：照常搜查，规则清空
+    for identity in (('贵重物品', 'A'), ('战术道具', 'A'), ('门禁卡', 'A'), ('金币', 'B'), ('材料', 'S')):
+        op = make_store([SLOT_ITEM, SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY], {0, 1})
+        op._search_progress.confirmed[0] = identity
+        assert decide(op) is None, identity
+        assert op.low_yield_first_item is None
+
+    # 一直确认不了：限时内等待，超时放弃规则照常搜查，不拖到无进展失败
+    op = make_store([SLOT_ITEM, SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY], {0, 1})
+    clock[0] = 20.0
+    assert decide(op).result == OperationRoundResultEnum.WAIT
+    clock[0] = 20.0 + LOW_YIELD_FIRST_ITEM_WAIT_SECONDS - 0.01
+    assert decide(op).result == OperationRoundResultEnum.WAIT
+    clock[0] = 20.0 + LOW_YIELD_FIRST_ITEM_WAIT_SECONDS
+    assert decide(op) is None
+    assert op.low_yield_first_item is None
+
+    # 3 格即使第 1 格是紫色材料也照常搜查
+    op = make_store([SLOT_ITEM, SLOT_ITEM, SLOT_ITEM, SLOT_EMPTY], {0, 1, 2})
+    op._search_progress.confirmed[0] = ('材料', 'A')
+    assert decide(op) is None
+    assert op.low_yield_first_item is None
+
+    # 1 格仍按格数上限直接跳过，不等第 1 格
+    op = make_store([SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY], {0})
+    op._search_progress.observe([SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY], 3.0, 0.2)
+    res = op._check_low_yield_count()
+    assert res is not None and res.status == BagelStoreSafe.STATUS_LOW_YIELD
+
+
 def test_pick_all_rest_skips_empty_and_finishes_early_when_cleared(
     scene: Scene, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

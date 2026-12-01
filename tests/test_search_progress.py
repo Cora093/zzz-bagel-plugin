@@ -1,7 +1,19 @@
-"""延迟非空登记：区分短时光效与真实揭示。"""
+"""出货格数与延迟非空登记：区分短时光效与真实揭示。"""
 
 from bagel.vision.search_progress import BagelSearchProgress
 from bagel.vision.slots import SLOT_EMPTY, SLOT_ITEM, SLOT_LOADING, SLOT_REVEALING
+
+
+def test_output_count_waits_for_all_slots_settled() -> None:
+    progress = BagelSearchProgress()
+    progress.observe([SLOT_LOADING, SLOT_LOADING, SLOT_EMPTY, None], 1.0, 0.0)
+    assert progress.output_count() is None
+    progress.observe([SLOT_LOADING, SLOT_ITEM, SLOT_EMPTY, None], 2.0, 0.1)
+    assert progress.output_count() is None
+    progress.observe([SLOT_LOADING, SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY], 3.0, 0.2)
+    assert progress.output_count() is None
+    progress.observe([SLOT_ITEM, SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY], 4.0, 0.3)
+    assert progress.output_count() == 2
 
 
 def test_brief_flare_blocks_finish_without_permanent_upgrade() -> None:
