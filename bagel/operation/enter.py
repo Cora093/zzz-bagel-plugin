@@ -183,11 +183,15 @@ class BagelEnter(BagelOperation):
             return self.round_retry('关闭贝果搜查面板，等待恢复局内画面', wait=0.5)
         if self._has('按键-普通攻击', '战斗画面'):
             timer = read_area(self.ctx, self.last_screenshot, '贝果-局内', '计时')
-            # 七段数字截图中冒号可被 OCR 读成 1；与普通攻击共同识别局内画面。
-            if re.fullmatch(r'\d{1,2}[:：1]\d{2}(?:[.:：]\d{1,2})?', timer.replace(' ', '')) is None:
+            if not self._valid_battle_timer(timer):
                 return self.round_fail(f'当前战斗画面不能确认为贝果（计时：{timer}），停止并保留现场')
             return self._exit_starting_game()
         return self.round_success()
+
+    @staticmethod
+    def _valid_battle_timer(timer: str) -> bool:
+        """七段计时的冒号可能被识别为数字 1。"""
+        return re.fullmatch(r'\d{1,2}[:：1]\d{2}(?:[.:：]\d{1,2})?', timer.replace(' ', '')) is not None
 
     def _exit_starting_game(self) -> OperationRoundResult:
         """复用正常退出，子操作结束后的新截图交给下一节点处理仓库。"""
@@ -571,3 +575,17 @@ class BagelEnter(BagelOperation):
                 self._entry_reclicked = True
                 return self.round_wait('补点前往空洞', wait=1)
         return self.round_wait('等待贝果加载完成', wait=1)
+
+    @node_from(from_name='确认入场并等待加载', success=False, status=BagelOperation.STATUS_TIMEOUT)
+    @operation_node(name='复核入场加载结果')
+    def recover_entry_load(self) -> OperationRoundResult:
+        """加载超时后用新画面确认已入场，沿用本次携带和投资核验。"""
+        if self._resume_check or not self.zero_checked or (self.need_investment and not self.investment_confirmed):
+            return self.round_fail('确认入场并等待加载超时，携带或投资核验无效')
+        if self.is_bagel_result():
+            return self.round_success(f'已进入{self.map_name}{self.difficulty}')
+        if self._has('按键-普通攻击', '战斗画面'):
+            timer = read_area(self.ctx, self.last_screenshot, '贝果-局内', '计时')
+            if self._valid_battle_timer(timer):
+                return self.round_success(f'已进入{self.map_name}{self.difficulty}')
+        return self.round_fail('确认入场并等待加载超时，复核后仍不能确认入场')
