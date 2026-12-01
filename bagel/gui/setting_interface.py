@@ -27,6 +27,7 @@ from qfluentwidgets import (
     FluentIcon,
     FluentStyleSheet,
     IconWidget,
+    InfoBarIcon,
     MessageBox,
     MessageBoxBase,
     PushButton,
@@ -216,7 +217,19 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         help_button.clicked.connect(self._show_usage)
         header.addWidget(help_button, 0, Qt.AlignmentFlag.AlignTop)
         # 路线编辑器依赖源码目录与网页资源，打包运行时没有这些文件，只在源码模式提供入口。
-        if not os_utils.run_in_exe():
+        if os_utils.run_in_exe():
+            hint_row = QHBoxLayout()
+            hint_row.setContentsMargins(0, 0, 0, 0)
+            hint_row.setSpacing(6)
+            icon = IconWidget(InfoBarIcon.INFORMATION, widget)
+            icon.setFixedSize(16, 16)
+            hint_row.addWidget(icon)
+            hint_row.addWidget(CaptionLabel('集成启动器暂不支持路线编辑器。', widget))
+            hint_widget = QWidget(widget)
+            hint_widget.setLayout(hint_row)
+            hint_widget.setFixedHeight(help_button.sizeHint().height())
+            header.addWidget(hint_widget, 0, Qt.AlignmentFlag.AlignTop)
+        else:
             editor_button = TransparentPushButton('打开路线编辑器', widget)
             editor_button.clicked.connect(self._open_route_editor)
             header.addWidget(editor_button, 0, Qt.AlignmentFlag.AlignTop)
