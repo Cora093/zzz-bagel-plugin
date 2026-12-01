@@ -4,12 +4,15 @@ import atexit
 import ctypes
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cached_property
 from threading import RLock
 from typing import TYPE_CHECKING
 
+import numpy as np
 from one_dragon.base.controller.pc_button import pc_button_utils
+from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.base.operation.operation import Operation
-from one_dragon.utils import str_utils
+from one_dragon.utils import cv2_utils, str_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 from pynput import mouse
@@ -21,6 +24,7 @@ from ..screens import ensure_screens
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+    from cv2.typing import MatLike
     from one_dragon.base.operation.context_event_bus import ContextEventItem
     from one_dragon.base.operation.operation_base import OperationResult
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
@@ -216,6 +220,17 @@ class BagelOperation(ZOperation):
         super().handle_init()
         ensure_screens(self.ctx.screen_loader)
         register_release_at_exit(self.ctx)
+        self._text_regions.clear()
+
+    @cached_property
+    def _text_regions(self) -> dict[tuple[str, str], tuple[MatLike, bool]]:
+        """按本次操作、画面和区域保存上次识别的像素与结论。"""
+        return {}
+
+    def handle_resume(self) -> None:
+        """恢复后重新观察全部文字区域。"""
+        self._text_regions.clear()
+        super().handle_resume()
 
     def _execute_one_round(self) -> OperationRoundResult:
         """程序异常不在局内继续重试输入。"""
@@ -232,6 +247,25 @@ class BagelOperation(ZOperation):
         叫法有很多种，只认其中一个词就认不出其它容器，面板开着也会被当成没开。
         五个区域共用同一坐标，合并为一次 OCR 匹配多个关键词，避免同区域重复识别。
         """
+        frame = self.last_screenshot
+        config = self.ctx.screen_loader.get_area(screen_name, area)
+        if (not isinstance(frame, np.ndarray) or config is None or not config.is_text_area
+                or not isinstance(config.rect, Rect)):
+            return self._read_area(area, screen_name)
+        pixels = cv2_utils.crop_image_only(frame, config.rect)
+        # 大区域可能包含整个动态画面，保留框架原来的读取方式。
+        if pixels.size == 0 or pixels.size > 300_000:
+            return self._read_area(area, screen_name)
+        key = screen_name, area
+        previous = self._text_regions.get(key)
+        if previous is not None and np.array_equal(pixels, previous[0]):
+            return previous[1]
+        result = self._read_area(area, screen_name)
+        self._text_regions[key] = pixels.copy(), result
+        return result
+
+    def _read_area(self, area: str, screen_name: str) -> bool:
+        """读取当前画面，普通容器标题共享同一区域的 OCR。"""
         if screen_name == '贝果-局内' and area == '搜查容器标题':
             return self._has_container_title()
         return self.round_by_find_area(self.last_screenshot, screen_name, area).is_success
@@ -278,7 +312,7 @@ class BagelOperation(ZOperation):
 
     def is_bagel_result(self) -> bool:
         """识别 DEFEAT，不以地图名称或单角色零血量判断失败结算。"""
-        return is_bagel_result(self)
+        return self._has('失败', '贝果-结算')
 
     def is_failure_scene(self, result: OperationResult) -> bool:
         """本次结果是否算失败现场；子类可把流程内正常的未成功结果排除。"""

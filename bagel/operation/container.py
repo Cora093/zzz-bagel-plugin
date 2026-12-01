@@ -53,15 +53,15 @@ def container_state(operation: BagelOperation, target: str) -> str:
         return operation._has(area, screen)
 
     box = has('搜查容器标题')
+    if target == 'safe' and not box and has('大保险解锁提示'):
+        return 'ready'
     safe = has('电子保险箱标题')
-    unlocking = has('大保险解锁提示')
-    slots = has('搜查安全箱')
-    searching = has('搜查进行中') or has('搜查完成')
-    if target == 'safe' and unlocking and not box:
-        return 'ready'
-    if (box if target == 'box' else safe) and not (safe if target == 'box' else box) and slots and searching:
-        return 'ready'
-    if box or safe or unlocking or slots or searching:
+    if box or safe:
+        if ((box if target == 'box' else safe) and not (safe if target == 'box' else box)
+                and has('搜查安全箱') and has('搜查完成')):
+            return 'ready'
+        return 'panel'
+    if (target != 'safe' and has('大保险解锁提示')) or has('搜查安全箱') or has('搜查完成'):
         return 'panel'
     if not has('按键-普通攻击', '战斗画面'):
         return 'unknown'
@@ -121,11 +121,11 @@ class BagelContainerOperation(BagelOperation):
         observation_wait: float = 0.25, wait_after_interact: float = 0.25,
     ) -> OperationRoundResult:
         """识别面板、限次补按；保险箱连续解锁可缩短观察等待。"""
-        if self.is_bagel_result():
-            return self.round_fail(self.STATUS_DEFEATED)
         state = container_state(self, self.target)
         if state == 'ready':
             return self.round_success('容器已打开')
+        if self.is_bagel_result():
+            return self.round_fail(self.STATUS_DEFEATED)
         self.ctx.controller.stop_moving_forward()
         self.recovery.start()
         reason = self.recovery.error()

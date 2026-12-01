@@ -98,14 +98,6 @@ area_list:
   - 560
   text: 全部拾取
   lcs_percent: 0.7
-- area_name: 搜查进行中
-  pc_rect:
-  - 1650
-  - 320
-  - 1810
-  - 560
-  text: 全部拾取
-  lcs_percent: 0.7
 - area_name: 全部拾取_单行
   pc_rect:
   - 1650

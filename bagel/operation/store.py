@@ -217,29 +217,26 @@ class BagelStoreSafe(BagelOperation):
         self._safe_unknown_rounds = 0
 
     def _check_search_panel(self) -> OperationRoundResult | None:
-        """搜查和拖后回读共用门槛；中断优先，未知画面有界等待。
+        """搜查和拖后回读共用门槛；面板就绪跳过失败检查，面板消失时先查失败再判中断。
 
         `_panel_wait_since` 是「连续等不到稳定画面」的起点，**每次发出拖拽
         前都会清零**（见 `_drag_item`）。之前它只在守卫通过时清零，于是开局
         等面板铺开的时间会被一直记着，拖完一件后再等一会就累积越过上限，
         在画面完全正常的情况下误报「搜查面板状态持续不明」。
         """
-        if self.is_bagel_result():
-            self._clear_pending()
-            return self.round_fail(self.STATUS_DEFEATED)
-        deadline = self._check_collection_deadline()
-        if deadline is not None:
-            return deadline
-        if not self._search_ready():
+        rows = self._result_rows() if self._has('搜查安全箱') else None
+        if rows is None:
+            if self._has('失败', '贝果-结算'):
+                self._clear_pending()
+                return self.round_fail(self.STATUS_DEFEATED)
+            deadline = self._check_collection_deadline()
+            if deadline is not None:
+                return deadline
             self._panel_guard.reset()
             interrupted = (
                 not self._has_search_title()
-                and not self.round_by_find_area(
-                    self.last_screenshot, '贝果-局内', '大保险解锁提示',
-                ).is_success
-                and self.round_by_find_area(
-                    self.last_screenshot, '战斗画面', '按键-普通攻击',
-                ).is_success
+                and not self._has('大保险解锁提示')
+                and self._has('按键-普通攻击', '战斗画面')
             )
             if interrupted:
                 self._interrupt_rounds += 1
@@ -249,10 +246,13 @@ class BagelStoreSafe(BagelOperation):
             else:
                 self._interrupt_rounds = 0
         else:
+            deadline = self._check_collection_deadline()
+            if deadline is not None:
+                return deadline
             # 面板已就绪就不算「连续被打断」，不管这一帧稳不稳：
             # 否则「打断 → 就绪但未稳定 → 打断」会被当成两次连续打断而中止转存。
             self._interrupt_rounds = 0
-            if self._observe_panel():
+            if self._observe_panel(rows):
                 centers = self._panel_guard.result_centers
                 assert centers is not None
                 self._result_centers = centers
@@ -269,16 +269,13 @@ class BagelStoreSafe(BagelOperation):
         self._clear_pending()
         return self._give_up('搜查面板状态持续不明')
 
-    def _observe_panel(self) -> bool:
-        """按「全部拾取」按钮的位置定排数，再核对格心与画面稳定。
+    def _observe_panel(self, rows: int) -> bool:
+        """按已判定的「全部拾取」排数，核对格心与画面稳定。
 
         小容器（公文包这类）只有一排结果格，按钮贴在那一排下方，y≈343；
         大容器（电子保险箱这类）两排，按钮被挤到 y≈501。排数认不出来时不
         猜测，先继续等下一帧。
         """
-        rows = self._result_rows()
-        if rows is None:
-            return False
         stable = self._panel_guard.observe(self.last_screenshot, self.last_screenshot_time, rows)
         centers = self._panel_guard.result_centers
         if centers is None:
@@ -300,6 +297,11 @@ class BagelStoreSafe(BagelOperation):
 
     def _result_rows(self) -> int | None:
         """结果格排数：单行按钮在上、双行按钮在下，两者位置不重叠。"""
+        # 双行面板的上方是物品格；已定位 10 格时先查下方按钮，避免每轮先查上方空位。
+        if len(self._result_centers) == 10:
+            if self._has('全部拾取_双行'):
+                return 2
+            return 1 if self._has('全部拾取_单行') else None
         if self._has('全部拾取_单行'):
             return 1
         if self._has('全部拾取_双行'):
@@ -361,13 +363,6 @@ class BagelStoreSafe(BagelOperation):
             return self.round_wait('安全箱格子暂不明确，等待下一帧', wait=self.PANEL_POLL_SECONDS)
         self._clear_pending()
         return self.round_fail('安全箱格子状态不明，停止并保留现场')
-
-    def _search_ready(self) -> bool:
-        """搜查面板与安全箱同时可见才允许拖拽；箱子与电子保险箱标题均可。"""
-        title_ok = self._has('搜查容器标题') or self._has('电子保险箱标题')
-        return title_ok and self.round_by_find_area(
-            self.last_screenshot, '贝果-局内', '搜查安全箱',
-        ).is_success and (self._has('全部拾取_单行') or self._has('全部拾取_双行'))
 
     def _log_recognized_items(self, area: str, marks: list[BagelSlotMark]) -> None:
         """首次识别或格号、种类、品质变化时记录，避免等待期间重复打印。"""

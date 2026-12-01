@@ -2842,7 +2842,7 @@ class BagelRouteWalker(BagelOperation):
 
         菜单盖满整屏，小地图也被盖住，打开时定位必然失败，所以定位失败那一轮
         总是检查（``force``）。其余移动轮按 ``HUD_CHECK_INTERVAL`` 节流兜底，
-        防菜单弹出动画的中间帧被误定位。这次 OCR 约 70ms，不再每轮都做；
+        防菜单弹出动画的中间帧被误定位。定期检查先找菜单返回图标，命中才读退出文字；
         碎步节拍由 ``STEP_REST_SECONDS`` 管，不依赖轮次耗时。
 
         这里不能因为没识别到普通攻击按钮就松前进键。长距离行进时
@@ -2857,6 +2857,10 @@ class BagelRouteWalker(BagelOperation):
             return None
         self.hud_checked_at = now
         with self.perf.measure('HUD'):
+            if not force and not self.round_by_find_area(
+                self.last_screenshot, '战斗-菜单', '菜单-返回',
+            ).is_success:
+                return None
             paused = self.round_by_find_area(
                 self.last_screenshot, '战斗-菜单', '按钮-退出战斗',
             ).is_success
