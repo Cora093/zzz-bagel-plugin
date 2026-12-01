@@ -32,6 +32,21 @@ from .defs import (
     STORE_BLACKLIST_TYPES,
 )
 
+STRATEGY_DEFAULTS: dict[str, object] = {
+    'max_consecutive_failures': 5,
+    'blueprint_priority': True,
+    'store_blacklist': {},
+    'store_blacklist_mode': CLEAN_MODE_DEFAULT,
+    'skip_low_yield': False,
+    'auto_clean_warehouse': True,
+    'sell_interval': 5,
+    'clean_mode': CLEAN_MODE_DEFAULT,
+}
+"""折叠在设置页策略分组里的设置的默认值；键同时是配置键和 ``BagelConfig`` 的属性名。
+
+设置页据此在分组标题行标「已修改」。读取时缺项也按这里的值。
+"""
+
 
 @dataclass(frozen=True)
 class BagelCleanStep:
@@ -194,7 +209,7 @@ class BagelConfig(ApplicationConfig):
     @property
     def max_consecutive_failures(self) -> int:
         """全局或同一路线连续失败达到多少局时停止；成功入仓后清零。"""
-        return self.get('max_consecutive_failures', 5)
+        return self.get('max_consecutive_failures', STRATEGY_DEFAULTS['max_consecutive_failures'])
 
     @max_consecutive_failures.setter
     def max_consecutive_failures(self, value: int) -> None:
@@ -206,7 +221,7 @@ class BagelConfig(ApplicationConfig):
     @property
     def blueprint_priority(self) -> bool:
         """蓝图是否优先于全部非蓝图入箱；旧配置缺项也开启。"""
-        return self.get('blueprint_priority', True)
+        return self.get('blueprint_priority', STRATEGY_DEFAULTS['blueprint_priority'])
 
     @blueprint_priority.setter
     def blueprint_priority(self, value: bool) -> None:
@@ -228,9 +243,34 @@ class BagelConfig(ApplicationConfig):
         self.update('store_blacklist', dict(value))
 
     @property
+    def store_blacklist_mode(self) -> str:
+        """中途不入箱方案：default 不限制，custom 按 ``store_blacklist``。
+
+        取值与出售方案相同。旧配置缺这一项时，名单非空按 custom，已设的名单继续生效；
+        切回 default 不清空名单，再切回 custom 时恢复。
+        """
+        value = self.get('store_blacklist_mode', None)
+        if value is None:
+            stored = self.get('store_blacklist', {})
+            return CLEAN_MODE_CUSTOM if type(stored) is dict and stored else CLEAN_MODE_DEFAULT
+        return value
+
+    @store_blacklist_mode.setter
+    def store_blacklist_mode(self, value: str) -> None:
+        """只接受默认或自定义。"""
+        if value not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
+            raise ValueError('store_blacklist_mode 只能是 default 或 custom')
+        self.update('store_blacklist_mode', value)
+
+    @property
+    def active_store_blacklist(self) -> dict[str, str]:
+        """运行时实际使用的中途不入箱范围：默认方案为空，自定义方案为 ``store_blacklist``。"""
+        return self.store_blacklist if self.store_blacklist_mode == CLEAN_MODE_CUSTOM else {}
+
+    @property
     def skip_low_yield(self) -> bool:
         """是否跳过低出货容器：机械保险箱不超过 3 格、公文包不超过 1 格；缺项关闭。"""
-        return self.get('skip_low_yield', False)
+        return self.get('skip_low_yield', STRATEGY_DEFAULTS['skip_low_yield'])
 
     @skip_low_yield.setter
     def skip_low_yield(self, value: bool) -> None:
@@ -242,7 +282,7 @@ class BagelConfig(ApplicationConfig):
     @property
     def auto_clean_warehouse(self) -> bool:
         """是否按当前出售方案清理仓库。"""
-        return self.get('auto_clean_warehouse', True)
+        return self.get('auto_clean_warehouse', STRATEGY_DEFAULTS['auto_clean_warehouse'])
 
     @auto_clean_warehouse.setter
     def auto_clean_warehouse(self, value: bool) -> None:
@@ -254,7 +294,7 @@ class BagelConfig(ApplicationConfig):
     @property
     def sell_interval(self) -> int:
         """本任务多少次非空入仓后出售；失败局带回物资也计入。"""
-        return self.get('sell_interval', 5)
+        return self.get('sell_interval', STRATEGY_DEFAULTS['sell_interval'])
 
     @sell_interval.setter
     def sell_interval(self, value: int) -> None:
@@ -266,7 +306,7 @@ class BagelConfig(ApplicationConfig):
     @property
     def clean_mode(self) -> str:
         """default 用两步默认方案；custom 按 clean_steps 顺序多次出售。"""
-        return self._text_mode('clean_mode', CLEAN_MODE_DEFAULT)
+        return self._text_mode('clean_mode', str(STRATEGY_DEFAULTS['clean_mode']))
 
     @clean_mode.setter
     def clean_mode(self, value: str) -> None:
@@ -289,37 +329,6 @@ class BagelConfig(ApplicationConfig):
         if type(value) is not list:
             raise ValueError('clean_steps 必须是列表')
         self.update('clean_steps', [self._step_dict(step) for step in value])
-
-    def add_clean_step(self, step: BagelCleanStep | None = None) -> None:
-        """在末尾追加一步。"""
-        steps = list(self.clean_steps)
-        steps.append(step or BagelCleanStep((), ()))
-        self.clean_steps = steps
-
-    def update_clean_step(self, index: int, step: BagelCleanStep) -> None:
-        """替换指定步骤。"""
-        steps = list(self.clean_steps)
-        if not 0 <= index < len(steps):
-            raise ValueError('清理步骤序号超出范围')
-        steps[index] = step
-        self.clean_steps = steps
-
-    def delete_clean_step(self, index: int) -> None:
-        """删除指定步骤。"""
-        steps = list(self.clean_steps)
-        if not 0 <= index < len(steps):
-            raise ValueError('清理步骤序号超出范围')
-        del steps[index]
-        self.clean_steps = steps
-
-    def move_clean_step(self, index: int, target: int) -> None:
-        """把一步挪到目标位置。"""
-        steps = list(self.clean_steps)
-        if not 0 <= index < len(steps) or not 0 <= target < len(steps):
-            raise ValueError('清理步骤序号超出范围')
-        step = steps.pop(index)
-        steps.insert(target, step)
-        self.clean_steps = steps
 
     def clean_filter_groups(self) -> tuple[tuple[str, ...], ...]:
         """每步快速选择要点中的区域名，默认与自定义都保留步骤边界。
@@ -413,6 +422,8 @@ class BagelConfig(ApplicationConfig):
         if type(self.blueprint_priority) is not bool:
             raise ValueError('blueprint_priority 必须是布尔值')
         _check_store_blacklist(self.store_blacklist)
+        if self.store_blacklist_mode not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
+            raise ValueError('store_blacklist_mode 只能是 default 或 custom')
         if type(self.skip_low_yield) is not bool:
             raise ValueError('skip_low_yield 必须是布尔值')
         if type(self.auto_clean_warehouse) is not bool:
@@ -461,28 +472,7 @@ class BagelCleanMode(Enum):
     """清理方案。默认分两步保留金色蓝图，自定义按已保存的步骤出售。"""
 
     DEFAULT = ConfigItem('默认', CLEAN_MODE_DEFAULT, '贵重物品、战术棱镜卖 C/B/A/S；其他只卖 C/B/A')
-    CUSTOM = ConfigItem('自定义', CLEAN_MODE_CUSTOM, '按勾选的类型和品质出售')
-
-
-class BagelCleanType(Enum):
-    """仓库快速选择里可卖的类型。不含「全部」。"""
-
-    VALUABLE = ConfigItem('贵重物品', '贵重物品')
-    PRISM = ConfigItem('战术棱镜', '战术棱镜')
-    OTHER = ConfigItem('其他', '其他')
-    EQUIP = ConfigItem('装备', '装备')
-    TACTIC = ConfigItem('战术道具', '战术道具')
-    KEYCARD = ConfigItem('门禁卡', '门禁卡')
-
-
-class BagelCleanQuality(Enum):
-    """仓库快速选择里可卖的品质。"""
-
-    C = ConfigItem('C', 'C')
-    B = ConfigItem('B', 'B')
-    A = ConfigItem('A', 'A')
-    S = ConfigItem('S', 'S')
-    Z = ConfigItem('Z', 'Z')
+    CUSTOM = ConfigItem('自定义', CLEAN_MODE_CUSTOM, '按每种类型点选的品质出售')
 
 
 def _check_store_blacklist(value: object) -> None:
