@@ -1,9 +1,16 @@
 """整理背包一次算出计划：每个安全箱格最多拖一次，件数读错也不来回换（#120）。"""
 
 from collections import Counter
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+import numpy as np
+import pytest
 from one_dragon.base.geometry.point import Point
+from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
 
+from bagel.operation import organize_backpack
+from bagel.operation.organize_backpack import BagelOrganizeBackpack
 from bagel.vision.item_vision import (
     ACTION_FILL,
     ACTION_SWAP,
@@ -12,6 +19,7 @@ from bagel.vision.item_vision import (
     plan_store_moves,
     store_blocked,
 )
+from bagel.vision.slots import SAFE_SLOT_CENTERS
 
 _BACKPACK_Y: int = 0
 _SAFE_Y: int = 1
@@ -82,3 +90,90 @@ def test_store_blocked_by_quality_ceiling() -> None:
     assert not store_blocked(slot(0, 'S'), blacklist)
     assert not store_blocked(slot(0, '?'), blacklist)
     assert not store_blocked(slot(0, 'C', item_type='装备'), blacklist)
+
+
+
+_BACKPACK_CELL: Point = Point(360, 556)
+"""背包格 2 的格心。"""
+
+
+def organize_op(monkeypatch: pytest.MonkeyPatch, frames: dict[int, dict[Point, int]]) -> BagelOrganizeBackpack:
+    """只跑「逐件换入安全箱」：背包格 2 是 A 材料；安全箱满，格 1 是 A 材料，其余是 S 材料。
+
+    截图左上角像素值当帧号，``frames`` 按帧号给出各格心读到的件数，模拟逐帧不同的 OCR 结果。
+    """
+    op = BagelOrganizeBackpack(Mock(), in_search_panel=True)
+    op._centers = (Point(259, 556), _BACKPACK_CELL)
+    backpack = [BagelSlotMark(1, _BACKPACK_CELL, 'A', ITEM_TYPE_MATERIAL)]
+    safes = [BagelSlotMark(0, SAFE_SLOT_CENTERS[0], 'A', ITEM_TYPE_MATERIAL)]
+    safes += [BagelSlotMark(i, SAFE_SLOT_CENTERS[i], 'S', ITEM_TYPE_MATERIAL) for i in range(1, 5)]
+    monkeypatch.setattr(op, '_backpack_open', lambda: True)
+    monkeypatch.setattr(op, '_backpack_marks', lambda: backpack)
+    monkeypatch.setattr(organize_backpack, 'inspect_safe_slots',
+                        lambda _screen: SimpleNamespace(occupied=(0, 1, 2, 3, 4), empty=()))
+    monkeypatch.setattr(organize_backpack, 'inspect_occupied', lambda *_args: safes)
+    monkeypatch.setattr(organize_backpack, 'choose_stack_action', lambda *_args: None)
+    monkeypatch.setattr(organize_backpack, 'read_quantity',
+                        lambda _ctx, screen, center: frames[int(screen[0, 0, 0])].get(center))
+    return op
+
+
+def show(op: BagelOrganizeBackpack, frame: int) -> None:
+    """换上一帧新截图。"""
+    op.last_screenshot = np.full((1080, 1920, 3), frame, np.uint8)
+
+
+def test_quantity_swap_skipped_when_recheck_differs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """计划那一帧把背包的 1 读成 11：先等新一帧复核，读回 1 就跳过对换，不拖拽。"""
+    safe = SAFE_SLOT_CENTERS[0]
+    op = organize_op(monkeypatch, {1: {_BACKPACK_CELL: 11, safe: 2}, 2: {_BACKPACK_CELL: 1, safe: 2}})
+    show(op, 1)
+    assert op.store_next().result == OperationRoundResultEnum.WAIT
+    show(op, 2)
+    done = op.store_next()
+    assert done.is_success and done.status == op.STATUS_DONE
+    op.ctx.controller.drag_to.assert_not_called()
+
+
+def test_quantity_swap_done_when_recheck_matches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """两帧件数一致（4 > 2）才按件数对换。"""
+    safe = SAFE_SLOT_CENTERS[0]
+    op = organize_op(monkeypatch, {1: {_BACKPACK_CELL: 4, safe: 2}, 2: {_BACKPACK_CELL: 4, safe: 2}})
+    show(op, 1)
+    assert op.store_next().result == OperationRoundResultEnum.WAIT
+    op.ctx.controller.drag_to.assert_not_called()
+    show(op, 2)
+    dragged = op.store_next()
+    assert dragged.is_success and dragged.status == '已拖拽一件'
+    op.ctx.controller.drag_to.assert_called_once()
+
+
+def test_two_digit_quantity_rechecked_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """读数有两位数：第一次复核仍读 11 也不拖，再取一帧；第三帧读回 1 就跳过对换。"""
+    safe = SAFE_SLOT_CENTERS[0]
+    misread = {_BACKPACK_CELL: 11, safe: 2}
+    op = organize_op(monkeypatch, {1: misread, 2: misread, 3: {_BACKPACK_CELL: 1, safe: 2}})
+    show(op, 1)
+    assert op.store_next().result == OperationRoundResultEnum.WAIT
+    show(op, 2)
+    assert op.store_next().result == OperationRoundResultEnum.WAIT
+    show(op, 3)
+    done = op.store_next()
+    assert done.is_success and done.status == op.STATUS_DONE
+    op.ctx.controller.drag_to.assert_not_called()
+
+
+def test_two_digit_quantity_swapped_after_two_matches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """读数有两位数且连续两次新帧复核都一致（12 > 2），第三帧才对换。"""
+    safe = SAFE_SLOT_CENTERS[0]
+    counts = {_BACKPACK_CELL: 12, safe: 2}
+    op = organize_op(monkeypatch, {1: counts, 2: counts, 3: counts})
+    show(op, 1)
+    assert op.store_next().result == OperationRoundResultEnum.WAIT
+    show(op, 2)
+    assert op.store_next().result == OperationRoundResultEnum.WAIT
+    op.ctx.controller.drag_to.assert_not_called()
+    show(op, 3)
+    dragged = op.store_next()
+    assert dragged.is_success and dragged.status == '已拖拽一件'
+    op.ctx.controller.drag_to.assert_called_once()

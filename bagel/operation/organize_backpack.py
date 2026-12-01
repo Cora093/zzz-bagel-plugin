@@ -92,6 +92,13 @@ _EMPTY_RECHECK_SECONDS: float = 0.4
 _EMPTY_RECHECK_WAIT: float = 0.15
 """空包复核等待间隔（秒）。"""
 
+_QUANTITY_RECHECK_WAIT: float = 0.5
+"""按件数对换前，等这么久取新一帧复核两格件数（秒）。"""
+
+_SUSPECT_QUANTITY: int = 10
+"""件数到这个数就可疑：物品一般不会叠到两位数，「1」误读出来的正是「11」。计划里任一格读数
+不小于它时，新帧复核要连续两次一致才对换，否则一次就够。"""
+
 
 class BagelOrganizeBackpack(BagelOperation):
     """打开局内背包页，把背包物品按优先级换进安全箱，再关掉背包页。
@@ -157,6 +164,8 @@ class BagelOrganizeBackpack(BagelOperation):
         self._last_header_y: int | None = None
         self._logged_excluded: set[int] = set()
         self._empty_rechecked: bool = False
+        self._quantity_rechecks: int = 0
+        """计划首步按件数对换时，已在新帧上复核一致的次数；换下一步时清零。"""
 
     def handle_init(self) -> None:
         """每次执行清空计数与待核对拖拽。"""
@@ -176,6 +185,7 @@ class BagelOrganizeBackpack(BagelOperation):
         self._last_header_y = None
         self._logged_excluded = set()
         self._empty_rechecked = False
+        self._quantity_rechecks = 0
         self._clear_pending()
 
     @property
@@ -287,8 +297,9 @@ class BagelOrganizeBackpack(BagelOperation):
     def store_next(self) -> OperationRoundResult:
         """每次只拖一件，分三段：先逐件叠放；叠不了时一次算出计划，逐步执行；最后再叠一轮。
 
-        计划见 `plan_store_moves`：每个安全箱格最多换一次，执行中不重读件数，
-        所以件数读错（如把 1 读成 11）也不会让同一对格子来回换。计划执行完再叠一轮，
+        计划见 `plan_store_moves`：每个安全箱格最多换一次，执行中不重算计划，
+        所以件数读错（如把 1 读成 11）也不会让同一对格子来回换。按件数对换的一步
+        还要在算计划之后的另一帧上复核件数，见 `_quantity_confirmed`；读数有两位数时多复核一帧。计划执行完再叠一轮，
         处理刚换进箱的物品与背包里同种物品可以叠上去的情况。
         """
         if not self._backpack_open():
@@ -301,6 +312,7 @@ class BagelOrganizeBackpack(BagelOperation):
         backpack = self._backpack_marks()
         safes = inspect_occupied(screen, SAFE_SLOT_CENTERS, safe.occupied)
         choice: StoreChoice | None = None
+        planned_now = False
         if not self._plan:
             choice = choose_stack_action(
                 backpack, self.blueprint_priority,
@@ -312,8 +324,24 @@ class BagelOrganizeBackpack(BagelOperation):
                     lambda mark: read_quantity(self.ctx, screen, mark.center),
                 )
                 self._log_plan(self._plan)
+                planned_now = True
         while choice is None and self._plan:
             choice = self._take_planned(backpack, safe.empty)
+            if choice is None or choice.source_quantity is None:
+                continue
+            if planned_now:
+                # 计划用的就是这一帧，同一帧重读没有意义；放回计划，等新一帧再复核。
+                self._plan.insert(0, choice)
+                return self.round_wait('等待新一帧复核件数', wait=_QUANTITY_RECHECK_WAIT)
+            if not self._quantity_confirmed(choice, screen):
+                self._quantity_rechecks = 0
+                choice = None
+                continue
+            self._quantity_rechecks += 1
+            if self._quantity_rechecks < self._quantity_rechecks_needed(choice):
+                self._plan.insert(0, choice)
+                return self.round_wait('件数有两位数，再取一帧复核', wait=_QUANTITY_RECHECK_WAIT)
+            self._quantity_rechecks = 0
         if choice is None:
             return self.round_success(self.STATUS_DONE)
         if self._actions >= self.ACTION_LIMIT:
@@ -503,6 +531,30 @@ class BagelOrganizeBackpack(BagelOperation):
             )
             return None
         return step
+
+    @staticmethod
+    def _quantity_rechecks_needed(step: StoreChoice) -> int:
+        """这一步按件数对换要在新帧上连续复核一致几次：任一格读数达到两位数时 2 次，否则 1 次。"""
+        counts = (step.source_quantity or 0, step.dest_quantity or 0)
+        return 2 if max(counts) >= _SUSPECT_QUANTITY else 1
+
+    def _quantity_confirmed(self, step: StoreChoice, screen: MatLike) -> bool:
+        """按件数对换前，在新一帧上重读源格和目标格件数，两格都与计划时一致才放行。
+
+        实机出现过背包格把 1 读成 11（置信度明显偏低），按「11 > 2」把件数更多的一格换出了安全箱。
+        读错多发生在刚「全部拾取」后的一帧，原因尚未确认；隔一帧复核可以挡掉这种单帧误读。
+        不一致时不改用新读数重算，直接跳过这一步：两次读数不同，说明这两格的件数都不可信。
+        """
+        source = read_quantity(self.ctx, screen, self._centers[step.source_index])
+        dest = read_quantity(self.ctx, screen, SAFE_SLOT_CENTERS[step.dest_index])
+        if source == step.source_quantity and dest == step.dest_quantity:
+            return True
+        log.warning(
+            '贝果整理背包：件数复核不一致，背包格 %s 读 %s（计划 %s），安全箱格 %s 读 %s（计划 %s），跳过这一步对换',
+            step.source_index + 1, source, step.source_quantity,
+            step.dest_index + 1, dest, step.dest_quantity,
+        )
+        return False
 
     def _backpack_marks(self) -> list[BagelSlotMark]:
         """已定位的背包格里有物品、品质认得出、不在入箱黑名单、且没被跳过的格子。"""
