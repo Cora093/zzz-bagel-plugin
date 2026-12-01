@@ -80,10 +80,13 @@ LOW_YIELD_SKIP_MAX: dict[str, int] = {
     'mechanical_safe': 3,
     'briefcase': 1,
 }
-# 额外低出货跳过：路线点类型 -> (出货格数, 第 1 格品质)，满足时直接关面板。
-LOW_YIELD_FIRST_QUALITY_SKIP: dict[str, tuple[int, str]] = {
-    'briefcase': (2, 'A'),
+# 额外低出货跳过：路线点类型 -> (出货格数, 第 1 格品质, 第 1 格类型)。
+# 出货恰好等于该格数、第 1 格确认是该品质该类型时直接关面板；类型与 item_vision 的类型名一致。
+LOW_YIELD_FIRST_ITEM_SKIP: dict[str, tuple[int, str, str]] = {
+    'briefcase': (2, 'A', '材料'),
 }
+# 按第 1 格判断时，从数清格数起最多等这么久让第 1 格确认；超时就放弃这条规则照常搜查。
+LOW_YIELD_FIRST_ITEM_WAIT_SECONDS: float = 3.0
 
 # 运行模式：跑刀零携带进雅努斯幻境；开房卡带 1 张门禁卡进城郊幻境高危，只搜一个房间。
 MODE_RUN: str = 'run'
