@@ -62,7 +62,7 @@ def buy_count_for_capacity(wanted: int, capacity: tuple[int, int] | None) -> int
 
     Args:
         wanted: 配置的购买张数。
-        capacity: 挑卡结束时读到的仓库 ``(占用, 容量)``；读不到为 None。
+        capacity: 核对库存时读到的仓库 ``(占用, 容量)``；读不到为 None。
 
     Returns:
         实际购买张数。0 表示仓库已满，不能买。读不到空位时只买 1 张。

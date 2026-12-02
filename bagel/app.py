@@ -524,7 +524,7 @@ class BagelApp(ZApplication):
     @node_from(from_name='零携带入场', status=STATUS_CARDS_OUT, ignore_status=False)
     @operation_node(name='门禁卡用完结束', screenshot_before_round=False)
     def finish_cards_out(self) -> OperationRoundResult:
-        """入场挑卡时仓库已没有该房间的卡：若开启自动买卡则去商店购买，否则正常结束任务。"""
+        """入场前核对库存时仓库已没有该房间的卡：若开启自动买卡则去商店购买，否则正常结束任务。"""
         if self.config.auto_buy_keycard and not self._buy_card_attempted:
             self._buy_card_attempted = True
             log.info('贝果开房卡：门禁卡不足，准备自动前往商店买卡')
@@ -793,7 +793,7 @@ class BagelApp(ZApplication):
         if self.config.is_keycard and self._cards_out:
             if self.config.auto_buy_keycard and not self._buy_card_attempted:
                 self._buy_card_attempted = True
-                log.info('贝果开房卡：结算挑卡时门禁卡不足，准备自动前往商店买卡')
+                log.info('贝果开房卡：结算后核对库存时门禁卡不足，准备自动前往商店买卡')
                 return self.round_success('需要自动购买房卡')
             self._buy_card_attempted = False
             log.info('贝果开房卡：%s，任务结束。已成功 %s 局。', self.STATUS_CARDS_OUT, self.success_rounds)
@@ -889,7 +889,7 @@ class BagelApp(ZApplication):
                     self._record_route(self._stats.finish_round())
                     if not returned.success:
                         return self._finish_failed_round(returned, '返回入口')
-                    log.info('贝果开房卡：失败局结算挑卡时门禁卡不足，准备自动前往商店买卡')
+                    log.info('贝果开房卡：失败局结算后核对库存时门禁卡不足，准备自动前往商店买卡')
                     return self.round_success('需要自动购买房卡')
                 self._buy_card_attempted = False
                 log.info('贝果开房卡：%s，任务结束。最后一局失败：%s', self.STATUS_CARDS_OUT, self.failure_reason)
