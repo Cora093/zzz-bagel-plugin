@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -143,19 +143,18 @@ def is_strictly_better(
     return left.priority(blueprint_priority) > right.priority(blueprint_priority)
 
 
-def is_low_priority(mark: BagelSlotMark, low_priority: Mapping[str, str]) -> bool:
-    """是否属于低优先级物品：该类型有品质上限，且品质不高于上限。
+def is_low_priority(mark: BagelSlotMark, low_priority: Mapping[str, Collection[str]]) -> bool:
+    """是否属于低优先级物品：该类型选中了这一格的品质。
 
     品质未知时不拦：认不出品质的可能是高品质物品，交给原有规则处理。
 
     Args:
         mark: 一格物品。
-        low_priority: 类型 -> 品质上限。
+        low_priority: 类型 -> 选中的品质。
     """
-    ceiling = low_priority.get(mark.item_type)
-    if ceiling is None or mark.quality == QUALITY_UNKNOWN:
+    if mark.quality == QUALITY_UNKNOWN:
         return False
-    return mark.quality_rank <= QUALITY_RANK[ceiling]
+    return mark.quality in low_priority.get(mark.item_type, ())
 
 
 def identify_quality(screen: MatLike, center: Point) -> str:

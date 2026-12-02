@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from math import atan2, cos, degrees, hypot, radians, sin
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -522,7 +522,7 @@ class BagelRouteWalker(BagelOperation):
         turn_memory: TurnRatioMemory | None = None,
         organize_backpack: bool = False,
         map_layers: list[MapLocator] | None = None,
-        low_priority: Mapping[str, str] | None = None,
+        low_priority: Mapping[str, Collection[str]] | None = None,
         skip_low_yield: bool = False,
     ) -> None:
         """加载出生点清单并准备定位。
@@ -541,7 +541,7 @@ class BagelRouteWalker(BagelOperation):
                 正式应用传入 True，路线试跑默认 False。
             map_layers: 调用方已加载的只读地图层，多局共用；None 表示本执行器自己加载。
                 每层约 6 MiB，23 层合计约 135 MiB，逐局加载会让内存随局数上涨。
-            low_priority: 低优先级物品（类型 -> 品质上限），开箱入箱与整理背包共用。
+            low_priority: 低优先级物品（类型 -> 选中的品质），开箱入箱与整理背包共用。
             skip_low_yield: 是否按 `LOW_YIELD_SKIP_MAX` 跳过低出货容器；路线试跑默认关闭。
 
         Raises:
@@ -581,7 +581,7 @@ class BagelRouteWalker(BagelOperation):
         self.spawn_streak: int = 0
         """连续得出相同出生点结论的新截图次数。"""
         self.blueprint_priority: bool = blueprint_priority
-        self.low_priority: Mapping[str, str] = low_priority or {}
+        self.low_priority: Mapping[str, Collection[str]] = low_priority or {}
         self.skip_low_yield: bool = skip_low_yield
         self.locator: MultiMapLocator = MultiMapLocator(
             load_map_locators() if map_layers is None else map_layers,

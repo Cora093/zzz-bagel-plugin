@@ -7,7 +7,6 @@ from one_dragon.utils import os_utils
 from one_dragon.utils.log_utils import log
 from one_dragon_qt.services.app_setting.app_setting_provider import GroupIdMixin
 from one_dragon_qt.utils.config_utils import get_prop_adapter
-from one_dragon_qt.widgets.fast_scroll_area import FastScrollArea
 from one_dragon_qt.widgets.setting_card.expand_setting_card_group import (
     ExpandSettingCardGroup,
 )
@@ -58,12 +57,14 @@ from ..defs import (
     CLEAN_TYPE_NOTES,
     CLEAN_TYPES,
     DEFAULT_CLEAN_STEPS,
+    DEFAULT_LOW_PRIORITY_ITEMS,
     DIFFICULTY_HARD,
     DIFFICULTY_HAZARD,
     DIFFICULTY_NORMAL,
     DIFFICULTY_RECOMMENDED_VALUES,
     KEYCARD_DIFFICULTY,
     KEYCARD_KEEP_TYPES,
+    LOW_PRIORITY_BLUEPRINT,
     LOW_PRIORITY_TYPES,
     MODE_DEFAULT_MAPS,
     MODE_DIFFICULTIES,
@@ -78,7 +79,6 @@ from .setting_widgets import (
     CollapseHeader,
     CountSpinBox,
     ModeChoiceCard,
-    NoticeStrip,
     QualityHintLabel,
     QualityLadder,
     SchemeSelector,
@@ -96,32 +96,30 @@ if TYPE_CHECKING:
     from ..route.route_model import BagelKeycardRoom
 
 
-_LIMIT_TEXT: dict[str, str] = {
-    'C': 'C',
-    'B': 'B 及以下',
-    'A': 'A 及以下',
-    'S': 'S 及以下',
-    'Z': '全部',
-}
-"""低优先级物品品质上限的显示文字。"""
+def _quality_text(qualities: tuple[str, ...]) -> str:
+    """选中品质的说明：从 C 起连续时写「X 及以下」或「全部」，否则逐个列出。"""
+    if qualities == CLEAN_QUALITIES:
+        return '全部'
+    if len(qualities) > 1 and qualities == CLEAN_QUALITIES[:len(qualities)]:
+        return f'{qualities[-1]} 及以下'
+    return '、'.join(qualities)
 
 
 def _sale_text(qualities: tuple[str, ...]) -> str:
-    """出售阶梯右侧的说明：不卖、卖到某一档，或列出不连续的品质。"""
+    """出售品质行右侧的说明。"""
     if not qualities:
         return '不卖'
-    if qualities == CLEAN_QUALITIES[:len(qualities)]:
-        if len(qualities) == len(CLEAN_QUALITIES):
-            return '全部卖'
-        return '卖 C' if len(qualities) == 1 else f'卖 {qualities[-1]} 及以下'
-    return '卖 ' + '、'.join(qualities)
+    return '全部卖' if qualities == CLEAN_QUALITIES else f'卖 {_quality_text(qualities)}'
 
 
-def _quality_span(qualities: tuple[str, ...]) -> str:
-    """摘要里的品质：从 C 连续时写成「C–S」，否则逐个列出。"""
-    if len(qualities) > 1 and qualities == CLEAN_QUALITIES[:len(qualities)]:
-        return f'{qualities[0]}–{qualities[-1]}'
-    return '、'.join(qualities)
+def _toggled(qualities: tuple[str, ...], quality: str) -> tuple[str, ...]:
+    """选中或取消一个品质，结果按 C B A S Z 排序。"""
+    chosen = set(qualities) ^ {quality}
+    return tuple(name for name in CLEAN_QUALITIES if name in chosen)
+
+
+NON_HAZARD_ROUTE_HINT: str = '困难和常规要换路线：在路线编辑器里只开「录像店-非高危」和「白鸽工地站-非高危」。'
+"""非高危换路线提醒：弹窗和启动检查共用。"""
 
 
 class _UsageDialog(MessageBoxBase):
@@ -189,12 +187,7 @@ class NonHazardNoticeDialog(MessageBoxBase):
         self.widget.setFixedWidth(520)
         self.viewLayout.addWidget(SubtitleLabel('困难和常规需要换路线', self))
         content = BodyLabel(
-            '1. 困难和常规会刷出「助战物资」，沿用高危路线时可能卡在这些物资上。\n'
-            '2. 天赋未满时，卸下装备后的血量也不够跑完较长路线。\n'
-            '\n'
-            '请在路线编辑器中改开「录像店-非高危」和「白鸽工地站-非高危」，\n'
-            '并关闭其他出生点。\n'
-            '点确定不会自动切换路线。',
+            NON_HAZARD_ROUTE_HINT,
             self,
         )
         content.setWordWrap(True)
@@ -499,15 +492,6 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.advanced_header.set_expanded(visible)
         self.advanced_body.setVisible(visible)
 
-    def _show_sale_scope(self) -> None:
-        """「调整出售范围」：展开高级设置和「卖什么」，并滚动到这一组。"""
-        self._set_advanced_visible(True)
-        if not self.sale_group.isExpand:
-            self.sale_group.setExpand(True)
-        scroll = self.findChild(FastScrollArea)
-        if scroll is not None:
-            # 等布局按新的可见性重排后再滚动，否则拿到的是收起时的位置。
-            QTimer.singleShot(0, lambda: scroll.ensureWidgetVisible(self.sale_group, 0, 40))
 
     def _make_target_cards(self, parent: QWidget) -> list[QWidget]:
         """目标：两张模式选择卡，地图和难度各一行。"""
@@ -542,16 +526,12 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.success_count: CountSpinBox = CountSpinBox(0, 1000, parent)
         self.success_count.setAccessibleName('成功局数上限')
         success_card = _row_card(
-            FluentIcon.COMPLETED, '成功局数上限', '路线走完并通过结算核验计 1 局，达到后结束任务；0 表示不限', parent, [self.success_count],
+            FluentIcon.COMPLETED, '成功局数上限', '0 为不限', parent, [self.success_count],
         )
         self.auto_clean_switch: AutoSaleSwitch = AutoSaleSwitch(parent)
         self.auto_clean_switch.state_changed.connect(self._refresh_clean_options)
         self.sale_card: SettingCardBase = _row_card(FluentIcon.TAG, '自动出售', ' ', parent, [self.auto_clean_switch])
-        self.sale_notice: NoticeStrip = NoticeStrip(
-            '按出售范围处理整个仓库：已有库存和安全箱带回的物品也会被卖。', '调整出售范围', parent,
-        )
-        self.sale_notice.action_clicked.connect(self._show_sale_scope)
-        return [success_card, self.sale_card, self.sale_notice]
+        return [success_card, self.sale_card]
 
     def _make_keycard_cards(self, parent: QWidget) -> list[QWidget]:
         """开房卡：房间、仓库保留张数、没卡时自动购买。只在开房卡模式显示。"""
@@ -559,12 +539,12 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.room_box.setMinimumWidth(ChoiceSegment.WIDTH)
         self.room_box.setAccessibleName('开房卡房间')
         self.room_box.currentIndexChanged.connect(self._on_room_changed)
-        room_card = _row_card(FluentIcon.HOME, '房间', '列出所选地图上登记的房间', parent, [self.room_box])
+        room_card = _row_card(FluentIcon.HOME, '房间', '', parent, [self.room_box])
         self.keycard_reserve: CountSpinBox = CountSpinBox(0, 999, parent)
         self.keycard_reserve.setAccessibleName('保留张数')
         self.keycard_reserve.valueChanged.connect(lambda _value: self._refresh_status())
         reserve_card = _row_card(
-            FluentIcon.LIBRARY, '仓库保留', '仓库里本房间的卡不多于这个数就结束任务；0 表示用到没卡为止',
+            FluentIcon.LIBRARY, '仓库保留', '剩这么多张时买卡或结束；0 为用完为止',
             parent, [self.keycard_reserve, BodyLabel('张', parent)],
         )
         self.buy_keycard_count: CountSpinBox = CountSpinBox(1, 30, parent)
@@ -586,8 +566,8 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.buy_keycard_count.setVisible(enabled)
         self.buy_count_unit.setVisible(enabled)
         self.buy_card.setContent(
-            '仓库没有可用的卡（含只剩保留张数）时去商店买，上限 30 张'
-            if enabled else '关闭时没有可用的卡就结束任务'
+            '降到保留张数时去门卡专柜买，每次最多 30 张'
+            if enabled else '关闭时卡用完就结束任务'
         )
 
     def _refresh_target(self) -> None:
@@ -615,20 +595,15 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.map_segment.set_allowed(maps, map_reason)
         self.keycard_title.setVisible(is_keycard)
         if is_keycard:
-            self.map_card.setContent(f'跟随房间；{map_reason}' if map_reason else '跟随房间')
+            self.map_card.setContent('只能选登记了房间的地图')
         else:
-            self.map_card.setContent('跑刀两张图都能选')
+            self.map_card.setContent('')
         self.difficulty_segment.set_allowed(difficulties, f'{mode_item.value.ui_text}固定{"、".join(difficulties)}')
         self.difficulty_segment.setVisible(not is_keycard)
         self.difficulty_fixed.setVisible(is_keycard)
         difficulty = self.config.run_difficulty
         value = DIFFICULTY_RECOMMENDED_VALUES[difficulty]
-        if is_keycard:
-            self.difficulty_card.setContent(f'开房卡固定{KEYCARD_DIFFICULTY}，推荐装备价值 {value}')
-        elif difficulty == DIFFICULTY_HAZARD:
-            self.difficulty_card.setContent(f'推荐装备价值 {value}')
-        else:
-            self.difficulty_card.setContent(f'推荐装备价值 {value}；要改开「-非高危」路线')
+        self.difficulty_card.setContent(f'推荐装备价值 {value}')
         for card in self.keycard_cards:
             card.setVisible(is_keycard)
         self._refresh_buy_keycard_options()
@@ -647,7 +622,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             if self.config.difficulty != DIFFICULTY_HAZARD:
                 items.append((
                     'warn',
-                    '困难和常规要在路线编辑器里改开「录像店-非高危」和「白鸽工地站-非高危」，并关闭其他出生点。',
+                    NON_HAZARD_ROUTE_HINT,
                 ))
         if self.auto_clean_switch.isChecked() and self.clean_mode.currentRouteKey() == CLEAN_MODE_CUSTOM:
             validation, warnings = self._sale_messages(self.config.clean_steps)
@@ -795,16 +770,16 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.pickup_pill: StatePill = _group_pill(group)
         self.blueprint_priority: SettingSwitch = SettingSwitch('蓝图优先', group)
         self.skip_low_yield: SettingSwitch = SettingSwitch('低出货跳过', group)
-        for switch in (self.blueprint_priority, self.skip_low_yield):
-            switch.state_changed.connect(self._refresh_summaries)
+        self.blueprint_priority.state_changed.connect(self._refresh_low_priority)
+        self.skip_low_yield.state_changed.connect(self._refresh_summaries)
         group.addSettingCards([
             _row_card(
-                FluentIcon.DOCUMENT, '蓝图优先', '蓝图优先于全部非蓝图入箱', group, [self.blueprint_priority],
+                FluentIcon.DOCUMENT, '蓝图优先', '蓝图最高优先级保留', group, [self.blueprint_priority],
                 _ROW_INDENT,
             ),
             _row_card(
                 FluentIcon.FILTER, '低出货跳过',
-                '出货少就直接关闭：机械保险箱不超过 3 格，公文包不超过 1 格或 2 格且首格为紫色材料',
+                '识别到未出货时直接跳过容器：例如机械保险箱 3 格；公文包 1 格的情况',
                 group, [self.skip_low_yield], _ROW_INDENT,
             ),
             *self._make_low_priority(group),
@@ -814,16 +789,20 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
     def _make_low_priority(self, parent: QWidget) -> list[QWidget]:
         """低优先级物品：一行选方案；自定义时下面多一块，每种类型点一个品质上限。"""
         self.low_priority_selector: SchemeSelector = SchemeSelector('低优先级物品方案', parent)
-        self.low_priority_selector.state_changed.connect(self._refresh_low_priority)
+        self.low_priority_selector.state_changed.connect(self._on_low_priority_mode_changed)
         row = _row_card(
-            FluentIcon.UNPIN, '低优先级物品', '不会优先放入安全箱', parent, [self.low_priority_selector], _ROW_INDENT,
+            FluentIcon.UNPIN, '低优先级物品', '不挤占安全箱', parent, [self.low_priority_selector], _ROW_INDENT,
         )
+        self.low_priority_default: QWidget
+        self.low_priority_default, default = _group_body(parent, _ROW_INDENT + _ROW_TEXT_LEFT)
+        default.addWidget(CaptionLabel('默认：' + '；'.join(
+            f'{name} {_quality_text(qualities)}' for name, qualities in DEFAULT_LOW_PRIORITY_ITEMS.items()
+        ), self.low_priority_default))
         self.low_priority_custom: QWidget
         self.low_priority_custom, custom = _group_body(parent, _ROW_INDENT + _ROW_TEXT_LEFT)
         custom.setSpacing(10)
         hint = CaptionLabel(
-            '中途开箱和整理背包时，不高于上限的物品不放进安全箱，给地面捡到的高价值物品留位置；'
-            '最后一个容器及退出前不受限。点字母设上限，再点同一个字母降一档。',
+            '选中的物品先进背包，最后安全箱有空位再放入。点字母选中或取消。',
             self.low_priority_custom,
         )
         hint.setWordWrap(True)
@@ -836,54 +815,66 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             )
             self.low_priority_ladders[name] = ladder
         custom.addWidget(ladder_flow(list(self.low_priority_ladders.values()), self.low_priority_custom))
-        return [row, self.low_priority_custom]
+        return [row, self.low_priority_default, self.low_priority_custom]
 
-    def _low_priority_items(self) -> dict[str, str]:
+    def _low_priority_items(self) -> dict[str, tuple[str, ...]]:
         """已保存的低优先级物品；手改成非对象时按空处理，启动校验会拦下。"""
         value = {} if self.config is None else self.config.low_priority_items
         return dict(value) if type(value) is dict else {}
 
+    def _blueprint_locked(self) -> bool:
+        """蓝图优先开启时，蓝图一行不可选。"""
+        return self.config is not None and self.config.blueprint_priority is True
+
     def _refresh_low_priority(self) -> None:
-        """按方案显示或隐藏阶梯，刷新各类型的上限和分组摘要。"""
+        """按方案显示或隐藏品质选择，刷新各类型的选中品质和分组摘要。"""
         custom = self.low_priority_selector.currentRouteKey() == CLEAN_MODE_CUSTOM
         self.low_priority_custom.setVisible(custom)
+        self.low_priority_default.setVisible(not custom)
         items = self._low_priority_items()
         for name, ladder in self.low_priority_ladders.items():
-            limit = items.get(name)
-            if limit in CLEAN_QUALITIES:
-                ladder.set_state(CLEAN_QUALITIES[:CLEAN_QUALITIES.index(limit) + 1], _LIMIT_TEXT[limit])
-            else:
-                # 手改配置写进名单外的品质时按「不限制」显示，启动校验会拦下。
-                ladder.set_state((), '不限制')
+            locked = name == LOW_PRIORITY_BLUEPRINT and self._blueprint_locked()
+            ladder.setEnabled(not locked)
+            if locked:
+                ladder.set_state((), '蓝图优先已开')
+                continue
+            qualities = items.get(name, ())
+            ladder.set_state(qualities, _quality_text(qualities) if qualities else '不限制')
         self._refresh_summaries()
 
+    def _on_low_priority_mode_changed(self, user_changed: bool) -> None:
+        """只有用户主动切到自定义且从未保存名单时才填入默认方案。"""
+        if (
+            user_changed
+            and self._config_loaded
+            and self.config is not None
+            and self.low_priority_selector.currentRouteKey() == CLEAN_MODE_CUSTOM
+            and 'low_priority_items' not in self.config.data
+        ):
+            self.config.low_priority_items = dict(DEFAULT_LOW_PRIORITY_ITEMS)
+        self._refresh_low_priority()
+
     def _on_low_priority_clicked(self, item_type: str, quality: str) -> None:
-        """点到当前上限就降一档，点别的品质就把上限设到那一档；整份保存。"""
+        """选中或取消一个品质，整份保存。"""
         if not self._config_loaded or self.config is None:
             return
         items = self._low_priority_items()
-        index = CLEAN_QUALITIES.index(quality)
-        if items.get(item_type) != quality:
-            items[item_type] = quality
-        elif index > 0:
-            items[item_type] = CLEAN_QUALITIES[index - 1]
-        else:
-            items.pop(item_type)
+        items[item_type] = _toggled(items.get(item_type, ()), quality)
         # 旧配置用非空名单表示自定义，先保存方案，清掉最后一项后仍停在自定义。
         self.config.low_priority_mode = CLEAN_MODE_CUSTOM
         self.config.low_priority_items = items
         self._refresh_low_priority()
 
     def _low_priority_summary(self) -> str:
-        """低优先级物品的摘要：默认或没有上限时写未设置，两类以内写明上限，再多只写类数。"""
-        if self.config is None or self.config.low_priority_mode != CLEAN_MODE_CUSTOM:
+        """低优先级物品的摘要：没有选中时写未设置，两类以内写明品质，再多只写类数。"""
+        if self.config is None:
             return '未设置'
-        items = self._low_priority_items()
-        limited = [name for name in LOW_PRIORITY_TYPES if items.get(name) in CLEAN_QUALITIES]
+        items = self.config.active_low_priority_items if type(self.config.low_priority_items) is dict else {}
+        limited = [name for name in LOW_PRIORITY_TYPES if items.get(name)]
         if not limited:
             return '未设置'
         if len(limited) <= 2:
-            return '、'.join(f'{name} {_LIMIT_TEXT[items[name]]}' for name in limited)
+            return '、'.join(f'{name} {_quality_text(items[name])}' for name in limited)
         return f'{len(limited)} 类'
 
     def _make_stop_group(self, parent: QWidget) -> ExpandSettingCardGroup:
@@ -895,7 +886,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.failure_count.setAccessibleName('连续失败次数')
         self.failure_count.valueChanged.connect(lambda _value: self._refresh_summaries())
         group.addSettingCard(_row_card(
-            FluentIcon.HISTORY, '连续失败上限', '全局或同一路线连续失败达到上限就结束；成功后清零',
+            FluentIcon.HISTORY, '连续失败上限', '连续失败到上限就结束；成功一局清零',
             group, [self.failure_count, BodyLabel('次', group)], _ROW_INDENT,
         ))
         return group
@@ -912,9 +903,9 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.sell_interval: CountSpinBox = CountSpinBox(1, 999, self.sale_children)
         self.sell_interval.setAccessibleName('出售间隔')
         self.sell_interval.valueChanged.connect(lambda _value: self._refresh_clean_options())
-        interval.addWidget(BodyLabel('每累计入仓', self.sale_children))
+        interval.addWidget(BodyLabel('每入仓', self.sale_children))
         interval.addWidget(self.sell_interval)
-        interval.addWidget(BodyLabel('次后出售一轮', self.sale_children))
+        interval.addWidget(BodyLabel('次批量出售一次', self.sale_children))
         interval.addStretch(1)
         children.addLayout(interval)
         scope_header = QHBoxLayout()
@@ -931,7 +922,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         children.addWidget(self.custom_scope)
         self.sale_disabled: QWidget
         self.sale_disabled, disabled = _group_body(group)
-        disabled.addWidget(CaptionLabel('自动出售已关闭：只入仓，不出售。打开「运行」里的自动出售后才会按这里的范围出售。', self.sale_disabled))
+        disabled.addWidget(CaptionLabel('自动出售已关闭', self.sale_disabled))
         group.addSettingCards([self.sale_children, self.sale_disabled])
         return group
 
@@ -955,8 +946,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             table.addWidget(tag_row(qualities, widget), row, 2)
         column.addLayout(table)
         label = QualityHintLabel(
-            '每步同时符合类型和品质才出售。保留金色蓝图（S 品质「其他」）、全部 ', 'Z',
-            ' 品质，以及装备、战术道具和门禁卡。', widget,
+            '不卖：金色蓝图、', 'Z', ' 品质、装备、战术道具、门禁卡', widget,
         )
         label.setWordWrap(True)
         column.addWidget(label)
@@ -969,9 +959,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
         hint = CaptionLabel(
-            '每种类型点到要卖的最高品质，再点同一个字母降一档；灰色表示不卖。'
-            '要卖的品质相同的类型合成一步，每步打开一次快速选择出售。',
-            widget,
+            '点字母选中或取消', widget,
         )
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -983,8 +971,6 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             )
             self.sale_ladders[name] = ladder
         layout.addWidget(ladder_flow(list(self.sale_ladders.values()), widget))
-        self.sale_step_count: CaptionLabel = CaptionLabel(widget)
-        layout.addWidget(self.sale_step_count)
         self.sale_validation: BodyLabel = BodyLabel(widget)
         self.sale_validation.setWordWrap(True)
         self.sale_validation.setTextColor('#a4262c', '#f0b6bb')
@@ -1008,17 +994,11 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self._refresh_clean_options()
 
     def _on_sale_clicked(self, item_type: str, quality: str) -> None:
-        """点到当前最高一档就降一档，否则改成卖到这一档；再按品质合并成步骤保存。"""
+        """选中或取消一个品质，再按品质合并成步骤保存。"""
         if not self._config_loaded or self.config is None:
             return
         sets = {name: group.qualities for group in scope_groups(self.config.clean_steps) for name in group.types}
-        current = sets.get(item_type, ())
-        index = CLEAN_QUALITIES.index(quality)
-        contiguous = current == CLEAN_QUALITIES[:len(current)]
-        if current and contiguous and current[-1] == quality:
-            sets[item_type] = CLEAN_QUALITIES[:index]
-        else:
-            sets[item_type] = CLEAN_QUALITIES[:index + 1]
+        sets[item_type] = _toggled(sets.get(item_type, ()), quality)
         self.config.clean_steps = scope_groups([
             BagelCleanStep((name,), qualities) for name, qualities in sets.items() if qualities
         ])
@@ -1032,12 +1012,9 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             if not step.types or not step.qualities
         ]
         if incomplete:
-            validation = (
-                f'已保存的第 {"、".join(incomplete)} 步未选全类型和品质，任务无法启动。'
-                '在上方点选任意品质会重新整理步骤，或改用默认方案。'
-            )
+            validation = '出售范围不完整，无法启动。重新点选品质或改用默认'
         elif not steps:
-            validation = '自定义方案还没有选择要卖的品质，任务无法启动。请点选品质，或改用默认方案。'
+            validation = '还没选要卖的品质，无法启动'
         else:
             validation = ''
         protected = KEYCARD_KEEP_TYPES if self.config is not None and self.config.is_keycard else ()
@@ -1078,9 +1055,6 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
                 ladder.set_state((), '开房卡模式不卖')
             else:
                 ladder.set_state(qualities, _sale_text(qualities), warn='Z' in qualities)
-        groups = () if self.config is None or not custom else self.config.clean_filter_groups()
-        self.sale_step_count.setText(f'按 {len(groups)} 次快速选择出售。' if groups else '')
-        self.sale_step_count.setVisible(bool(groups))
         validation, warnings = self._sale_messages(steps)
         self.sale_validation.setText(validation)
         self.sale_validation.setVisible(bool(validation))
@@ -1094,18 +1068,6 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         assert self.config is not None
         return sum(getattr(self.config, key) != STRATEGY_DEFAULTS[key] for key in keys)
 
-    def _sale_scope_summary(self) -> str:
-        """出售范围的一句话：每步的类型和品质，默认方案再补保留说明。"""
-        assert self.config is not None
-        if self.config.clean_mode == CLEAN_MODE_CUSTOM:
-            groups = scope_groups(self.config.clean_steps)
-            if not groups:
-                return '自定义方案还没有选择要卖的品质'
-            return '自定义：' + '；'.join(
-                f'{"、".join(group.types)} {_quality_span(group.qualities)}' for group in groups
-            )
-        steps = '；'.join(f'{"、".join(types)} {_quality_span(qualities)}' for types, qualities in DEFAULT_CLEAN_STEPS)
-        return f'{steps}。保留金色蓝图、全部 Z 品质'
 
     def _refresh_summaries(self) -> None:
         """刷新自动出售行、三个分组、高级设置入口和页头的摘要与状态胶囊。"""
@@ -1114,17 +1076,17 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         config = self.config
         enabled = config.auto_clean_warehouse is True
         if enabled:
-            self.sale_card.setContent(f'每 {config.sell_interval} 次入仓出售：{self._sale_scope_summary()}')
+            scope = '自定义范围' if config.clean_mode == CLEAN_MODE_CUSTOM else '默认范围'
+            self.sale_card.setContent(f'每入仓 {config.sell_interval} 次批量出售一次 · {scope}')
         else:
             self.sale_card.setContent('只入仓，不出售')
-        self.sale_notice.setVisible(enabled)
         self.pickup_group.card.setContent(
             f'蓝图优先 {_on_off(config.blueprint_priority)} · 低出货跳过 {_on_off(config.skip_low_yield)}'
             f' · 低优先级物品 {self._low_priority_summary()}'
         )
         if enabled:
             scope = '自定义范围' if config.clean_mode == CLEAN_MODE_CUSTOM else '默认范围'
-            self.sale_group.card.setContent(f'每 {config.sell_interval} 次入仓出售一轮 · {scope}')
+            self.sale_group.card.setContent(f'每入仓 {config.sell_interval} 次批量出售一次 · {scope}')
         else:
             self.sale_group.card.setContent('自动出售已关闭')
         self.stop_group.card.setContent(f'连续失败 {config.max_consecutive_failures} 次后结束')
@@ -1148,16 +1110,15 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         total = self._modified(_TRACKED_KEYS)
         if total:
             self.page_pill.set_state(f'已修改 {total} 项', 'warn')
-            self.page_hint.setText('设置只对当前账号和应用组生效。')
+            self.page_hint.setText('按账号和应用组分别保存。')
         else:
             self.page_pill.set_state('默认设置', 'ok')
-            self.page_hint.setText('设置只对当前账号和应用组生效。全部默认，开启后可直接随一条龙运行。')
+            self.page_hint.setText('按账号和应用组分别保存。默认设置可直接随一条龙运行。')
 
     def _make_reset_button(self, parent: QWidget, keys: tuple[str, ...], text: str = '恢复默认') -> HyperlinkButton:
         """「恢复默认」按钮：把 ``keys`` 里改过的设置改回 ``STRATEGY_DEFAULTS``；没有改动时隐藏。"""
         button = HyperlinkButton(parent)
         button.setText(text)
-        button.setToolTip('改回默认值；自定义的低优先级物品和出售范围会保留，切回自定义时还在')
         button.clicked.connect(lambda: self._reset_keys(keys))
         button.setVisible(False)
         self._reset_buttons.append((button, keys))
@@ -1174,8 +1135,8 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         if len(changed) > 1:
             box = MessageBox(
                 '恢复默认设置',
-                f'将把以下 {len(changed)} 项改回默认：{"、".join(_KEY_NAMES[key] for key in changed)}。\n'
-                '自定义的低优先级物品和出售范围会保留，切回自定义时还在。',
+                f'将以下 {len(changed)} 项改回默认：{"、".join(_KEY_NAMES[key] for key in changed)}。\n'
+                '自定义的选择会保留。',
                 self.window(),
             )
             if not box.exec():

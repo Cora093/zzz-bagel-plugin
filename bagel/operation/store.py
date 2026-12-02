@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING
 
 from one_dragon.base.controller.drag_timing import DragTiming
@@ -110,7 +110,7 @@ class BagelStoreSafe(BagelOperation):
     def __init__(
         self, ctx: ZContext, blueprint_priority: bool = True,
         ledger: BagelSafeLedger | None = None,
-        low_priority: Mapping[str, str] | None = None,
+        low_priority: Mapping[str, Collection[str]] | None = None,
         low_yield_max: int | None = None,
         low_yield_first_item: tuple[int, str, str] | None = None,
     ) -> None:
@@ -120,7 +120,7 @@ class BagelStoreSafe(BagelOperation):
             ctx: 运行上下文。
             blueprint_priority: 蓝图是否优先入箱。
             ledger: 本局安全箱物品账本；给定时顺带记录带出的物品，只用于统计日志。
-            low_priority: 低优先级物品（类型 -> 品质上限），名单内的物品留在结果区。
+            low_priority: 低优先级物品（类型 -> 选中的品质），名单内的物品留在结果区。
             low_yield_max: 出货格数上限；给定时，第一次拖拽前数出的出货格数不超过它，
                 就返回「低出货跳过」，不搬运。None 表示不按格数跳过。
             low_yield_first_item: 额外跳过规则 ``(出货格数, 第 1 格品质, 第 1 格类型)``；
@@ -129,7 +129,7 @@ class BagelStoreSafe(BagelOperation):
         """
         super().__init__(ctx, op_name='贝果-装入安全箱', timeout_seconds=self.TOTAL_TIMEOUT_SECONDS)
         self.blueprint_priority: bool = blueprint_priority
-        self.low_priority: Mapping[str, str] = low_priority or {}
+        self.low_priority: Mapping[str, Collection[str]] = low_priority or {}
         self.low_yield_max: int | None = low_yield_max
         """还没决定是否按格数跳过时为上限；数清格数或已经拖过一件后为 None。"""
         self.low_yield_first_item: tuple[int, str, str] | None = low_yield_first_item
