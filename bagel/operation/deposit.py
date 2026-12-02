@@ -69,7 +69,7 @@ class BagelDeposit(BagelOperation):
 
     def _close_mimic_notice(self) -> OperationRoundResult | None:
         """节点交接时出现提示则复用仓库等待；已有入仓基线不在此覆盖。"""
-        if not self._has('标题', '贝果-拟态单质提示'):
+        if self._settle_notice() is None:
             return None
         operation = BagelWaitWarehouse(self.ctx)
         result = operation.execute()
@@ -77,7 +77,7 @@ class BagelDeposit(BagelOperation):
         self.last_screenshot_time = operation.last_screenshot_time
         if not result.success:
             return self.round_by_op_result(result)
-        return self.round_wait('拟态单质提示已关闭，重新核对仓库', wait=0.5)
+        return self.round_wait('结算提示已关闭，重新核对仓库', wait=0.5)
 
     @operation_node(name='核对安全箱并入仓', is_start_node=True, timeout_seconds=20)
     def prepare_and_click(self) -> OperationRoundResult:

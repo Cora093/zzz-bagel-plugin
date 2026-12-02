@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 
 class BagelWaitWarehouse(BagelOperation):
-    """处理结算后的拟态单质提示，确认仓库持续可见后交给物资操作。"""
+    """处理结算后的提示（拟态单质失活、竞拍卡转化），确认仓库持续可见后交给物资操作。"""
 
     def __init__(self, ctx: ZContext) -> None:
         """最多等待三十秒；提示处理与仓库确认共用同一时限。"""
@@ -44,16 +44,17 @@ class BagelWaitWarehouse(BagelOperation):
         if self._last_observed is not None and stamp <= self._last_observed:
             return self.round_wait('等待结算仓库的新截图', wait=0.5)
         self._last_observed = stamp
-        if self._has('标题', '贝果-拟态单质提示'):
+        notice = self._settle_notice()
+        if notice is not None:
             self._reset_warehouse()
             clicked = self.round_by_find_and_click_area(
-                self.last_screenshot, '贝果-拟态单质提示', '确认',
+                self.last_screenshot, notice, '确认',
                 success_wait=0.5, retry_wait=0.5,
             )
             if clicked.is_fail:
                 return clicked
             # 点击失败或按钮暂不可见时继续识别，仍受整个操作的三十秒时限约束。
-            return self.round_wait('等待拟态单质提示关闭' if clicked.is_success else clicked.status)
+            return self.round_wait('等待结算提示关闭' if clicked.is_success else clicked.status)
         if not all(self._has(area, '贝果-仓库') for area in ('放入仓库', '返回研究站')):
             self._reset_warehouse()
             return self.round_wait('等待结算仓库', wait=0.5)

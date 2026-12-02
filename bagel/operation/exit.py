@@ -85,8 +85,8 @@ class BagelExit(BagelOperation):
         """由调用方确认贝果流程；普通攻击按钮出现后打开菜单，再核对专用退出提示。"""
         if self.recovery_reason and warehouse_sale_state(self.ctx, self.last_screenshot):
             return self.round_fail(f'{self.recovery_reason}恢复时发现仓库出售画面')
-        if self._has('标题', '贝果-拟态单质提示'):
-            return self.round_success('已到拟态单质提示')
+        if self._settle_notice() is not None:
+            return self.round_success('已到结算提示')
         if self._at_settle_warehouse():
             return self.round_success('已到结算仓库')
         if self._has('提示', '贝果-退出确认'):
@@ -153,7 +153,7 @@ class BagelExit(BagelOperation):
                 until_not_find_all=[('贝果-结算', '继续')],
                 success_wait=1, retry_wait=1,
             )
-        if self._at_settle_warehouse() or self._has('标题', '贝果-拟态单质提示'):
+        if self._at_settle_warehouse() or self._settle_notice() is not None:
             return self.round_success('已进入仓库结算')
         if self.node_clicked:
             return self.round_success('结算已继续')
@@ -161,7 +161,7 @@ class BagelExit(BagelOperation):
 
     @node_from(from_name='等待贝果结算')
     @node_from(from_name='打开贝果暂停菜单', status='已到结算仓库')
-    @node_from(from_name='打开贝果暂停菜单', status='已到拟态单质提示')
+    @node_from(from_name='打开贝果暂停菜单', status='已到结算提示')
     @operation_node(name='等待结算仓库', screenshot_before_round=False)
     def wait_warehouse(self) -> OperationRoundResult:
         """持续处理延迟提示；仓库确认后由调用者核对物资，不提前入仓。"""
