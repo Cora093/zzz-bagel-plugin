@@ -591,7 +591,8 @@ class BagelStoreSafe(BagelOperation):
             self._search_progress.invalidate(source_index)
             return self.round_wait('源格亮度未达标，等待重新确认', wait=0.2)
         item_type = identify_type(self.last_screenshot, source)
-        if item_type == ITEM_TYPE_OTHER:
+        if item_type == ITEM_TYPE_OTHER and expected_type != ITEM_TYPE_OTHER:
+            # 挑选时认出了角标，复核时又读成没匹配到：当作揭示中的摆动，重新确认。
             self._search_progress.invalidate(source_index)
             return self.round_wait('等待结果格有效角标', wait=self.PANEL_POLL_SECONDS)
         if item_type != ITEM_TYPE_CURRENCY:
