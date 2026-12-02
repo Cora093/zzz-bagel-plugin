@@ -1,23 +1,34 @@
-"""邦邦卡包读数：卡格几何、张数解析，以及按卡名认出目标卡并给出库存结论。"""
+"""邦邦卡包读数：模板定位、详情复核、张数解析与库存结论。"""
 
 from __future__ import annotations
 
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import Mock, call
 
+import cv2
+import numpy as np
 import pytest
+from one_dragon.base.geometry.point import Point
 from one_dragon.base.geometry.rectangle import Rect
 
+from bagel.operation import check_keycard
 from bagel.operation.check_keycard import BagelCheckKeycard
 from bagel.vision.keycard_pack import (
     CELL_COUNT,
+    DETAIL_TITLE_RECT,
     MAP_TAB_POS,
     cell_center,
     count_rect,
+    match_pack_card,
     parse_pack_count,
+    selected_pack_cell,
+    selected_pack_map,
     title_matches,
 )
 
 ROOM = '无力野人镇仓储中心二层板房'
+ROOM_ID = 'bunless_storage_2f'
+PACK_MATERIALS = Path(__file__).resolve().parents[1] / 'docs' / 'materials' / 'keycard'
 
 
 @pytest.mark.parametrize(('text', 'expected'), [
@@ -54,28 +65,59 @@ def test_title_matches(title: str, match: bool) -> None:
     assert title_matches(title, ROOM) is match
 
 
-def _op(titles: dict[int, str], counts: dict[int, str], reserve: int = 0) -> tuple[BagelCheckKeycard, Mock]:
-    """造一个读数操作：点哪个卡格，详情就给那个格子对应的卡名和张数文字。"""
-    ctx = Mock()
-    op = BagelCheckKeycard(ctx, '城郊幻境', ROOM, from_prepare=False, reserve=reserve)
-    op.capacity = (263, 280)
-    clicked: list[int] = []
+@pytest.mark.parametrize(('page', 'map_name', 'room_id', 'index'), [
+    ('outskirts', '城郊幻境', 'windworn_motel_2f', 1),
+    ('outskirts', '城郊幻境', 'bunless_zhibangbang', 2),
+    ('outskirts', '城郊幻境', ROOM_ID, 4),
+    ('janus', '雅努斯幻境', 'guangying_2f_reception', 3),
+    ('blackwater', '黑水基地', 'blackwater_top_elevator', 1),
+])
+def test_match_pack_card_in_capture(page: str, map_name: str, room_id: str, index: int) -> None:
+    """卡格留在截图的原位置，覆盖三张图、同卡面近似卡和灰显电梯卡。"""
+    crop = cv2.imread(str(PACK_MATERIALS / f'keycard_pack_{page}_grid.webp'))
+    assert crop is not None
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    frame[398:701, 356:1174] = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+    assert selected_pack_map(frame) == map_name
+    assert selected_pack_cell(frame) == 0
+    assert match_pack_card(frame, room_id) == index
 
-    def click(point, **_kwargs) -> None:
+
+def _op(
+    monkeypatch: pytest.MonkeyPatch,
+    titles: dict[int, str], counts: dict[int, str], *,
+    reserve: int = 0, matched: int | None = None, start_selected: int | None = None,
+    select_on_click: bool = True, page: str = '城郊幻境',
+) -> tuple[BagelCheckKeycard, Mock, Mock]:
+    """详情随实际选中格变化，格下张数随读取区域变化。"""
+    ctx = Mock()
+    op = BagelCheckKeycard(ctx, '城郊幻境', ROOM, from_prepare=False, reserve=reserve, room_id=ROOM_ID)
+    op.capacity = (263, 280)
+    selected = start_selected
+
+    def click(point: Point, **_kwargs: object) -> bool:
+        nonlocal selected
         for index in range(CELL_COUNT):
-            if (cell_center(index).x, cell_center(index).y) == (point.x, point.y):
-                clicked.append(index)
+            if point.tuple() == cell_center(index).tuple() and select_on_click:
+                selected = index
+                break
+        return True
 
     ctx.controller.click.side_effect = click
 
     def ocr(rect: Rect) -> str:
-        index = clicked[-1]
-        if rect.y1 > 1000 or rect.x1 < 1000:  # 卡格下方的张数
-            return counts.get(index, '')
-        return titles.get(index, '')
+        if rect == DETAIL_TITLE_RECT:
+            return titles.get(selected, '') if selected is not None else ''
+        return next((counts.get(index, '') for index in range(CELL_COUNT) if rect == count_rect(index)), '')
 
-    op._ocr = ocr  # type: ignore[method-assign]
-    return op, ctx
+    ocr_mock = Mock(side_effect=ocr)
+    monkeypatch.setattr(op, '_ocr', ocr_mock)
+    monkeypatch.setattr(op, '_pack_open', Mock(return_value=True))
+    monkeypatch.setattr(check_keycard, 'selected_pack_map', Mock(return_value=page))
+    monkeypatch.setattr(check_keycard, 'selected_pack_cell', Mock(side_effect=lambda _frame: selected))
+    monkeypatch.setattr(check_keycard, 'match_pack_card', Mock(return_value=matched))
+    monkeypatch.setattr(check_keycard, 'save_screenshot', Mock(return_value='x.png'))
+    return op, ctx, ocr_mock
 
 
 def _run(op: BagelCheckKeycard) -> None:
@@ -87,43 +129,63 @@ def _run(op: BagelCheckKeycard) -> None:
     raise AssertionError('读数节点没有给出结论')
 
 
-def test_read_count_skips_other_cards_and_reads_target() -> None:
-    """前面的格子不是目标卡就看下一格，认出目标卡后读它自己的张数。"""
-    op, _ctx = _op({0: '巴哈姆特仓库二层', 1: ROOM}, {0: '15', 1: '4'})
+def test_read_count_fallback_verifies_selected_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模板未命中时，先核实名字，再读实际选中格的张数。"""
+    op, _ctx, ocr = _op(monkeypatch, {0: '巴哈姆特仓库二层', 1: ROOM}, {0: '15', 1: '4'})
     _run(op)
     assert op.count == 4
     assert op.outcome is not None
     assert op.outcome.is_success
     assert op.outcome.status == BagelCheckKeycard.STATUS_OK
     assert op.outcome.data == 4
+    ocr.assert_has_calls([call(DETAIL_TITLE_RECT), call(DETAIL_TITLE_RECT), call(count_rect(1))])
 
 
-def test_read_count_zero_is_no_card_with_capacity() -> None:
-    """张数为 0：没有可用的卡，结果带上仓库容量供自动买卡定张数。"""
-    op, _ctx = _op({0: ROOM}, {0: '0'})
+def test_read_count_fallback_ignores_stale_detail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """点第 0 格没切换时，右侧仍是第 1 格卡名，不可用第 0 格的 15 张。"""
+    op, ctx, ocr = _op(monkeypatch, {1: ROOM}, {0: '15', 1: '4'}, start_selected=1, select_on_click=False)
+    _run(op)
+    assert cell_center(0).tuple() in [attempt.args[0].tuple() for attempt in ctx.controller.click.call_args_list]
+    assert call(count_rect(0)) not in ocr.call_args_list
+    assert op.outcome is not None
+    assert op.outcome.is_success
+    assert op.outcome.data == 4
+
+
+@pytest.mark.parametrize(('count', 'status', 'data'), [
+    (0, BagelCheckKeycard.STATUS_NO_CARD, (263, 280)),
+    (2, BagelCheckKeycard.STATUS_RESERVE, (263, 280)),
+    (3, BagelCheckKeycard.STATUS_OK, 3),
+])
+def test_read_count_template_uses_matched_slot(
+    monkeypatch: pytest.MonkeyPatch, count: int, status: str, data: int | tuple[int, int],
+) -> None:
+    """模板命中第 4 格时，只读该格数字，保留原库存结论与容量。"""
+    op, ctx, ocr = _op(monkeypatch, {0: '另一张卡'}, {0: '15', 4: str(count)}, reserve=2, matched=4)
+    _run(op)
+    assert op.outcome is not None
+    assert op.outcome.status == status
+    assert op.outcome.data == data
+    assert op.outcome.is_success is (status == BagelCheckKeycard.STATUS_OK)
+    ctx.controller.click.assert_not_called()
+    ocr.assert_called_once_with(count_rect(4))
+
+
+def test_read_count_unverified_map_never_reads_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    """切页未生效时，留在别的地图上的卡不能当成目标卡。"""
+    op, ctx, ocr = _op(monkeypatch, {}, {4: '0'}, matched=4, page='黑水基地')
     _run(op)
     assert op.outcome is not None
     assert op.outcome.is_fail
-    assert op.outcome.status == BagelCheckKeycard.STATUS_NO_CARD
-    assert op.outcome.data == (263, 280)
-
-
-def test_read_count_at_reserve_stops() -> None:
-    """张数不多于保留张数：按保留处理，多一张才算够。"""
-    op, _ctx = _op({0: ROOM}, {0: '2'}, reserve=2)
-    _run(op)
-    assert op.outcome is not None
-    assert op.outcome.status == BagelCheckKeycard.STATUS_RESERVE
-    op, _ctx = _op({0: ROOM}, {0: '3'}, reserve=2)
-    _run(op)
-    assert op.outcome is not None
-    assert op.outcome.status == BagelCheckKeycard.STATUS_OK
+    assert op.outcome.status not in BagelCheckKeycard.STOP_STATUSES
+    assert ctx.controller.click.call_args_list
+    assert all(click.args[0].tuple() == MAP_TAB_POS['城郊幻境'].tuple() for click in ctx.controller.click.call_args_list)
+    ocr.assert_not_called()
 
 
 def test_read_count_not_found_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     """8 格都不是目标卡：读取失败，不当成没卡。"""
-    monkeypatch.setattr('bagel.operation.check_keycard.save_screenshot', lambda *_args, **_kwargs: 'x.png')
-    op, _ctx = _op({}, {})
+    op, _ctx, _ocr = _op(monkeypatch, {}, {})
     _run(op)
     assert op.outcome is not None
     assert op.outcome.is_fail

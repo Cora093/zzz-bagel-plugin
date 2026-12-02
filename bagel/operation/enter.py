@@ -65,6 +65,7 @@ class BagelEnter(BagelOperation):
         recovery_filter_groups: tuple[tuple[str, ...], ...] | None = None,
         difficulty: str = DEFAULT_DIFFICULTY, map_name: str = MAP_JANUS,
         check_card_stock: bool = False, card_room_name: str | None = None, card_reserve: int = 0,
+        card_room_id: str | None = None,
     ) -> None:
         """正式应用首次入场允许清空并重建快捷手册入口；独立工具默认复用现有贝果页。
 
@@ -73,10 +74,12 @@ class BagelEnter(BagelOperation):
             check_card_stock: 开房卡模式：入场前核对该房间门禁卡的持有张数；不核对时只做零携带。
             card_room_name: 开房卡房间显示名称，核对时与卡包详情里的卡名比对。
             card_reserve: 保留张数；持有张数不多于它就按没有可用的卡处理，不入场。
+            card_room_id: 开房卡房间标识，用于找卡包图标模板。
         """
         timeout = 660 if allow_clear_loadout else 240
         super().__init__(ctx, op_name='贝果-入场', timeout_seconds=timeout + (120 if check_card_stock else 0))
         self.card_room_name: str | None = card_room_name
+        self.card_room_id: str | None = card_room_id
         self.card_reserve: int = card_reserve
         self.check_card_stock: bool = check_card_stock
         self.card_stock: int | None = None
@@ -441,7 +444,7 @@ class BagelEnter(BagelOperation):
         self.stock_checked = True
         result = BagelCheckKeycard(
             self.ctx, self.map_name, self.card_room_name or '', from_prepare=True,
-            reserve=self.card_reserve,
+            reserve=self.card_reserve, room_id=self.card_room_id or '',
         ).execute()
         self.screenshot()
         if not result.success:

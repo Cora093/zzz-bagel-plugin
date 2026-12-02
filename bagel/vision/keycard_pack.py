@@ -7,10 +7,18 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
+import cv2
+import numpy as np
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.utils import str_utils
+
+from .template import load_template
+
+if TYPE_CHECKING:
+    from cv2.typing import MatLike
 
 FILTER_ALL_POS: Point = Point(1100, 50)
 """仓库网格上方类型筛选的「全部」。"""
@@ -34,6 +42,11 @@ DETAIL_TITLE_RECT: Rect = Rect(1200, 400, 1440, 445)
 _COUNT_HALF_WIDTH: int = 45
 _COUNT_TOP: int = 48
 _COUNT_BOTTOM: int = 80
+_TEMPLATE_SIZE: int = 75
+_SEARCH_MARGIN: int = 15
+_LETTER_RECT: Rect = Rect(12, 8, 44, 35)
+_MATCH_MIN: float = 0.90
+_MATCH_LEAD: float = 0.08
 
 
 def cell_center(index: int) -> Point:
@@ -48,6 +61,72 @@ def count_rect(index: int) -> Rect:
     center = cell_center(index)
     return Rect(center.x - _COUNT_HALF_WIDTH, center.y + _COUNT_TOP,
                 center.x + _COUNT_HALF_WIDTH, center.y + _COUNT_BOTTOM)
+
+
+def match_pack_card(screen: MatLike | None, room_id: str) -> int | None:
+    """在已核对地图的卡包截图中找目标卡格，分数不够或候选接近时返回 None。"""
+    if screen is None or screen.shape != (1080, 1920, 3):
+        return None
+    loaded = load_template(f'keycard_{room_id}')
+    if loaded is None or loaded[0].shape != (_TEMPLATE_SIZE, _TEMPLATE_SIZE, 3):
+        return None
+    raw = loaded[0]
+    letter = _LETTER_RECT
+    letter_template = raw[letter.y1:letter.y2, letter.x1:letter.x2]
+    scores: list[tuple[float, int]] = []
+    for index in range(CELL_COUNT):
+        center = cell_center(index)
+        margin = _SEARCH_MARGIN
+        x = center.x - _TEMPLATE_SIZE // 2 - margin
+        y = center.y - _TEMPLATE_SIZE // 2 - margin
+        side = _TEMPLATE_SIZE + 2 * margin
+        region = screen[y:y + side, x:x + side]
+        whole_scores = cv2.matchTemplate(region, raw, cv2.TM_CCOEFF_NORMED)
+        letter_region = region[letter.y1:letter.y2 + 2 * margin,
+                               letter.x1:letter.x2 + 2 * margin]
+        letter_scores = cv2.matchTemplate(letter_region, letter_template, cv2.TM_CCOEFF_NORMED)
+        # 同一位移下，整图与字母都要匹配。只取整图容易混淆同图案的卡。
+        scores.append((float(np.minimum(whole_scores, letter_scores).max()), index))
+    scores.sort(reverse=True)
+    best, best_index = scores[0]
+    if best >= _MATCH_MIN and best - scores[1][0] >= _MATCH_LEAD:
+        return best_index
+    return None
+
+
+def _highlight_mask(region: MatLike) -> MatLike:
+    """高亮随输入状态在黄和黄绿之间变化。"""
+    hsv = cv2.cvtColor(region, cv2.COLOR_RGB2HSV)
+    return cv2.inRange(hsv, (21, 120, 145), (42, 255, 255))
+
+
+def selected_pack_map(screen: MatLike | None) -> str | None:
+    """读卡包左栏唯一的高亮地图页签。"""
+    if screen is None or screen.shape != (1080, 1920, 3):
+        return None
+    selected: list[str] = []
+    for name, point in MAP_TAB_POS.items():
+        # 只测页签左侧底色，避开中央文字。
+        mask = _highlight_mask(screen[point.y - 8:point.y + 8, 370:393])
+        if cv2.countNonZero(mask) / mask.size >= 0.8:
+            selected.append(name)
+    return selected[0] if len(selected) == 1 else None
+
+
+def selected_pack_cell(screen: MatLike | None) -> int | None:
+    """读卡包唯一的高亮卡格，上下边框都须连续点亮。"""
+    if screen is None or screen.shape != (1080, 1920, 3):
+        return None
+    selected: list[int] = []
+    for index in range(CELL_COUNT):
+        point = cell_center(index)
+        left, right = point.x - 35, point.x + 35
+        top = _highlight_mask(screen[point.y - 64:point.y - 53, left:right])
+        bottom = _highlight_mask(screen[point.y + 73:point.y + 86, left:right])
+        if (np.count_nonzero(np.count_nonzero(top, axis=1) >= 50) >= 2
+                and np.count_nonzero(np.count_nonzero(bottom, axis=1) >= 50) >= 2):
+            selected.append(index)
+    return selected[0] if len(selected) == 1 else None
 
 
 def parse_pack_count(text: str) -> int | None:

@@ -482,6 +482,7 @@ class BagelApp(ZApplication):
             check_card_stock=keycard and self._card_stock is None,
             card_room_name=self._keycard_room_name if keycard else None,
             card_reserve=self.config.keycard_reserve if keycard else 0,
+            card_room_id=self.config.keycard_room if keycard else None,
         )
         result = operation.execute()
         if result.success and self._entry_map != map_name:
@@ -507,7 +508,7 @@ class BagelApp(ZApplication):
         self.screenshot()
         result = BagelCheckKeycard(
             self.ctx, self.config.map_name, self._keycard_room_name, from_prepare=False,
-            reserve=self.config.keycard_reserve,
+            reserve=self.config.keycard_reserve, room_id=self.config.keycard_room,
         ).execute()
         self.screenshot()
         if result.success:
