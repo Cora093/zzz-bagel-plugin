@@ -1,4 +1,4 @@
-"""选图：读到另一张受支持地图或暂不支持的黑水基地都算明确选错，点回目标地图；读数不明只等待。"""
+"""选图：读到选图页上任一张其他地图都算明确选错，点回目标地图；读数不明只等待。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from bagel.defs import MAP_JANUS, MAP_OUTSKIRTS, MAPS, UNSUPPORTED_MAPS
+from bagel.defs import MAP_BLACKWATER, MAP_JANUS, MAP_OUTSKIRTS
 from bagel.operation.enter import BagelEnter
 
 
@@ -17,7 +17,6 @@ def _enter(map_name: str) -> BagelEnter:
     enter.last_screenshot = None
     enter.node_clicked = False
     enter.map_name = map_name
-    enter.other_maps = frozenset((*MAPS, *UNSUPPORTED_MAPS)) - {map_name}
     enter.target_recommended_value = '258000'
     enter.round_wait = Mock(side_effect=lambda status, wait=None: ('wait', status))
     enter.round_success = Mock(side_effect=lambda status=None: ('success', status))
@@ -25,7 +24,7 @@ def _enter(map_name: str) -> BagelEnter:
     return enter
 
 
-@pytest.mark.parametrize('selected', ['黑水基地', MAP_OUTSKIRTS])
+@pytest.mark.parametrize('selected', [MAP_BLACKWATER, MAP_OUTSKIRTS])
 def test_wrong_map_is_clicked_back(selected: str) -> None:
     """停在黑水基地或另一张受支持地图时，点击目标地图。"""
     enter = _enter(MAP_JANUS)
@@ -33,7 +32,7 @@ def test_wrong_map_is_clicked_back(selected: str) -> None:
             patch('bagel.operation.enter.read_coin_value', return_value='72100'):
         assert enter._map_state() == 'wrong'
         assert enter.choose_map() == ('wait', f'等待{MAP_JANUS}选择生效')
-    assert enter.round_by_find_and_click_area.call_args.args[2] == '雅努斯'
+    assert enter.round_by_find_and_click_area.call_args.args[2] == MAP_JANUS
 
 
 def test_unknown_read_does_not_click() -> None:

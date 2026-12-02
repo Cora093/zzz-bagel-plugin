@@ -12,7 +12,7 @@ area_list:
   id_mark: true
   text: 前往备战
   lcs_percent: 0.7
-- area_name: 雅努斯
+- area_name: 雅努斯幻境
   pc_rect:
   - 250
   - 495
