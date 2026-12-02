@@ -99,6 +99,9 @@ def register_release_at_exit(ctx: ZContext) -> None:
     atexit.register(_release_on_exit)
 
 
+SETTLE_NOTICE_SCREENS: tuple[str, ...] = ('贝果-拟态单质提示', '贝果-竞拍卡转化提示')
+"""结算后可能盖住仓库的提示画面；每个都有「标题」识别区和「确认」按钮。"""
+
 CONTAINER_TITLE_AREAS: tuple[str, ...] = (
     '搜查容器标题',
     '搜查容器标题_包',
@@ -242,6 +245,13 @@ class BagelOperation(ZOperation):
     def round_recoverable_fail(self, reason: str) -> OperationRoundResult:
         """保留原始状态，并供正式应用区分业务失败与程序错误。"""
         return self.round_fail(reason, data=BagelRecoverableFailure(reason))
+
+    def _settle_notice(self) -> str | None:
+        """当前截图出现结算提示时返回其画面名，没有则返回 None。"""
+        for screen_name in SETTLE_NOTICE_SCREENS:
+            if self._has('标题', screen_name):
+                return screen_name
+        return None
 
     def _has(self, area: str, screen_name: str = '贝果-局内') -> bool:
         """只使用当前截图核对指定画面区域。
