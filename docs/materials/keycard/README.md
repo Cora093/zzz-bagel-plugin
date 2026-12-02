@@ -59,6 +59,15 @@
 | `tooltip_guangying_1f_lounge.webp` | 光映中心一层休息室 | D 卡、橙色斜纹 |
 | `tooltip_liuhun_video_store_1f.webp` | 六昏街录像店一楼 | D 卡、深蓝图案 |
 | `tooltip_worksite_phase2_top.webp` | 白鸽二期工程顶层 | B 卡、黄色六边形 |
+| `tooltip_blackwater_hungan_host.webp` | 顶层「魂龛」主机区 | Z 级，红底、无字母、星形徽记 |
+| `tooltip_blackwater_power_equipment.webp` | 中层供电中心设备间 | Z 级，红底 C 卡、蓝色图案 |
+| `tooltip_blackwater_research_vault.webp` | 中层研究区保藏室 | B 卡、蓝色图案 |
+| `tooltip_blackwater_sample_7.webp` | 中层7号样本收押区 | 7 号卡、蓝色图案 |
+| `tooltip_blackwater_research_purify.webp` | 中层研究区净化室 | A 卡、蓝色图案 |
+| `tooltip_blackwater_warehouse_storage.webp` | 底层仓库保管室 | B 卡、黄色图案 |
+| `tooltip_blackwater_equipment_parts.webp` | 底层设备配件室 | A 卡、黄色图案 |
+
+黑水基地 7 张的浮窗取自 3.4 同样的方式（游戏内截图，备战仓库筛选「门禁卡」后逐张点开，裁剪矩形 `(590, 210, 1010, 470)`，无损 WebP）。图标模板与它们同一来源。
 
 ## 已知限制
 
