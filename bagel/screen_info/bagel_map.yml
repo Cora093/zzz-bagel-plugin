@@ -28,6 +28,14 @@ area_list:
   - 355
   text: 城郊幻境
   lcs_percent: 0.7
+- area_name: 黑水基地
+  pc_rect:
+  - 250
+  - 715
+  - 470
+  - 786
+  text: 黑水基地
+  lcs_percent: 0.7
 - area_name: 选中地图
   pc_rect:
   - 630
