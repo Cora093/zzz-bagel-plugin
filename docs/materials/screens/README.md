@@ -4,9 +4,10 @@
 
 ## 来源与限制
 
-- 除下一条列出的 3.4 画面外，本目录的帧全部采自同一次实机运行：插件 0.3.3 跑一局高危雅努斯幻境。多数帧用 MCP 截图采集；`hub_main`、`enter_investment_zero`、`prepare_cleared`、`warehouse_after_deposit` 四张取自同一次运行的录像（1080p 窗口录制，H.264 有损），带鼠标指针。这四个画面的 MCP 截图落在加载中间状态或带临时提示，所以改取录像中稳定的帧。
+- 除下面列出的 3.4 画面外，本目录的帧全部采自同一次实机运行：插件 0.3.3 跑一局高危雅努斯幻境。多数帧用 MCP 截图采集；`enter_investment_zero`、`prepare_cleared`、`warehouse_after_deposit` 三张取自同一次运行的录像（1080p 窗口录制，H.264 有损），带鼠标指针。这些画面的 MCP 截图落在加载中间状态或带临时提示，所以改取录像中稳定的帧。
 - 这一次运行先在两个非支持出生点退出重开，第三次入场的出生点受支持，于是完成采集、主动退出、入仓，并按自定义方案分两步出售。
 - `settle_auction_coin_notice` 取自 3.4 正式服一局雅努斯幻境高危跑刀的结算（MCP 截图，无鼠标指针）。
+- `shop_keycard_counter` 取自 3.4 正式服的一段手动操作录像（1080p 窗口录制，H.264 有损），带鼠标指针。
 - 所有图都是 1920×1080 原生分辨率，WebP q90 有损，只能作布局参考和区域坐标核对，不能作为模板裁剪源。
 - 3.4 画面：`hub_main`、`map_janus_high_risk`、`map_outskirts_high_risk` 取自 3.4 正式服的一段手动操作录像（1080p 窗口录制，H.264 有损），带鼠标指针，覆盖主页面和选图页。
 - 右下角 UID 已遮挡。
@@ -42,6 +43,7 @@
 | 贝果-仓库 | [sell_quick_select.webp](sell_quick_select.webp) | 批量出售的「快速选择」弹窗，未选条件，符合数量 0 | [筛选与出售等待](../../settle.md#筛选与出售等待) |
 | 贝果-仓库 | [sell_confirm.webp](sell_confirm.webp) | 「确认出售以下道具」，2 件，预估价值 230000 | [出售与结算核验](../../settle.md#出售与结算核验) |
 | 贝果-仓库 | [sell_gained.webp](sell_gained.webp) | 出售后「获得」230000 齿轮硬币 | [出售与结算核验](../../settle.md#出售与结算核验) |
+| 贝果-商店 | [shop_keycard_counter.webp](shop_keycard_counter.webp) | 3.4 大富豪商店，左栏「常驻商店」，上方已选「门卡专柜」；第一页 10 张门禁卡 | [开房卡](../../keycard.md#门禁卡清单) |
 
 「贝果-拟态单质提示」本次没有出现，参考帧见 [safe_and_notice](../safe_and_notice/README.md)。
 

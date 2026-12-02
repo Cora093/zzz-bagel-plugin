@@ -7,12 +7,14 @@ from one_dragon.base.geometry.point import Point
 from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
 
 from bagel.operation.buy_keycard import (
+    CARD_NAME_MIN_SCORE,
     CONFIRM_BUTTON_POS,
     DIALOG_COUNT_RECT,
     DIALOG_ITEM_RECT,
     PLUS_BUTTON_POS,
     BagelBuyKeycard,
     buy_count_for_capacity,
+    card_title_score,
 )
 from bagel.operation.pick_keycard import BagelPickKeycard
 
@@ -124,3 +126,28 @@ def test_no_card_switches_preset_filter_back_to_all_and_reports_capacity(monkeyp
     result = op._restore_filter()
     assert result.status == BagelPickKeycard.STATUS_NO_CARD
     assert result.data == (279, 280)
+
+
+# 3.4 门卡专柜两屏商品标题的 OCR 结果（docs/materials/screens/shop_keycard_counter.webp 为第一屏）。
+# 第二屏「无力野人镇仓储中心二层板房」折行，只读到前 12 字和单独一个「房」。
+SHOP_PAGES: list[list[str]] = [
+    ['顶层「魂龛」主机区', '中层供电中心设备间', '巴哈姆特仓库二层', '光映中心顶层会议室', '中层研究区保藏室',
+     '中层7号样本收押区', '中层研究区净化室', '底层仓库保管室', '底层设备配件室', '无力野人镇芝邦邦餐厅'],
+    ['风蚀公路加油站', '无力野人镇仓储中心二层板', '房', '绮梦沙滩魅影水族馆西门', '风蚀公路汽车旅馆二层',
+     '六昏街录像店一楼', '白鸽二期工程顶层', '光映中心二层会客室', '光映中心一层休息室'],
+]
+CARD_NAMES: list[str] = [
+    '顶层「魂龛」主机区', '中层供电中心设备间', '巴哈姆特仓库二层', '光映中心顶层会议室', '中层研究区保藏室',
+    '中层7号样本收押区', '中层研究区净化室', '底层仓库保管室', '底层设备配件室', '无力野人镇芝邦邦餐厅',
+    '风蚀公路加油站', '无力野人镇仓储中心二层板房', '绮梦沙滩魅影水族馆西门', '风蚀公路汽车旅馆二层',
+    '六昏街录像店一楼', '白鸽二期工程顶层', '光映中心二层会客室', '光映中心一层休息室',
+]
+
+
+@pytest.mark.parametrize('target', CARD_NAMES)
+def test_card_title_only_matches_own_card(target: str) -> None:
+    """每屏只命中目标卡自己的标题；目标不在这一屏时不命中名字相近的其他卡（#139）。"""
+    for page in SHOP_PAGES:
+        hits = [text for text in page if card_title_score(text, target) >= CARD_NAME_MIN_SCORE]
+        on_page = any(target.startswith(text) and len(text) > 1 for text in page)
+        assert len(hits) == (1 if on_page else 0), (target, hits)
