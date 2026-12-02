@@ -168,7 +168,7 @@ active_routes:
 
 出生识别、路线执行、网页编辑器共用同一套分层底图。应用流程见[流程总览](overview.md)，编辑操作见[网页路线编辑器](editor.md)。
 
-资源位于 `bagel/assets/game_data/map_locator/`，共 23 层：雅努斯幻境 10 层，城郊幻境 13 层。
+`bagel/assets/game_data/map_locator/` 共收录 32 个底图分块，其中雅努斯幻境 10 个、城郊幻境 13 个、黑水基地 9 个。黑水基地的 PNG 和坐标偏移取自 [PR #154](https://github.com/Cora093/zzz-bagel-plugin/pull/154)。各分块的方向和定位结果仍待实机核对。
 
 | 文件 | 用途 |
 | --- | --- |
