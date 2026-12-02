@@ -20,13 +20,13 @@ area_list:
   - 330
   text: 常驻商店
   lcs_percent: 0.7
-- area_name: 战备直售
+- area_name: 门卡专柜
   pc_rect:
-  - 1130
-  - 130
-  - 1310
+  - 1680
+  - 135
+  - 1830
   - 195
-  text: 战备直售
+  text: 门卡专柜
   lcs_percent: 0.7
 - area_name: 兑换确认
   pc_rect:

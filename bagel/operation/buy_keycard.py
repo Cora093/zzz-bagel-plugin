@@ -24,18 +24,23 @@ SHOP_BACK_POS: Point = Point(84, 50)
 """大富豪商店左上角返回按钮坐标。"""
 SHOP_PERMANENT_TAB_POS: Point = Point(196, 302)
 """大富豪商店左侧「常驻商店」选项坐标。"""
-SHOP_COMBAT_TAB_POS: Point = Point(1220, 160)
-"""大富豪商店上方「战备直售」选项坐标。"""
 PLUS_BUTTON_POS: Point = Point(1271, 677)
 """兑换确认弹窗右侧「+」增加数量按钮坐标。"""
 CONFIRM_BUTTON_POS: Point = Point(1122, 756)
 """兑换确认弹窗右下角「确认」按钮坐标。"""
 CLOSE_DIALOG_POS: Point = Point(1310, 314)
 """兑换确认弹窗右上角关闭「X」按钮坐标。"""
-HUB_SHOP_BUTTON_POS: Point = Point(1760, 480)
-"""主页面中间偏右「商店」按钮坐标。"""
+HUB_SHOP_BUTTON_POS: Point = Point(1577, 500)
+"""主页面右侧「商店」卡片坐标；区域认不出时兜底点击。"""
 CARD_LIST_RECT: Rect = Rect(400, 240, 1850, 950)
-"""常驻战备商品列表区域；只在这里 OCR 找房卡标题。"""
+"""门卡专柜商品列表区域；只在这里 OCR 找房卡标题。"""
+CARD_NAME_MIN_SCORE: float = 0.8
+"""商品标题与目标卡名的最低相似度（LCS 长度 / 较长串长度）。
+
+门禁卡名两两最高相似的是「光映中心二层会客室」与「光映中心顶层会议室」（0.78），
+其次「中层研究区保藏室」与「中层研究区净化室」（0.75），门槛必须高于它们，否则目标卡不在
+当前页时会买成另一张。7 字卡名错 1 字为 0.86，「仓储中心二层板房」折行只读到前 12 字为 0.92，仍能命中。
+"""
 DIALOG_HEADER_RECT: Rect = Rect(500, 270, 1420, 370)
 """兑换确认弹窗标题行；「兑换确认」区域没认出时在这一行里再找一次。"""
 DIALOG_ITEM_RECT: Rect = Rect(782, 420, 1253, 474)
@@ -68,13 +73,23 @@ def buy_count_for_capacity(wanted: int, capacity: tuple[int, int] | None) -> int
     return max(0, min(wanted, total - used))
 
 
+def card_title_score(text: str, target: str) -> float:
+    """商品标题与目标卡名的相似度：去掉空格和间隔号后，LCS 长度除以较长串长度。"""
+    clean_text = text.replace(' ', '').replace('·', '')
+    clean_target = target.replace(' ', '').replace('·', '')
+    if not clean_text or not clean_target:
+        return 0.0
+    common_len = str_utils.longest_common_subsequence_length(clean_text, clean_target)
+    return common_len / max(len(clean_text), len(clean_target))
+
+
 class BagelBuyKeycard(BagelOperation):
     """自动前往主页面的商店购买指定房间的门禁卡。
 
     具体流程：
     1. 确保停在贝果计划-主页面（若在仓库/备战/选图则退回，若在大世界则通过快捷手册进入）；
     2. 点击右侧「商店」卡片进入大富豪商店；
-    3. 左侧选择「常驻商店」，上方选择「战备直售」；
+    3. 左侧选择「常驻商店」，上方选择「门卡专柜」；
     4. 下滑商品列表，OCR 识别匹配目标房间名称的房卡；
     5. 点击房卡呼出「兑换确认」弹窗；
     6. 点击「+」调整购买数量至指定数量（上限 30 张）；
@@ -181,37 +196,37 @@ class BagelBuyKeycard(BagelOperation):
 
     @node_from(from_name='打开商店', status='已打开商店')
     @node_from(from_name='准备前往商店', status='已在商店')
-    @operation_node(name='切换常驻战备', timeout_seconds=15)
+    @operation_node(name='切换门卡专柜', timeout_seconds=15)
     def switch_shop_tabs(self) -> OperationRoundResult:
-        """确保左侧选择常驻商店，上方选择战备直售。"""
-        # 点击左侧常驻商店
-        self.ctx.controller.click(SHOP_PERMANENT_TAB_POS)
-        time.sleep(0.3)
-        # 点击上方战备直售
-        self.ctx.controller.click(SHOP_COMBAT_TAB_POS)
-        time.sleep(0.4)
-        return self.round_success('已切换常驻战备')
+        """左侧点「常驻商店」，等页签出现后点上方「门卡专柜」。
+
+        3.4 起门禁卡从「战备直售」移到新增的「门卡专柜」页签（#139）。上方页签随左栏切换，
+        所以「门卡专柜」认到文字才点，不按坐标盲点；认不到时等待，由节点超时结束。
+        """
+        if not self.node_clicked:
+            self.ctx.controller.click(SHOP_PERMANENT_TAB_POS)
+            self.node_clicked = True
+            return self.round_wait('已点击常驻商店', wait=0.5)
+        result = self.round_by_find_and_click_area(self.last_screenshot, '贝果-商店', '门卡专柜')
+        if result.is_success:
+            return self.round_success('已切换门卡专柜', wait=0.5)
+        return self.round_wait('等待门卡专柜页签', wait=0.5)
 
     def _match_card_rect(self) -> Rect | None:
         """在商品列表区域里匹配对应房间的房卡标题，返回标题文字区域。"""
-        target = self.room_name.replace(' ', '').replace('·', '')
         results = self.ctx.ocr_service.get_ocr_result_list(
             image=self.last_screenshot, rect=CARD_LIST_RECT, crop_first=True,
         )
         best_rect: Rect | None = None
         best_score: float = 0.0
         for item in results:
-            clean_text = str(item.data).replace(' ', '').replace('·', '')
-            if not clean_text:
-                continue
-            common_len = str_utils.longest_common_subsequence_length(clean_text, target)
-            score = common_len / max(len(target), len(clean_text))
-            if score >= 0.7 and score > best_score:
+            score = card_title_score(str(item.data), self.room_name)
+            if score >= CARD_NAME_MIN_SCORE and score > best_score:
                 best_score = score
                 best_rect = item.rect
         return best_rect
 
-    @node_from(from_name='切换常驻战备')
+    @node_from(from_name='切换门卡专柜')
     @operation_node(name='查找并选择房卡', timeout_seconds=30)
     def find_and_select_card(self) -> OperationRoundResult:
         """在商品列表中查找对应房卡；未显示则下滑列表。"""
@@ -235,7 +250,7 @@ class BagelBuyKeycard(BagelOperation):
             )
             return self.round_wait('向下滑动商品列表', wait=0.5)
 
-        return self.round_fail(f'在商店常驻战备中未找到房卡「{self.room_name}」')
+        return self.round_fail(f'在商店门卡专柜中未找到房卡「{self.room_name}」')
 
     @node_from(from_name='查找并选择房卡', status='已点击房卡')
     @operation_node(name='兑换确认弹窗', timeout_seconds=20)
