@@ -94,7 +94,7 @@ spawn_points:
     x: 407
     y: 193
     radius: 16
-    initial_route: null
+    initial_route: 设备检修站下水道-公文包
   - id: blackwater_maintenance_d23
     name: 设备检修站 D23
     layer: 黑水基地/Layer01_1
