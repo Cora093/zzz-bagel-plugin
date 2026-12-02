@@ -7,7 +7,7 @@
 - 除下一条列出的 3.4 画面外，本目录的帧全部采自同一次实机运行：插件 0.3.3 跑一局高危雅努斯幻境。多数帧用 MCP 截图采集；`hub_main`、`enter_investment_zero`、`prepare_cleared`、`warehouse_after_deposit` 四张取自同一次运行的录像（1080p 窗口录制，H.264 有损），带鼠标指针。这四个画面的 MCP 截图落在加载中间状态或带临时提示，所以改取录像中稳定的帧。
 - 这一次运行先在两个非支持出生点退出重开，第三次入场的出生点受支持，于是完成采集、主动退出、入仓，并按自定义方案分两步出售。
 - 所有图都是 1920×1080 原生分辨率，WebP q90 有损，只能作布局参考和区域坐标核对，不能作为模板裁剪源。
-- 3.4 画面：`hub_main`、`hub_season_notice`、`hub_tutorial_prompt`、`map_janus_high_risk`、`map_outskirts_high_risk` 取自 3.4 正式服的一段手动操作录像（1080p 窗口录制，H.264 有损），带鼠标指针，覆盖首次进入主页面的新人指南引导、赛季活动公告、主页面和选图页。
+- 3.4 画面：`hub_main`、`map_janus_high_risk`、`map_outskirts_high_risk` 取自 3.4 正式服的一段手动操作录像（1080p 窗口录制，H.264 有损），带鼠标指针，覆盖主页面和选图页。
 - 右下角 UID 已遮挡。
 - 例外：`hud_backpack.webp` 是另一次单独截取的整屏图，无损 WebP，可作背包页坐标与识别的离线依据。
 
@@ -16,8 +16,6 @@
 | 画面（screen_info） | 文件 | 画面状态 | 相关文档 |
 | --- | --- | --- | --- |
 | 贝果计划-主页面 | [hub_main.webp](hub_main.webp) | 3.4 主页面，加载完成；左上「新人指南」，右上「赛季委托」，右侧商店，左下仓储枢纽总价值，右下「前往空洞」 | [贝果计划-主页面](../../entry.md#贝果计划-主页面) |
-| 贝果计划-主页面 | [hub_season_notice.webp](hub_season_notice.webp) | 3.4 赛季活动公告：「迷宫诡域：暗狱求生」，活动、地图、基建、模式页签，底部「关闭」「前往」 | [贝果计划-主页面](../../entry.md#贝果计划-主页面) |
-| 贝果计划-主页面 | [hub_tutorial_prompt.webp](hub_tutorial_prompt.webp) | 3.4 首次进入的新人指南引导：主页面半透明遮罩，右上「点击打开新人指南」「点击[屏幕高亮处]打开新人指南」 | [贝果计划-主页面](../../entry.md#贝果计划-主页面) |
 | 贝果-选图 | [map_janus_high_risk.webp](map_janus_high_risk.webp) | 3.4 选图页，已选雅努斯幻境和「高危」页签，推荐装备价值 258000，右下「前往备战」；左栏城郊幻境、雅努斯幻境和两张 LOCKED 卡片 | [选图与难度](../../entry.md#选图与难度) |
 | 贝果-选图 | [map_outskirts_high_risk.webp](map_outskirts_high_risk.webp) | 3.4 选图页，已选城郊幻境和「高危」页签，推荐装备价值 258000；难度页签多出最左侧「简易」 | [选图与难度](../../entry.md#选图与难度) |
 | 贝果-备战 | [prepare_carried.webp](prepare_carried.webp) | 清空前：代理人武备 63000、装备 138000、道具 63000；背包 0/50，安全箱 0/5 | [备战卸装](../../entry.md#备战卸装) |

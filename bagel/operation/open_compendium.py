@@ -12,7 +12,7 @@ from zzz_od.operation.compendium.compendium_choose_category import (
     CompendiumChooseCategory,
 )
 
-from .operation import HUB_TUTORIAL_MESSAGE, BagelOperation, execute_foreign_operation
+from .operation import BagelOperation, execute_foreign_operation
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -165,10 +165,6 @@ class BagelOpenCompendium(BagelOperation):
         """标题与前往按钮必须属于同一卡片；点击后只等完整贝果入口。"""
         if self._at_bagel_hub():
             return self.round_success('已到贝果入口')
-        if self._in_hub_tutorial():
-            return self.round_fail(HUB_TUTORIAL_MESSAGE)
-        if self._close_hub_notice():
-            return self.round_wait('已关闭赛季活动公告，等待主页面', wait=0.5)
         if self.node_clicked:
             # 已点卡片「前往」，主页面加载期间只等，不再点击。
             return self.round_wait('已点击迷宫诡域前往，等待主页面', wait=0.5)

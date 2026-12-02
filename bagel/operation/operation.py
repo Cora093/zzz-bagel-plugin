@@ -99,9 +99,6 @@ def register_release_at_exit(ctx: ZContext) -> None:
     atexit.register(_release_on_exit)
 
 
-HUB_TUTORIAL_MESSAGE: str = '贝果主页面正在进行新人指南引导，请先手动完成引导再运行'
-"""主页面被新人指南引导遮住时的停止原因；引导只出现一次，需要玩家自己点完。"""
-
 CONTAINER_TITLE_AREAS: tuple[str, ...] = (
     '搜查容器标题',
     '搜查容器标题_包',
@@ -305,36 +302,11 @@ class BagelOperation(ZOperation):
         """
         if self._has('投资风险提示', '贝果-入场确认'):
             return False
-        if not all(self._has(name, '贝果计划-主页面') for name in ('标题', '前往空洞')):
-            return False
-        return not self._in_hub_tutorial()
-
-    def _in_hub_tutorial(self) -> bool:
-        """主页面正被新人指南引导遮住。
-
-        引导遮罩半透明，底下主页面的文字仍能读到，但点击只认高亮处。右上提示的第二行是
-        「点击[屏幕任意处]继续下一步」「点击[屏幕高亮处]打开新人指南」这类文字。
-        """
-        return self._has('新人引导', '贝果计划-主页面')
+        return all(self._has(name, '贝果计划-主页面') for name in ('标题', '前往空洞'))
 
     def _at_bagel_hub(self) -> bool:
         """核对是否已到达可继续的贝果页面：主页面或选图页。"""
         return self._at_main_page() or self._has('前往备战', '贝果-选图')
-
-    def _close_hub_notice(self) -> bool:
-        """关闭进入主页面时弹出的赛季活动公告。
-
-        公告左上是「迷宫诡域：<赛季名>」，顶部有活动、地图、基建、模式页签，底部是「关闭」
-        和「前往」。标题与「基建」页签都认到才点「关闭」，不点「前往」。
-
-        Returns:
-            认出公告并点到「关闭」时返回 True。
-        """
-        if not (self._has('公告标题', '贝果计划-主页面') and self._has('公告页签', '贝果计划-主页面')):
-            return False
-        return self.round_by_find_and_click_area(
-            self.last_screenshot, '贝果计划-主页面', '公告关闭',
-        ).is_success
 
     def execute(self) -> OperationResult:
         """操作返回前完成事件清理。"""
