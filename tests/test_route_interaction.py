@@ -911,3 +911,73 @@ def test_store_panel_ready_skips_defeat_and_title_checks(monkeypatch: pytest.Mon
     assert result is not None and result.is_fail
     assert result.status == store.STATUS_DEFEATED
     assert ('贝果-结算', '失败') in checked
+
+
+def test_prompt_lost_before_press_returns_to_small_step(scene: Scene) -> None:
+    """按键前提示整列消失满 0.5 秒：回碎步移动重新靠近，不等满选行上限判失败；每点最多 2 次。"""
+    walker = scene.walker
+    scene.target('mechanical_safe')
+    walker._enter_point(0, 0)
+    for attempt in (1, 2):
+        walker.current_kind = 'mechanical_safe'
+        scene.show(100.0 * attempt, None)
+        assert walker.interact().status == '等待选中行稳定'
+        scene.show(100.0 * attempt + 0.4, None)
+        assert walker.interact().status == '等待选中行稳定'
+        scene.show(100.0 * attempt + 0.6, None)
+        result = walker.interact()
+        assert result.is_success and result.status == '交互提示消失'
+        walker._init_network()
+        walker._current_node = walker._node_map['按类型交互']
+        assert walker._get_next_node(result).cn == '碎步移动'
+        assert walker.current_kind is None and walker.prompt_lost_count == attempt
+    walker.current_kind = 'mechanical_safe'
+    scene.show(300, None)
+    walker.interact()
+    scene.show(301, None)
+    assert walker.interact().status == '等待选中行稳定'
+    scene.worker.hold_interact.assert_not_called()
+
+
+def test_prompt_back_within_grace_keeps_selecting(scene: Scene) -> None:
+    """提示短暂缺帧后回来，不算消失，照常选行长按。"""
+    walker = scene.walker
+    scene.target('mechanical_safe')
+    walker._enter_point(0, 0)
+    walker.current_kind = 'mechanical_safe'
+    scene.show(100, None)
+    walker.interact()
+    scene.show(100.3, MECHANICAL)
+    walker.interact()
+    scene.show(100.7, MECHANICAL)
+    walker.interact()
+    scene.worker.hold_interact.assert_called_once_with()
+    assert walker.prompt_lost_count == 0
+
+
+def test_prompt_lost_after_box_tap_does_not_walk_away(scene: Scene) -> None:
+    """普通箱点按过以后提示消失可能是面板正在打开，不回碎步移动。"""
+    box = PromptRow(555, 'box', '公文包')
+    walker = scene.walker
+    scene.target('briefcase')
+    walker._enter_point(0, 0)
+    walker.current_kind = 'box'
+    scene.show(100, box)
+    walker.interact()
+    scene.show(100.1, box)
+    walker.interact()
+    scene.worker.tap_interact.assert_called_once_with(INTERACT_TAP_SECONDS)
+    for stamp in (100.6, 101.2, 101.8):
+        scene.show(stamp, None)
+        assert walker.interact().status != '交互提示消失'
+
+
+def test_route_end_prompt_lost_keeps_old_timeout(scene: Scene) -> None:
+    """路线末尾现场交互没有当前点，回不到碎步移动，仍按选行上限处理。"""
+    walker = scene.walker
+    scene.target('mechanical_safe')
+    walker._enter_point(0, 1)
+    walker.current_kind = 'mechanical_safe'
+    for stamp in (100, 101, 102):
+        scene.show(stamp, None)
+        assert walker.interact_nearby().status == '等待选中行稳定'
