@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING
 
 from one_dragon.base.controller.drag_timing import DragTiming
@@ -123,7 +123,7 @@ class BagelOrganizeBackpack(BagelOperation):
         ledger: BagelSafeLedger | None = None,
         in_search_panel: bool = False,
         pickup_at: float | None = None,
-        low_priority: Mapping[str, str] | None = None,
+        low_priority: Mapping[str, Collection[str]] | None = None,
     ) -> None:
         """
         Args:
@@ -133,11 +133,11 @@ class BagelOrganizeBackpack(BagelOperation):
             in_search_panel: 是否直接在已打开的容器搜查面板左栏整理；为 True 时不按 B 打开，
                 也不按 esc 关闭面板，由调用方继续关闭搜查面板。
             pickup_at: 若刚在搜查面板执行过「全部拾取」，传入点按时刻（monotonic），用于空包复核。
-            low_priority: 低优先级物品（类型 -> 品质上限），与开箱入箱同一份；名单内的背包物品不换入。
+            low_priority: 低优先级物品（类型 -> 选中的品质），与开箱入箱同一份；名单内的背包物品不换入。
         """
         super().__init__(ctx, op_name='贝果-整理背包', timeout_seconds=60)
         self.blueprint_priority: bool = blueprint_priority
-        self.low_priority: Mapping[str, str] = low_priority or {}
+        self.low_priority: Mapping[str, Collection[str]] = low_priority or {}
         self.ledger: BagelSafeLedger | None = ledger
         self.in_search_panel: bool = in_search_panel
         self._pickup_at: float | None = pickup_at

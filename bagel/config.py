@@ -21,6 +21,7 @@ from .defs import (
     DIFFICULTY_NORMAL,
     KEYCARD_DIFFICULTY,
     KEYCARD_KEEP_TYPES,
+    LOW_PRIORITY_BLUEPRINT,
     LOW_PRIORITY_QUALITIES,
     LOW_PRIORITY_TYPES,
     MAP_JANUS,
@@ -132,7 +133,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def keycard_reserve(self) -> int:
-        """开房卡保留张数：卡包里本房间的卡不多于这个数就不再入场、结束任务；0 表示用到没卡为止。"""
+        """开房卡保留张数：卡包里本房间的卡不多于这个数时，开了自动买卡就去买，否则结束任务；0 表示用到没卡为止。"""
         value = self.get('keycard_reserve', 0)
         return value if type(value) is int and 0 <= value <= 999 else 0
 
@@ -158,9 +159,9 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def buy_keycard_count(self) -> int:
-        """自动购买房卡时的购买数量，上限 30 张；默认 1。"""
-        value = self.get('buy_keycard_count', 1)
-        return value if type(value) is int and 1 <= value <= 30 else 1
+        """自动购买房卡时的购买数量，上限 30 张；默认 3。"""
+        value = self.get('buy_keycard_count', 3)
+        return value if type(value) is int and 1 <= value <= 30 else 3
 
     @buy_keycard_count.setter
     def buy_keycard_count(self, value: int) -> None:
@@ -226,16 +227,25 @@ class BagelConfig(ApplicationConfig):
         self.update('blueprint_priority', value)
 
     @property
-    def low_priority_items(self) -> dict[str, str]:
-        """低优先级物品：类型 -> 品质上限；缺项为空，即全部按优先级入箱。"""
+    def low_priority_items(self) -> dict[str, tuple[str, ...]]:
+        """低优先级物品：类型 -> 选中的品质，按 C B A S Z 排序；缺项为空，即全部按优先级入箱。
+
+        旧配置存的是品质上限（单个字母），读取时展开成该档及以下各档。
+        手改成非对象时原样返回，启动校验会拦下。
+        """
         value = self.get('low_priority_items', {})
-        return dict(value) if type(value) is dict else value
+        if type(value) is not dict:
+            return value
+        return {name: _low_priority_qualities(raw) for name, raw in value.items()}
 
     @low_priority_items.setter
-    def low_priority_items(self, value: dict[str, str]) -> None:
-        """保存低优先级物品；只接受已知类型和品质。"""
+    def low_priority_items(self, value: dict[str, tuple[str, ...]]) -> None:
+        """保存低优先级物品；只接受已知类型和品质，品质为空的类型不保存。"""
         _check_low_priority_items(value)
-        self.update('low_priority_items', dict(value))
+        self.update('low_priority_items', {
+            name: [quality for quality in LOW_PRIORITY_QUALITIES if quality in qualities]
+            for name, qualities in value.items() if qualities
+        })
 
     @property
     def low_priority_mode(self) -> str:
@@ -258,9 +268,17 @@ class BagelConfig(ApplicationConfig):
         self.update('low_priority_mode', value)
 
     @property
-    def active_low_priority_items(self) -> dict[str, str]:
-        """运行时实际使用的低优先级物品范围：默认方案为空，自定义方案为 ``low_priority_items``。"""
-        return self.low_priority_items if self.low_priority_mode == CLEAN_MODE_CUSTOM else {}
+    def active_low_priority_items(self) -> dict[str, tuple[str, ...]]:
+        """运行时实际使用的低优先级物品范围：默认方案为空，自定义方案为 ``low_priority_items``。
+
+        蓝图优先开启时去掉蓝图，蓝图始终按最高优先级入箱。
+        """
+        if self.low_priority_mode != CLEAN_MODE_CUSTOM:
+            return {}
+        items = self.low_priority_items
+        if self.blueprint_priority is True:
+            items.pop(LOW_PRIORITY_BLUEPRINT, None)
+        return items
 
     @property
     def skip_low_yield(self) -> bool:
@@ -400,7 +418,7 @@ class BagelConfig(ApplicationConfig):
             raise ValueError('keycard_reserve 必须是 0 至 999 的整数')
         if type(self.auto_buy_keycard) is not bool:
             raise ValueError('auto_buy_keycard 必须是布尔值')
-        buy_count = self.get('buy_keycard_count', 1)
+        buy_count = self.get('buy_keycard_count', 3)
         if type(buy_count) is not int or not 1 <= buy_count <= 30:
             raise ValueError('buy_keycard_count 必须是 1 至 30 的整数')
         if self.difficulty not in DIFFICULTIES:
@@ -416,7 +434,7 @@ class BagelConfig(ApplicationConfig):
             raise ValueError('max_consecutive_failures 必须是 1 至 10 的整数')
         if type(self.blueprint_priority) is not bool:
             raise ValueError('blueprint_priority 必须是布尔值')
-        _check_low_priority_items(self.low_priority_items)
+        _check_low_priority_items(self.get('low_priority_items', {}))
         if self.low_priority_mode not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
             raise ValueError('low_priority_mode 只能是 default 或 custom')
         if type(self.skip_low_yield) is not bool:
@@ -445,7 +463,7 @@ class BagelMode(Enum):
     """运行模式。"""
 
     RUN = ConfigItem('跑刀', MODE_RUN, '零携带、零投资入场')
-    KEYCARD = ConfigItem('开房卡', MODE_KEYCARD, '安全箱带 1 张门禁卡')
+    KEYCARD = ConfigItem('开房卡', MODE_KEYCARD, '刷卡包里的门禁卡，零携带入场')
 
 
 class BagelMap(Enum):
@@ -471,11 +489,27 @@ class BagelCleanMode(Enum):
 
 
 def _check_low_priority_items(value: object) -> None:
-    """低优先级物品配置必须是「已知类型 -> 已知品质」的对象。"""
+    """低优先级物品配置必须是「已知类型 -> 已知品质列表」的对象；旧配置的单个品质上限也接受。"""
     if type(value) is not dict:
         raise ValueError('low_priority_items 必须是对象')
-    for item_type, quality in value.items():
+    for item_type, qualities in value.items():
         if item_type not in LOW_PRIORITY_TYPES:
             raise ValueError(f'低优先级物品类型不在可选范围：{item_type}')
-        if quality not in LOW_PRIORITY_QUALITIES:
-            raise ValueError(f'低优先级物品品质不在可选范围：{quality}')
+        if type(qualities) is str:
+            qualities = (qualities,)
+        if type(qualities) not in (list, tuple) or any(quality not in LOW_PRIORITY_QUALITIES for quality in qualities):
+            raise ValueError(f'低优先级物品品质不在可选范围：{qualities}')
+
+
+def _low_priority_qualities(raw: object) -> tuple[str, ...]:
+    """把一种类型存下的品质读成有序元组：旧配置的单个上限展开成该档及以下，列表按 C B A S Z 排序。
+
+    不认识的值读成空，启动校验看原值会拦下。
+    """
+    if type(raw) is str:
+        if raw not in LOW_PRIORITY_QUALITIES:
+            return ()
+        return LOW_PRIORITY_QUALITIES[:LOW_PRIORITY_QUALITIES.index(raw) + 1]
+    if type(raw) in (list, tuple):
+        return tuple(quality for quality in LOW_PRIORITY_QUALITIES if quality in raw)
+    return ()

@@ -10,7 +10,6 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
-    QColor,
     QFont,
     QPainter,
     QPaintEvent,
@@ -36,13 +35,11 @@ from qfluentwidgets import (
     FluentStyleSheet,
     IconWidget,
     IndicatorPosition,
-    InfoBarIcon,
     RadioButton,
     SegmentedWidget,
     SpinBox,
     StrongBodyLabel,
     SwitchButton,
-    TransparentPushButton,
     isDarkTheme,
     qconfig,
     setCustomStyleSheet,
@@ -587,48 +584,3 @@ class CollapseHeader(CardWidget):
     def _on_clicked(self) -> None:
         self.set_expanded(not self._expanded)
         self.toggled.emit(self._expanded)
-
-
-_NOTICE_COLORS: dict[str, tuple[tuple[str, str], tuple[str, str]]] = {
-    'warn': (('#fff7e0', '#e6cf96'), ('#3b3220', '#6b5a33')),
-}
-"""提示条配色：亮色、暗色主题各一组，依次为底色和边框。"""
-
-
-class NoticeStrip(QWidget):
-    """浅色提示条：图标、一句提示，右侧可带一个操作链接。"""
-
-    action_clicked = Signal()
-
-    def __init__(self, text: str, action: str, parent: QWidget, kind: str = 'warn') -> None:
-        """
-        Args:
-            text: 提示文字。
-            action: 右侧操作的文字；空串表示没有操作。
-            kind: 配色，取 ``_NOTICE_COLORS`` 的键。
-        """
-        super().__init__(parent)
-        self._kind: str = kind
-        icon = IconWidget(InfoBarIcon.WARNING, self)
-        icon.setFixedSize(16, 16)
-        label = BodyLabel(text, self)
-        label.setWordWrap(True)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 6, 8, 6)
-        layout.setSpacing(10)
-        layout.addWidget(icon)
-        layout.addWidget(label, 1)
-        if action:
-            button = TransparentPushButton(action, self)
-            button.clicked.connect(self.action_clicked)
-            layout.addWidget(button)
-        self.setMinimumHeight(44)
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        """画圆角底色和细边框，随主题切换。"""
-        background, border = _NOTICE_COLORS[self._kind][isDarkTheme()]
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor(border), 1))
-        painter.setBrush(QColor(background))
-        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
