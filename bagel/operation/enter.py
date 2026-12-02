@@ -16,7 +16,9 @@ from ..defs import (
     DIFFICULTY_RECOMMENDED_VALUES,
     MAP_JANUS,
     MAP_OUTSKIRTS,
+    MAPS,
     RECOMMENDED_VALUE,
+    UNSUPPORTED_MAPS,
 )
 from ..vision.screen import (
     complete_containers,
@@ -88,7 +90,8 @@ class BagelEnter(BagelOperation):
         """本次入场是否已核对过库存；只核对一次。"""
         self.difficulty: str = difficulty
         self.map_name: str = map_name
-        self.other_map: str = MAP_OUTSKIRTS if map_name == MAP_JANUS else MAP_JANUS
+        self.other_maps: frozenset[str] = frozenset((*MAPS, *UNSUPPORTED_MAPS)) - {map_name}
+        """选图页上其他能认出的地图名；读到其中之一是明确选错。"""
         self.target_recommended_value: str = DIFFICULTY_RECOMMENDED_VALUES.get(difficulty, RECOMMENDED_VALUE)
         """目标难度的推荐价值；两张地图共用同一张表。"""
         self.need_investment: bool = (self.difficulty == DIFFICULTY_HAZARD)
@@ -141,7 +144,7 @@ class BagelEnter(BagelOperation):
         expected = self.target_recommended_value
         if selected == self.map_name and value == expected:
             return 'ok'
-        if selected == self.other_map:
+        if selected in self.other_maps:
             return 'wrong'
         if selected == self.map_name and value.isdecimal() and value != expected:
             return 'wrong'
@@ -356,7 +359,7 @@ class BagelEnter(BagelOperation):
         selected = read_area(self.ctx, self.last_screenshot, '贝果-选图', '选中地图')
         if selected == self.map_name:
             return self.round_success(f'已核对{self.map_name}')
-        if self.node_clicked or selected != self.other_map:
+        if self.node_clicked or selected not in self.other_maps:
             return self.round_wait('等待核对选中地图', wait=0.25)
         result = self.round_by_find_and_click_area(
             self.last_screenshot, '贝果-选图', '雅努斯' if self.map_name == MAP_JANUS else MAP_OUTSKIRTS,
