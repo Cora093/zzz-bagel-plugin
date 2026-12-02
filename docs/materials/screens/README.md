@@ -8,6 +8,7 @@
 - 这一次运行先在两个非支持出生点退出重开，第三次入场的出生点受支持，于是完成采集、主动退出、入仓，并按自定义方案分两步出售。
 - 3.4 手动操作录像帧：`hub_main`、`map_janus_high_risk`、`map_outskirts_high_risk`、`shop_keycard_counter` 取自 3.4 正式服 1080p 窗口录制（H.264 有损），带鼠标指针。
 - 3.4 结算截图：`settle_auction_coin_notice` 取自 3.4 正式服雅努斯幻境高危跑刀结算（MCP 截图，无鼠标指针）。
+- 3.4 MCP 截图（无鼠标指针）：`settle_auction_coin_notice_two_buttons` 取自 3.4 正式服 1080p 窗口实机验收。
 - 所有图都是 1920×1080 原生分辨率，WebP q90 有损，只能作布局参考和区域坐标核对，不能作为模板裁剪源。
 - 右下角 UID 已遮挡。
 - 例外：`hud_backpack.webp` 是另一次单独截取的整屏图，无损 WebP，可作背包页坐标与识别的离线依据。
@@ -38,6 +39,7 @@
 | 贝果-结算 | [result_exit_with_safe.webp](result_exit_with_safe.webp) | 采集后主动退出：标题仍是 DEFEAT，收益 245000，撤离点「无」，时长 00:00:56 | [退出与结算提示](../../settle.md#退出与结算提示) |
 | 贝果-仓库 | [warehouse_after_settle.webp](warehouse_after_settle.webp) | 结算后仓库：撤离奖励 1 件，安全箱 5 件，仓库 221/280 | [入仓核验](../../settle.md#入仓核验) |
 | 贝果-竞拍卡转化提示 | [settle_auction_coin_notice.webp](settle_auction_coin_notice.webp) | 3.4 结算时带出竞拍卡的提示：「竞拍卡已转化为竞拍硬币」，下方 14 个格子里 1 个竞拍硬币 50000，底部「确认」 | [退出与结算提示](../../settle.md#退出与结算提示) |
+| 贝果-竞拍卡转化提示 | [settle_auction_coin_notice_two_buttons.webp](settle_auction_coin_notice_two_buttons.webp) | 同一提示的双按钮样式：底部左「前往竞拍」、右「确认」；「确认」文字框 (1098,814)–(1158,852)。出现条件尚未确认 | [退出与结算提示](../../settle.md#退出与结算提示) |
 | 贝果-仓库 | [warehouse_after_deposit.webp](warehouse_after_deposit.webp) | 入仓后、出售前：背包和安全箱为空，仓库 226/280，左下「放入仓库」，右下「返回研究站」 | [入仓核验](../../settle.md#入仓核验) |
 | 贝果-仓库 | [sell_quick_select.webp](sell_quick_select.webp) | 批量出售的「快速选择」弹窗，未选条件，符合数量 0 | [筛选与出售等待](../../settle.md#筛选与出售等待) |
 | 贝果-仓库 | [sell_confirm.webp](sell_confirm.webp) | 「确认出售以下道具」，2 件，预估价值 230000 | [出售与结算核验](../../settle.md#出售与结算核验) |
