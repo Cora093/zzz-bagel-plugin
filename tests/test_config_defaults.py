@@ -49,7 +49,7 @@ def test_low_priority_mode_follows_legacy_blacklist(empty_work_dir: Path) -> Non
     assert config.low_priority_mode == 'custom'
     assert config.active_low_priority_items == {'材料': ('C', 'B')}
     config.low_priority_mode = 'default'
-    assert config.active_low_priority_items == {'材料': ('C', 'B', 'A')}
+    assert config.active_low_priority_items == {'装备': ('C', 'B', 'A'), '战术道具': ('C', 'B', 'A'), '材料': ('C', 'B', 'A')}
     assert config.low_priority_items == {'材料': ('C', 'B')}
 
 
@@ -193,7 +193,7 @@ def test_quality_buttons_toggle_each_quality(empty_work_dir: Path) -> None:
 
 
 def test_low_priority_default_scheme(empty_work_dir: Path) -> None:
-    """默认方案显示「默认：材料 A 及以下」；首次切到自定义时从默认名单开始。"""
+    """默认方案显示默认名单；首次切到自定义时从默认名单开始。"""
     from PySide6.QtWidgets import QApplication
 
     from bagel.config import BagelConfig
@@ -209,8 +209,9 @@ def test_low_priority_default_scheme(empty_work_dir: Path) -> None:
     app.processEvents()
     app.processEvents()
 
-    assert config.active_low_priority_items == {'材料': ('C', 'B', 'A')}
+    default = {'装备': ('C', 'B', 'A'), '战术道具': ('C', 'B', 'A'), '材料': ('C', 'B', 'A')}
+    assert config.active_low_priority_items == default
     assert not page.low_priority_default.isHidden() and page.low_priority_custom.isHidden()
     page.low_priority_selector.setCurrentItem('custom')
-    assert config.low_priority_items == {'材料': ('C', 'B', 'A')}
+    assert config.low_priority_items == default
     assert page.low_priority_default.isHidden() and not page.low_priority_custom.isHidden()

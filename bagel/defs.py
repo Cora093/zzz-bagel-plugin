@@ -87,8 +87,12 @@ LOW_PRIORITY_TYPES: tuple[str, ...] = (
     '贵重物品', '战术棱镜', '装备', '战术道具', '门禁卡', '材料', LOW_PRIORITY_BLUEPRINT,
 )
 LOW_PRIORITY_QUALITIES: tuple[str, ...] = ('C', 'B', 'A', 'S', 'Z')
-DEFAULT_LOW_PRIORITY_ITEMS: dict[str, tuple[str, ...]] = {'材料': ('C', 'B', 'A')}
-"""低优先级物品的默认方案：A 及以下的材料。首次切到自定义时也从这里开始。"""
+DEFAULT_LOW_PRIORITY_ITEMS: dict[str, tuple[str, ...]] = {
+    '装备': ('C', 'B', 'A'),
+    '战术道具': ('C', 'B', 'A'),
+    '材料': ('C', 'B', 'A'),
+}
+"""低优先级物品的默认方案：A 及以下的装备、战术道具和材料。首次切到自定义时也从这里开始。"""
 
 # 低出货跳过：路线点类型 -> 出货格数上限，不超过上限就直接关面板，不搬运也不全部拾取。
 LOW_YIELD_SKIP_MAX: dict[str, int] = {
