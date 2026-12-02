@@ -19,16 +19,31 @@ from one_dragon.utils.log_utils import log
 from .vision.item_vision import TYPE_RANK
 
 OUTCOME_SUCCESS: str = '成功入仓'
-OUTCOME_EMPTY: str = '空箱'
+"""成功局的记录值；路线数据记录沿用这个值，近 7 天汇总按它识别成功局。"""
 OUTCOME_FAILED: str = '失败局'
 OUTCOME_UNSUPPORTED: str = '非支持出生点'
 OUTCOME_UNFINISHED: str = '未完成'
+
+_OUTCOME_LABELS: dict[str, str] = {OUTCOME_SUCCESS: '成功'}
+"""日志显示名；未列出的结果直接显示记录值。"""
 
 QUALITY_RED: str = 'Z'
 """红色品质；只有这一品质计入物品统计。"""
 
 _VALUE_PATTERN: re.Pattern[str] = re.compile(r'(\d+(?:\.\d+)?)([KM]?)')
 _VALUE_UNITS: dict[str, int] = {'': 1, 'K': 1_000, 'M': 1_000_000}
+
+
+def outcome_label(outcome: str) -> str:
+    """本局结果在日志里的显示名。
+
+    Args:
+        outcome: 本局结果的记录值。
+
+    Returns:
+        显示名；成功局显示「成功」，其余与记录值相同。
+    """
+    return _OUTCOME_LABELS.get(outcome, outcome)
 
 
 def parse_value(text: str) -> int | None:
@@ -234,7 +249,7 @@ class BagelRunStats:
             self.red_totals[item_type] = self.red_totals.get(item_type, 0) + count
         log.info(
             '贝果本局统计：第 %s 次入场 · %s · 调查收益 %s · 用时 %s · 红色：%s',
-            current.attempt, current.outcome, format_value(current.income),
+            current.attempt, outcome_label(current.outcome), format_value(current.income),
             format_duration(seconds), format_red(red),
         )
         return current
@@ -249,8 +264,8 @@ class BagelRunStats:
         if not self.finished_rounds:
             return
         counts = ' / '.join(
-            f'{name} {self.outcome_counts[name]}'
-            for name in (OUTCOME_SUCCESS, OUTCOME_EMPTY, OUTCOME_FAILED, OUTCOME_UNSUPPORTED, OUTCOME_UNFINISHED)
+            f'{outcome_label(name)} {self.outcome_counts[name]}'
+            for name in (OUTCOME_SUCCESS, OUTCOME_FAILED, OUTCOME_UNSUPPORTED, OUTCOME_UNFINISHED)
             if self.outcome_counts.get(name)
         )
         log.info('贝果收益统计：共 %s 局（%s）· 用时 %s', self.finished_rounds, counts, format_duration(self._elapsed()))

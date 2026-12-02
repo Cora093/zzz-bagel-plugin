@@ -191,7 +191,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def max_success_rounds(self) -> int:
-        """成功入仓多少局后结束；0 不限制成功次数。"""
+        """成功多少局后结束；0 不限制成功局数。"""
         return self.get('max_success_rounds', 1)
 
     @max_success_rounds.setter
@@ -203,7 +203,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def max_consecutive_failures(self) -> int:
-        """全局或同一路线连续失败达到多少局时停止；成功入仓后清零。"""
+        """全局或同一路线连续失败达到多少局时停止；成功后清零。"""
         return self.get('max_consecutive_failures', STRATEGY_DEFAULTS['max_consecutive_failures'])
 
     @max_consecutive_failures.setter

@@ -123,7 +123,7 @@ class _UsageDialog(MessageBoxBase):
         intro.setWordWrap(True)
         self.viewLayout.addWidget(intro)
         terms = CaptionLabel(
-            '入箱：将物品装入局内安全箱。\n入仓：将携带物存入贝果仓库。\n空箱：结算开始时安全箱为空。', self
+            '入箱：将物品装入局内安全箱。\n入仓：将携带物存入贝果仓库。', self
         )
         terms.setWordWrap(True)
         self.viewLayout.addWidget(terms)
@@ -427,7 +427,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         return header
 
     def _make_run_cards(self, parent: QWidget) -> list[QWidget]:
-        """本次运行：模式、地图、难度、成功次数；开房卡再加房间、保留张数和自动购买。"""
+        """本次运行：模式、地图、难度、成功局数上限；开房卡再加房间、保留张数和自动购买。"""
         self.mode_segment: ChoiceSegment = ChoiceSegment(
             [(item.value.value, item.value.ui_text) for item in BagelMode], '运行模式', parent,
         )
@@ -444,9 +444,9 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             FluentIcon.SPEED_HIGH, '难度', '', parent, [self.difficulty_fixed, self.difficulty_segment],
         )
         self.success_count: CountSpinBox = CountSpinBox(0, 1000, parent)
-        self.success_count.setAccessibleName('累计成功次数')
+        self.success_count.setAccessibleName('成功局数上限')
         success_card = _row_card(
-            FluentIcon.COMPLETED, '成功入仓次数', '达到这个次数后结束任务；0 表示不限', parent, [self.success_count],
+            FluentIcon.COMPLETED, '成功局数上限', '路线走完并通过结算核验计 1 局，达到后结束任务；0 表示不限', parent, [self.success_count],
         )
 
         self.room_box: ComboBox = ComboBox(parent)
@@ -794,7 +794,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.failure_count.setAccessibleName('连续失败次数')
         self.failure_count.valueChanged.connect(lambda _value: self._refresh_summaries())
         group.addSettingCard(_row_card(
-            FluentIcon.HISTORY, '连续失败上限', '全局或同一路线连续失败达到上限就结束；成功入仓后清零',
+            FluentIcon.HISTORY, '连续失败上限', '全局或同一路线连续失败达到上限就结束；成功后清零',
             group, [self.failure_count, BodyLabel('次', group)],
         ))
         return group
