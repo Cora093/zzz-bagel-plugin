@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 
 class BagelSettleWarehouse(BagelOperation):
-    """有物入仓后按开关清理；空箱跳过出售，所有结算都核对安全箱和容量。"""
+    """有物入仓后按开关清理；安全箱原本 0 件时跳过出售，所有结算都核对安全箱和容量。"""
 
     STATUS_DONE: str = BagelDeposit.STATUS_DONE
 
@@ -82,9 +82,9 @@ class BagelSettleWarehouse(BagelOperation):
     @node_from(from_name='首次入仓', status='已入仓')
     @operation_node(name='入仓后清理', timeout_seconds=100)
     def clean_after_deposit(self) -> OperationRoundResult:
-        """空箱或清理关闭时只跳过出售，继续执行末尾核验。"""
+        """安全箱原本 0 件或清理关闭时只跳过出售，继续执行末尾核验。"""
         if self.deposit_status == BagelDeposit.STATUS_EMPTY:
-            log.info('贝果空箱结算：跳过出售，继续核对安全箱和仓库容量')
+            log.info('贝果结算：安全箱原本 0 件，跳过出售，继续核对安全箱和仓库容量')
             return self.round_success(self.deposit_status)
         if not self.auto_clean:
             return self.round_success(self.deposit_status)

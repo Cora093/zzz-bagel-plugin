@@ -85,3 +85,52 @@ def test_protected_only_sale_keeps_deposit_checks(
         deposit.assert_called_once_with()
         assert result.is_success
         assert op.verify_warehouse_capacity().status == BagelDeposit.STATUS_DONE
+
+
+def _counting_app(monkeypatch: pytest.MonkeyPatch, max_success: int, statuses: list[str]) -> bagel_app.BagelApp:
+    """按给定的入仓结果依次返回结算成功；跑刀模式、出售间隔 5。"""
+    app = bagel_app.BagelApp(Mock(), Mock(), Mock())
+    app.config = Mock(
+        max_success_rounds=max_success, sell_interval=5, auto_clean_warehouse=True, is_keycard=False,
+    )
+    results = iter(OperationResult(True, status) for status in statuses)
+    settle_op = Mock()
+    settle_op.return_value.execute.side_effect = lambda: next(results)
+    monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', settle_op)
+    return app
+
+
+def test_zero_item_round_counts_success_without_sale(monkeypatch: pytest.MonkeyPatch) -> None:
+    """路线走完、结算 0 件也计成功；出售累计不变，达到上限就结束。"""
+    app = _counting_app(monkeypatch, 2, [BagelDeposit.STATUS_EMPTY, BagelDeposit.STATUS_EMPTY])
+    app.rounds_since_sell = 4
+    for attempt in (1, 2):
+        app._stats.start_round(attempt)
+        assert app.settle().is_success
+        assert app._stats.current is not None and app._stats.current.outcome == bagel_app.stats.OUTCOME_SUCCESS
+        app._stats.finish_round()
+        decision = app.decide_success_rounds()
+        assert decision.is_success
+        assert decision.status == ('继续入场' if attempt == 1 else '已成功 2 局')
+    assert app.success_rounds == 2 and app.rounds_since_sell == 4
+
+
+def test_unlimited_zero_item_rounds_never_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """成功上限 0 时，连续四局 0 件都计成功并继续，不再有三局停止条件。"""
+    app = _counting_app(monkeypatch, 0, [BagelDeposit.STATUS_EMPTY] * 4)
+    for _ in range(4):
+        assert app.settle().is_success
+        assert app.decide_success_rounds().status == '继续入场'
+    assert app.success_rounds == 4
+
+
+def test_zero_item_success_clears_only_own_route_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """先有连续失败，再正常走完并以 0 件结算：全局和本路线清零，其他路线保留。"""
+    app = _counting_app(monkeypatch, 0, [BagelDeposit.STATUS_EMPTY])
+    route = Mock()
+    route.ref = 'run:a'
+    app._round_route = route
+    app.consecutive_failures = 2
+    app.route_failures = {'run:a': 2, 'run:b': 1}
+    assert app.settle().is_success
+    assert app.consecutive_failures == 0 and app.route_failures == {'run:b': 1}

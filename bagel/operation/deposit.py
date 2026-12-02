@@ -81,7 +81,7 @@ class BagelDeposit(BagelOperation):
 
     @operation_node(name='核对安全箱并入仓', is_start_node=True, timeout_seconds=20)
     def prepare_and_click(self) -> OperationRoundResult:
-        """空箱直接成功结束；有物则记录基线后点击放入仓库。"""
+        """安全箱原本 0 件直接成功结束；有物则记录基线后点击放入仓库。"""
         notice = self._close_mimic_notice()
         if notice is not None:
             return notice
