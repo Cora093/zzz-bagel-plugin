@@ -34,7 +34,7 @@ from .clear_loadout import LOADOUT_CENTERS, BagelClearLoadout
 from .exit import BagelExit
 from .go_back import BagelReturn
 from .open_compendium import BagelOpenCompendium
-from .operation import BagelOperation, execute_foreign_operation
+from .operation import HUB_TUTORIAL_MESSAGE, BagelOperation, execute_foreign_operation
 from .pick_keycard import BagelPickKeycard
 from .settle import BagelSettleWarehouse
 from .store_carried import read_carried_backpack
@@ -258,6 +258,10 @@ class BagelEnter(BagelOperation):
     @operation_node(name='打开贝果主页面', timeout_seconds=120)
     def open_hub(self) -> OperationRoundResult:
         """首次重建快捷手册入口；后续各局复用已打开的贝果页面。"""
+        if self._in_hub_tutorial():
+            return self.round_fail(HUB_TUTORIAL_MESSAGE)
+        if self._close_hub_notice():
+            return self.round_wait('已关闭赛季活动公告，等待主页面', wait=0.5)
         at_prepare = self._has('预设组合', '贝果-备战')
         at_map = self._has('前往备战', '贝果-选图')
         at_main = self._at_main_page()
