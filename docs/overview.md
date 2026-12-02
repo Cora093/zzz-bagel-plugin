@@ -48,7 +48,7 @@
 | `max_success_rounds` | 1 | 成功局数上限，范围为 0–1000。0 表示不限成功局数。正常走完并通过结算核验的局计数，带回 0 件也计；非支持出生点和失败局不计数 |
 | `max_consecutive_failures` | 5 | 连续失败上限，范围为 1–10。全局或同一路线连续失败达到 N 局时停止；成功后清零全局和本局路线的计数，其他路线计数保留。1 表示首次失败结算后停止。旧配置项 `max_failure_retries` 不再读取 |
 | `blueprint_priority` | 开 | 蓝图独立为最高入箱分组；蓝图之间按品质比较，同品质不对换。旧配置缺项也开启；仅影响局内入箱 |
-| `low_priority_mode` | `default` | 低优先级物品方案：`default` 不限制，`custom` 按 `low_priority_items` 生效。缺项时，已存非空 `low_priority_items` 的旧配置按 `custom`，否则按 `default`。首次编辑旧名单时保存自定义选择，清空后重新打开设置仍显示自定义。切回 `default` 会保留名单，见[低优先级物品](container.md#低优先级物品) |
+| `low_priority_mode` | `default` | 低优先级物品方案：`default` 为 A 及以下的材料，`custom` 按 `low_priority_items` 生效。缺项时，已存非空 `low_priority_items` 的旧配置按 `custom`，否则按 `default`。首次编辑旧名单时保存自定义选择，清空后重新打开设置仍显示自定义。切回 `default` 会保留名单，见[低优先级物品](container.md#低优先级物品) |
 | `auto_clean_warehouse` | 开 | 关闭时只入仓，开启时按间隔或满仓/残留规则出售；安全箱 0 件时不出售，见上文 |
 | `sell_interval` | 5 | 本任务非空入仓次数，范围为 1–999，包含失败局带回物资。1 表示每次都卖；正常结束补卖。关闭清理时不出售 |
 | `clean_mode` | `default` | `default` 使用上表的两步默认方案。`custom` 按 `clean_steps` 顺序多次出售。切回 `default` 不清空 `clean_steps` |

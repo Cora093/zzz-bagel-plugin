@@ -14,6 +14,7 @@ from .defs import (
     CLEAN_TYPES,
     DEFAULT_CLEAN_FILTER_GROUPS,
     DEFAULT_DIFFICULTY,
+    DEFAULT_LOW_PRIORITY_ITEMS,
     DEFAULT_MODE,
     DIFFICULTIES,
     DIFFICULTY_HARD,
@@ -249,7 +250,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def low_priority_mode(self) -> str:
-        """低优先级物品方案：default 不限制，custom 按 ``low_priority_items``。
+        """低优先级物品方案：default 按 ``DEFAULT_LOW_PRIORITY_ITEMS``，custom 按 ``low_priority_items``。
 
         取值与出售方案相同。旧配置缺这一项时，名单非空按 custom，已设的名单继续生效；
         切回 default 不清空名单，再切回 custom 时恢复。
@@ -269,13 +270,14 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def active_low_priority_items(self) -> dict[str, tuple[str, ...]]:
-        """运行时实际使用的低优先级物品范围：默认方案为空，自定义方案为 ``low_priority_items``。
+        """运行时实际使用的低优先级物品范围：默认方案为 ``DEFAULT_LOW_PRIORITY_ITEMS``，自定义方案为 ``low_priority_items``。
 
         蓝图优先开启时去掉蓝图，蓝图始终按最高优先级入箱。
         """
-        if self.low_priority_mode != CLEAN_MODE_CUSTOM:
-            return {}
-        items = self.low_priority_items
+        if self.low_priority_mode == CLEAN_MODE_CUSTOM:
+            items = self.low_priority_items
+        else:
+            items = dict(DEFAULT_LOW_PRIORITY_ITEMS)
         if self.blueprint_priority is True:
             items.pop(LOW_PRIORITY_BLUEPRINT, None)
         return items

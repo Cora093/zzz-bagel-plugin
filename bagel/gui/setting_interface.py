@@ -57,6 +57,7 @@ from ..defs import (
     CLEAN_TYPE_NOTES,
     CLEAN_TYPES,
     DEFAULT_CLEAN_STEPS,
+    DEFAULT_LOW_PRIORITY_ITEMS,
     DIFFICULTY_HARD,
     DIFFICULTY_HAZARD,
     DIFFICULTY_NORMAL,
@@ -788,10 +789,15 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
     def _make_low_priority(self, parent: QWidget) -> list[QWidget]:
         """低优先级物品：一行选方案；自定义时下面多一块，每种类型点一个品质上限。"""
         self.low_priority_selector: SchemeSelector = SchemeSelector('低优先级物品方案', parent)
-        self.low_priority_selector.state_changed.connect(self._refresh_low_priority)
+        self.low_priority_selector.state_changed.connect(self._on_low_priority_mode_changed)
         row = _row_card(
             FluentIcon.UNPIN, '低优先级物品', '不挤占安全箱', parent, [self.low_priority_selector], _ROW_INDENT,
         )
+        self.low_priority_default: QWidget
+        self.low_priority_default, default = _group_body(parent, _ROW_INDENT + _ROW_TEXT_LEFT)
+        default.addWidget(CaptionLabel('默认：' + '；'.join(
+            f'{name} {_quality_text(qualities)}' for name, qualities in DEFAULT_LOW_PRIORITY_ITEMS.items()
+        ), self.low_priority_default))
         self.low_priority_custom: QWidget
         self.low_priority_custom, custom = _group_body(parent, _ROW_INDENT + _ROW_TEXT_LEFT)
         custom.setSpacing(10)
@@ -809,7 +815,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             )
             self.low_priority_ladders[name] = ladder
         custom.addWidget(ladder_flow(list(self.low_priority_ladders.values()), self.low_priority_custom))
-        return [row, self.low_priority_custom]
+        return [row, self.low_priority_default, self.low_priority_custom]
 
     def _low_priority_items(self) -> dict[str, tuple[str, ...]]:
         """已保存的低优先级物品；手改成非对象时按空处理，启动校验会拦下。"""
@@ -824,6 +830,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         """按方案显示或隐藏品质选择，刷新各类型的选中品质和分组摘要。"""
         custom = self.low_priority_selector.currentRouteKey() == CLEAN_MODE_CUSTOM
         self.low_priority_custom.setVisible(custom)
+        self.low_priority_default.setVisible(not custom)
         items = self._low_priority_items()
         for name, ladder in self.low_priority_ladders.items():
             locked = name == LOW_PRIORITY_BLUEPRINT and self._blueprint_locked()
@@ -834,6 +841,18 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             qualities = items.get(name, ())
             ladder.set_state(qualities, _quality_text(qualities) if qualities else '不限制')
         self._refresh_summaries()
+
+    def _on_low_priority_mode_changed(self, user_changed: bool) -> None:
+        """只有用户主动切到自定义且从未保存名单时才填入默认方案。"""
+        if (
+            user_changed
+            and self._config_loaded
+            and self.config is not None
+            and self.low_priority_selector.currentRouteKey() == CLEAN_MODE_CUSTOM
+            and 'low_priority_items' not in self.config.data
+        ):
+            self.config.low_priority_items = dict(DEFAULT_LOW_PRIORITY_ITEMS)
+        self._refresh_low_priority()
 
     def _on_low_priority_clicked(self, item_type: str, quality: str) -> None:
         """选中或取消一个品质，整份保存。"""
@@ -847,7 +866,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self._refresh_low_priority()
 
     def _low_priority_summary(self) -> str:
-        """低优先级物品的摘要：默认或没有选中时写未设置，两类以内写明品质，再多只写类数。"""
+        """低优先级物品的摘要：没有选中时写未设置，两类以内写明品质，再多只写类数。"""
         if self.config is None:
             return '未设置'
         items = self.config.active_low_priority_items if type(self.config.low_priority_items) is dict else {}

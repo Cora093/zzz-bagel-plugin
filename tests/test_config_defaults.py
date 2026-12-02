@@ -41,7 +41,7 @@ def test_strategy_defaults_match_missing_keys(empty_work_dir: Path) -> None:
 
 
 def test_low_priority_mode_follows_legacy_blacklist(empty_work_dir: Path) -> None:
-    """旧配置没有方案键：已存非空低优先级名单的按自定义，空的按默认；默认方案下不生效。"""
+    """旧配置没有方案键：已存非空低优先级名单的按自定义，空的按默认；默认方案用默认名单。"""
     from bagel.config import BagelConfig
 
     config = BagelConfig(0, 'test_group')
@@ -49,7 +49,7 @@ def test_low_priority_mode_follows_legacy_blacklist(empty_work_dir: Path) -> Non
     assert config.low_priority_mode == 'custom'
     assert config.active_low_priority_items == {'材料': ('C', 'B')}
     config.low_priority_mode = 'default'
-    assert config.active_low_priority_items == {}
+    assert config.active_low_priority_items == {'材料': ('C', 'B', 'A')}
     assert config.low_priority_items == {'材料': ('C', 'B')}
 
 
@@ -190,3 +190,27 @@ def test_quality_buttons_toggle_each_quality(empty_work_dir: Path) -> None:
     page.blueprint_priority.setChecked(False)
     app.processEvents()
     assert config.blueprint_priority is False and page.low_priority_ladders['蓝图'].isEnabled()
+
+
+def test_low_priority_default_scheme(empty_work_dir: Path) -> None:
+    """默认方案显示「默认：材料 A 及以下」；首次切到自定义时从默认名单开始。"""
+    from PySide6.QtWidgets import QApplication
+
+    from bagel.config import BagelConfig
+    from bagel.gui.setting_interface import BagelSettingInterface
+
+    app = QApplication.instance() or QApplication(['bagel-test', '-platform', 'offscreen'])
+    config = BagelConfig(0, 'test_group')
+    ctx = Mock()
+    ctx.run_context.get_config.return_value = config
+    ctx.get_plugin_data_dir.return_value = empty_work_dir / 'bagel'
+    page = BagelSettingInterface(ctx)
+    page.on_interface_shown()
+    app.processEvents()
+    app.processEvents()
+
+    assert config.active_low_priority_items == {'材料': ('C', 'B', 'A')}
+    assert not page.low_priority_default.isHidden() and page.low_priority_custom.isHidden()
+    page.low_priority_selector.setCurrentItem('custom')
+    assert config.low_priority_items == {'材料': ('C', 'B', 'A')}
+    assert page.low_priority_default.isHidden() and not page.low_priority_custom.isHidden()
