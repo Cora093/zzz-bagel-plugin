@@ -70,7 +70,6 @@ from ..defs import (
     STORE_BLACKLIST_TYPES,
 )
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
-from ..vision.template import template_exists
 from .setting_widgets import (
     AutoSaleSwitch,
     ChoiceSegment,
@@ -587,8 +586,6 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
                 spawns = [spawn.name for spawn in catalog.spawns if selection.entries.get(spawn.spawn_id) is not None]
                 if not spawns:
                     problems.append('没有出生点开启入口段')
-        if self.config.keycard_reserve > 0 and not template_exists(self.config.keycard_template):
-            problems.append('没有卡图标，保留张数只能填 0')
         prefix = f'{room_name}：' if room_name else '开房卡：'
         if problems:
             return 'error', prefix + '；'.join(problems)

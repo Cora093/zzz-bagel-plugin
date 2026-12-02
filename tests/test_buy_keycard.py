@@ -16,7 +16,6 @@ from bagel.operation.buy_keycard import (
     buy_count_for_capacity,
     card_title_score,
 )
-from bagel.operation.pick_keycard import BagelPickKeycard
 
 
 @pytest.mark.parametrize(('capacity', 'expected'), [
@@ -111,21 +110,6 @@ def test_resume_only_confirms_verified_exchange(
         assert result.is_success
         assert ocr.call_args_list[1] == call(DIALOG_COUNT_RECT)
         assert ctx.controller.click.call_args_list == [call(PLUS_BUTTON_POS)] * extra_clicks + [call(CONFIRM_BUTTON_POS)]
-
-
-def test_no_card_switches_preset_filter_back_to_all_and_reports_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
-    """进仓库时已是门禁卡筛选：没卡后仍切回「全部」，结果带上全仓占用。"""
-    op = BagelPickKeycard(Mock(), '房间', None, from_prepare=False)
-    op.result = op.round_fail(BagelPickKeycard.STATUS_NO_CARD)
-    monkeypatch.setattr(op, '_tooltip_open', lambda: False)
-
-    monkeypatch.setattr(op, '_header', lambda: '门禁卡(0/280)')
-    assert op._restore_filter().status == '点击全部筛选'
-
-    monkeypatch.setattr(op, '_header', lambda: '全部(279/280)')
-    result = op._restore_filter()
-    assert result.status == BagelPickKeycard.STATUS_NO_CARD
-    assert result.data == (279, 280)
 
 
 # 3.4 门卡专柜两屏商品标题的 OCR 结果（docs/materials/screens/shop_keycard_counter.webp 为第一屏）。

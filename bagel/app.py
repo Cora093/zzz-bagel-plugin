@@ -13,6 +13,7 @@ from zzz_od.application.zzz_application import ZApplication
 
 from . import const, screenshot, stats, usage
 from .operation.buy_keycard import BagelBuyKeycard, buy_count_for_capacity
+from .operation.check_keycard import BagelCheckKeycard
 from .operation.deposit import BagelDeposit
 from .operation.enter import BagelEnter
 from .operation.exit import BagelExit
@@ -26,7 +27,6 @@ from .operation.operation import (
     release_flow_inputs,
 )
 from .operation.organize_backpack import BagelOrganizeBackpack
-from .operation.pick_keycard import BagelPickKeycard
 from .operation.settle import BagelSettleWarehouse
 from .route import route_stats
 from .route.input_worker import TurnRatioMemory
@@ -46,7 +46,6 @@ from .stats import BagelRunStats, BagelSafeLedger
 from .vision import screen
 from .vision.map_locator import MapLocator, load_map_locators
 from .vision.slots import safe_occupied_indices
-from .vision.template import template_exists
 
 if TYPE_CHECKING:
     from one_dragon.base.operation.operation_base import OperationResult
@@ -77,7 +76,6 @@ class BagelApp(ZApplication):
     STATUS_ANCHOR_SKIP: str = '出生点没有可执行路线，退出重开'
     STATUS_A: str = '已进入局内，开始识别出生点'
     STATUS_KEYCARD_MISSING: str = '刷卡处显示没有该房间的门禁卡'
-    STATUS_CARD_KEPT: str = '安全箱只剩门禁卡，留到下一局'
     STATUS_CARDS_OUT: str = '仓库没有可用的该房间门禁卡'
     """仓库已没有该房间的卡，或只剩保留张数。"""
 
@@ -129,8 +127,8 @@ class BagelApp(ZApplication):
         self._route_rounds: int = 0
         """本次任务写入的路线数据记录局数；为 0 时不输出汇总表。"""
         self._route_reported: bool = False
-        self._card_in_safe: bool = False
-        """开房卡模式：安全箱里是否还有没用掉的门禁卡。入场核对到 1 件时置真，刷开门或入仓后置假。"""
+        self._card_stock: int | None = None
+        """开房卡模式：最近一次核对到的目标房间门禁卡持有张数（卡包读数）；未知为 None，下次入场前核对。"""
         self._round_card_swiped: bool = False
         """开房卡模式：本局是否已刷开房卡门。"""
         self._round_pickup_presses: int = 0
@@ -138,11 +136,11 @@ class BagelApp(ZApplication):
         self._round_needs_organize: bool = False
         """本局是否存在尚未整理进安全箱的新拾取；为 False 时退出前不打开背包。"""
         self._cards_out: bool = False
-        """开房卡模式：挑卡时仓库已没有该房间的卡；本局收尾后结束任务。"""
+        """开房卡模式：核对库存时发现没有可用的该房间的卡；本局收尾后买卡或结束任务。"""
         self._buy_card_attempted: bool = False
         """开房卡模式：当前轮次是否已尝试过自动购买房卡，防止循环购买。"""
         self._warehouse_capacity: tuple[int, int] | None = None
-        """开房卡模式：最近一次挑卡发现没卡时读到的仓库 (占用, 容量)，读不到为 None；自动买卡按它定张数。"""
+        """开房卡模式：最近一次核对库存发现没卡时读到的仓库 (占用, 容量)，读不到为 None；自动买卡按它定张数。"""
         self._keycard_room_name: str = ''
         """开房卡模式：目标房间的显示名称，启动检查时读出。"""
 
@@ -316,7 +314,7 @@ class BagelApp(ZApplication):
         self._reset_round_route()
         self._route_rounds = 0
         self._route_reported = False
-        self._card_in_safe = False
+        self._card_stock = None
         self._round_card_swiped = False
         self._cards_out = False
         self._buy_card_attempted = False
@@ -434,8 +432,6 @@ class BagelApp(ZApplication):
         spawns = [spawn for spawn in catalog.spawns if selection.entries.get(spawn.spawn_id) is not None]
         if not spawns:
             raise ValueError(f'没有出生点开启去{room.name}的入口段，先在路线编辑器里录制并开启')
-        if self.config.keycard_reserve > 0 and not template_exists(self.config.keycard_template):
-            raise ValueError(f'{room.name}还没有门禁卡图标模板，无法按保留张数清点；把保留张数设为 0 才能启动')
         log.info('贝果开房卡：房间 %s，房间段「%s」', room.name, room_route.name)
         for spawn in catalog.spawns:
             ref = selection.entries.get(spawn.spawn_id)
@@ -462,9 +458,7 @@ class BagelApp(ZApplication):
             occupied = safe_occupied_indices(self.last_screenshot)
             if occupied is None:
                 return self.round_fail('结算仓库安全箱格子状态不明，禁止开始新局')
-            # 开房卡留到下一局的门禁卡占安全箱 1 格。
-            allowed = 1 if self.config.is_keycard and self._card_in_safe else 0
-            if len(occupied) > allowed:
+            if occupied:
                 return self.round_fail('结算仓库安全箱仍有物资，先核对去向，禁止开始新局')
         self._spawn_hud_misses = 0
         retrying_failure = self.failure_retry_pending
@@ -478,53 +472,54 @@ class BagelApp(ZApplication):
         self._reset_round_route()
         keycard = self.config.is_keycard
         map_name = self.config.map_name
-        result = BagelEnter(
+        operation = BagelEnter(
             self.ctx, allow_clear_loadout=allow_clear_loadout, allow_world_recovery=True,
             prepare_shortcut_entry=allow_clear_loadout,
             recovery_auto_clean=self.config.auto_clean_warehouse,
             recovery_filter_groups=self.config.clean_filter_groups(),
             difficulty=self.config.run_difficulty,
             map_name=map_name,
-            carry_card=keycard,
+            check_card_stock=keycard and self._card_stock is None,
             card_room_name=self._keycard_room_name if keycard else None,
-            card_template=self.config.keycard_template if keycard else None,
             card_reserve=self.config.keycard_reserve if keycard else 0,
-        ).execute()
+        )
+        result = operation.execute()
         if result.success and self._entry_map != map_name:
             self._map_layers = None
             self._entry_map = map_name
-        if keycard and not result.success and result.status in BagelPickKeycard.STOP_STATUSES:
+        if keycard and not result.success and result.status in BagelCheckKeycard.STOP_STATUSES:
             self._warehouse_capacity = result.data
             return self.round_success(self.STATUS_CARDS_OUT)
-        if keycard and result.success:
-            # 入场核对过安全箱正好 1 件，按带着门禁卡处理。
-            self._card_in_safe = True
+        if keycard and operation.card_stock is not None:
+            self._card_stock = operation.card_stock
             self._buy_card_attempted = False
         if retrying_failure and not result.success:
             return self._finish_failed_round(result, '额外入场')
         return self.round_by_op_result(result, wait=1)
 
-    def _pick_card_in_warehouse(self) -> None:
-        """开房卡：结算入仓后就地挑下一局的卡。仓库没卡则记下，本局收尾后结束任务。
+    def _read_card_stock(self) -> None:
+        """开房卡：结算入仓后就地读卡包里目标房间的卡张数。没有可用的卡则记下，本局收尾后买卡或结束任务。
 
-        其他失败只写日志，下一局入场在备战发现安全箱为空时再挑一次。
+        读取失败只写日志，并把张数置为未知，下一局入场前在备战再核对一次。
         """
-        if not self.config.is_keycard or self._card_in_safe:
+        if not self.config.is_keycard:
             return
         self.screenshot()
-        result = BagelPickKeycard(
-            self.ctx, self._keycard_room_name, self.config.keycard_template, from_prepare=False,
+        result = BagelCheckKeycard(
+            self.ctx, self.config.map_name, self._keycard_room_name, from_prepare=False,
             reserve=self.config.keycard_reserve,
         ).execute()
         self.screenshot()
         if result.success:
-            self._card_in_safe = True
+            self._card_stock = result.data if isinstance(result.data, int) else None
             self._buy_card_attempted = False
-        elif result.status in BagelPickKeycard.STOP_STATUSES:
+        elif result.status in BagelCheckKeycard.STOP_STATUSES:
+            self._card_stock = None
             self._cards_out = True
             self._warehouse_capacity = result.data
         else:
-            log.warning('贝果开房卡：结算仓库挑卡未完成（%s），下一局在备战再挑', result.status)
+            self._card_stock = None
+            log.warning('贝果开房卡：结算仓库核对库存未完成（%s），下一局在备战再核对', result.status)
 
     @node_from(from_name='零携带入场', status=STATUS_CARDS_OUT, ignore_status=False)
     @operation_node(name='门禁卡用完结束', screenshot_before_round=False)
@@ -642,8 +637,6 @@ class BagelApp(ZApplication):
         self._round_card_swiped = walker.card_swiped
         self._round_pickup_presses = walker.pickup_presses
         self._round_needs_organize = walker.needs_backpack_organize
-        if walker.card_swiped:
-            self._card_in_safe = False
         if walker.last_screenshot is not None:
             self.last_screenshot = walker.last_screenshot
             self.last_screenshot_time = walker.last_screenshot_time
@@ -687,7 +680,6 @@ class BagelApp(ZApplication):
         if not exited.success:
             return self.round_fail(f'{self.STATUS_KEYCARD_MISSING}；退出失败：{exited.status}', data=exited.data)
         stored = self._settle_warehouse()
-        self._card_in_safe = False
         if not stored.success:
             return self.round_fail(f'{self.STATUS_KEYCARD_MISSING}；入仓失败：{stored.status}', data=stored.data)
         returned = BagelReturn(self.ctx).execute()
@@ -695,7 +687,7 @@ class BagelApp(ZApplication):
         suffix = '' if returned.success else f'；返回入口失败：{returned.status}'
         return self.round_fail(
             f'{self.STATUS_KEYCARD_MISSING}（{detail}），已退出并把安全箱入仓，停止任务。'
-            f'请确认安全箱放的是目标房间的门禁卡{suffix}',
+            f'请确认仓库里有目标房间的门禁卡{suffix}',
         )
 
     @node_from(from_name='执行局内流程', status=BagelRouteWalker.STATUS_DONE)
@@ -741,8 +733,6 @@ class BagelApp(ZApplication):
                      and self.success_rounds + 1 >= self.config.max_success_rounds)
         result = self._settle_warehouse(finishing=finishing)
         if result.success:
-            # 结算会清空安全箱；万一没刷门就走完了路线，卡也随之入仓。
-            self._card_in_safe = False
             if result.status == BagelDeposit.STATUS_DONE:
                 self.success_rounds += 1
                 self.empty_rounds = 0
@@ -751,9 +741,9 @@ class BagelApp(ZApplication):
             elif result.status == BagelDeposit.STATUS_EMPTY:
                 self.empty_rounds += 1
                 self._stats.set_outcome(stats.OUTCOME_EMPTY)
-            # 本局之后要结束（达到成功上限或连续空箱上限）就不挑卡，免得把新卡留在安全箱。
+            # 本局之后要结束（达到成功上限或连续空箱上限）就不再核对库存。
             if not finishing and self.empty_rounds < 3:
-                self._pick_card_in_warehouse()
+                self._read_card_stock()
             log.info('贝果单局结算：第 %s 次入场，结果=%s；成功=%s，连续空箱=%s，出售累计=%s/%s',
                      self.attempts, result.status,
                      self.success_rounds, self.empty_rounds, self.rounds_since_sell, self.config.sell_interval)
@@ -861,38 +851,15 @@ class BagelApp(ZApplication):
             log.info('失败局有物入仓计入出售间隔，不补卖；满仓或残留允许提前出售并重试一次入仓。')
         else:
             log.info('清理仓库已关闭。失败局只入仓，不出售物品。')
-        if self._keep_card_after_defeat():
-            self.defeat_rounds += 1
-            log.info('贝果失败局结算：第 %s 次入场，%s，不入仓；累计失败结算=%s，不计成功',
-                     self.attempts, self.STATUS_CARD_KEPT, self.defeat_rounds)
-            return self.round_success(self.STATUS_CARD_KEPT)
         result = self._settle_warehouse()
         if result.success:
-            self._card_in_safe = False
             if self._defeat_limit_subject() is None:
-                self._pick_card_in_warehouse()
+                self._read_card_stock()
             self.defeat_rounds += 1
             log.info('贝果失败局结算：第 %s 次入场，结果=%s；累计失败结算=%s，不计成功；出售累计=%s/%s',
                      self.attempts, result.status, self.defeat_rounds,
                      self.rounds_since_sell, self.config.sell_interval)
         return self._finish_failed_round(result, '入仓或清理')
-
-    def _keep_card_after_defeat(self) -> bool:
-        """开房卡失败局：没刷门、安全箱只占 1 格（就是带进来的卡）、且不会因此停止时，卡留在安全箱。
-
-        任务要停止时不留卡，随入仓存回仓库。安全箱读不清时也按入仓处理。
-        """
-        if not self.config.is_keycard or not self._card_in_safe or self._round_card_swiped:
-            return False
-        if self._defeat_limit_subject() is not None:
-            log.info('贝果开房卡：失败次数已达上限，门禁卡随入仓存回仓库')
-            return False
-        self.screenshot()
-        occupied = safe_occupied_indices(self.last_screenshot)
-        if occupied is None or len(occupied) != 1:
-            log.info('贝果开房卡：失败局安全箱占用 %s，不只有门禁卡，全部入仓', occupied)
-            return False
-        return True
 
     def _defeat_limit_subject(self) -> str | None:
         """全局或本局路线的连续失败达到上限时返回说明，否则返回 None。"""

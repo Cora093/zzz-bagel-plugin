@@ -123,11 +123,6 @@ class BagelConfig(ApplicationConfig):
         value = self.get('keycard_room', '')
         return value if type(value) is str else ''
 
-    @property
-    def keycard_template(self) -> str:
-        """目标房间门禁卡的图标模板 id。"""
-        return f'keycard_{self.keycard_room}'
-
     @keycard_room.setter
     def keycard_room(self, value: str) -> None:
         """保存目标房间；是否已登记由启动检查对照房间清单确认。"""
@@ -137,7 +132,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def keycard_reserve(self) -> int:
-        """开房卡保留张数：挑卡前清点仓库，本房间的卡不多于这个数就不再挑、结束任务；0 表示用到没卡为止。"""
+        """开房卡保留张数：卡包里本房间的卡不多于这个数就不再入场、结束任务；0 表示用到没卡为止。"""
         value = self.get('keycard_reserve', 0)
         return value if type(value) is int and 0 <= value <= 999 else 0
 

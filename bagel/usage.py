@@ -222,10 +222,12 @@ def log_start(config: BagelConfig, room_name: str | None = None) -> None:
             log.info('自动购买房卡：开启，缺卡时自动前往常驻商店购买 %s 张（上限 30 张）。', config.buy_keycard_count)
         else:
             log.info('仓库没有该房间的卡（不自动购买）或刷卡处显示没有该卡时任务结束。')
+        log.info(
+            '开房卡不再把卡放进安全箱：卡留在仓库，局内直接刷。入场前和每局结算后读邦邦卡包里该房间的卡张数（含仓库与安全箱）。'
+        )
         if config.keycard_reserve > 0:
             log.info(
-                '保留张数：%s。每次挑卡前翻完仓库全部页，按图标数该房间的卡（不点开、不含安全箱），'
-                '不多于 %s 张就不再挑卡，任务结束。',
+                '保留张数：%s。卡包里该房间的卡不多于 %s 张就不再入场，任务结束（开启自动购买时先去买）。',
                 config.keycard_reserve, config.keycard_reserve,
             )
     else:
@@ -282,7 +284,7 @@ def log_start(config: BagelConfig, room_name: str | None = None) -> None:
         '后续各局正常返回主页面时，不重复传送。'
     )
     if config.is_keycard:
-        log.info('开房卡模式首次入场时先清空全部携带，再从仓库挑卡；之后的入场携带不符时停止。随后核对零投资。')
+        log.info('开房卡模式与跑刀一样要求零携带：首次入场先清空全部携带，之后的入场携带不符时停止。随后核对零投资。')
     elif config.difficulty == DIFFICULTY_HAZARD:
         log.info('%s随后核对零携带和零投资。', LOADOUT_HINT)
     else:
