@@ -82,12 +82,12 @@ def test_swaps_first_then_fills_from_back() -> None:
     assert steps == [(ACTION_SWAP, 3, 0), (ACTION_FILL, 5, 1), (ACTION_FILL, 0, 2)]
 
 
-def test_is_low_priority_by_quality_ceiling() -> None:
-    """低优先级只拦该类型品质不高于上限的；未知品质和名单外类型不拦。"""
-    blacklist = {ITEM_TYPE_MATERIAL: 'A'}
-    assert is_low_priority(slot(0, 'A'), blacklist)
+def test_is_low_priority_by_chosen_qualities() -> None:
+    """低优先级只拦该类型选中的品质，可以不连续；未知品质和名单外类型不拦。"""
+    blacklist = {ITEM_TYPE_MATERIAL: ('C', 'S')}
+    assert is_low_priority(slot(0, 'S'), blacklist)
     assert is_low_priority(slot(0, 'C'), blacklist)
-    assert not is_low_priority(slot(0, 'S'), blacklist)
+    assert not is_low_priority(slot(0, 'A'), blacklist)
     assert not is_low_priority(slot(0, '?'), blacklist)
     assert not is_low_priority(slot(0, 'C', item_type='装备'), blacklist)
 

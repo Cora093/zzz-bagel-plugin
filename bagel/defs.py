@@ -78,13 +78,21 @@ DEFAULT_CLEAN_FILTER_GROUPS: tuple[tuple[str, ...], ...] = tuple(
     for types, qualities in DEFAULT_CLEAN_STEPS
 )
 
-# 低优先级物品：类型 -> 品质上限，该类型品质不高于上限的物品不拖进安全箱，搜完随「全部拾取」进背包。
+# 低优先级物品：类型 -> 选中的品质，该类型选中品质的物品中途不拖进安全箱，搜完随「全部拾取」进背包。
 # 名称与物品识别的类型角标一致；金币本来就不入箱，「其他」未认出角标、本来就不拖。
 # 特殊奖励（菲林、零号业绩）不可选，始终按原优先级入箱。
+LOW_PRIORITY_BLUEPRINT: str = '蓝图'
+"""蓝图优先开启时，这一类不参与低优先级物品。"""
 LOW_PRIORITY_TYPES: tuple[str, ...] = (
-    '贵重物品', '战术棱镜', '装备', '战术道具', '门禁卡', '材料', '蓝图',
+    '贵重物品', '战术棱镜', '装备', '战术道具', '门禁卡', '材料', LOW_PRIORITY_BLUEPRINT,
 )
 LOW_PRIORITY_QUALITIES: tuple[str, ...] = ('C', 'B', 'A', 'S', 'Z')
+DEFAULT_LOW_PRIORITY_ITEMS: dict[str, tuple[str, ...]] = {
+    '装备': ('C', 'B', 'A'),
+    '战术道具': ('C', 'B', 'A'),
+    '材料': ('C', 'B', 'A'),
+}
+"""低优先级物品的默认方案：A 及以下的装备、战术道具和材料。首次切到自定义时也从这里开始。"""
 
 # 低出货跳过：路线点类型 -> 出货格数上限，不超过上限就直接关面板，不搬运也不全部拾取。
 LOW_YIELD_SKIP_MAX: dict[str, int] = {
@@ -99,7 +107,7 @@ LOW_YIELD_FIRST_ITEM_SKIP: dict[str, tuple[int, str, str]] = {
 # 按第 1 格判断时，从数清格数起最多等这么久让第 1 格确认；超时就放弃这条规则照常搜查。
 LOW_YIELD_FIRST_ITEM_WAIT_SECONDS: float = 3.0
 
-# 运行模式：跑刀零携带进雅努斯幻境；开房卡带 1 张门禁卡进城郊幻境高危，只搜一个房间。
+# 运行模式：跑刀零携带进雅努斯幻境；开房卡零携带进城郊幻境高危，刷仓库里的门禁卡，只搜一个房间。
 MODE_RUN: str = 'run'
 MODE_KEYCARD: str = 'keycard'
 MODES: tuple[str, ...] = (MODE_RUN, MODE_KEYCARD)
