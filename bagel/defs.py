@@ -63,7 +63,10 @@ SAFE_UNLOCK_HITS: int = 4
 # 仓库清理：default 按下面的两步出售；custom 按 clean_steps 顺序出售。
 CLEAN_MODE_DEFAULT: str = 'default'
 CLEAN_MODE_CUSTOM: str = 'custom'
-CLEAN_TYPES: tuple[str, ...] = ('贵重物品', '战术棱镜', '其他', '装备', '战术道具', '门禁卡')
+# 类型名与游戏仓库「快速选择」的类型筛选一致；顺序与 LOW_PRIORITY_TYPES 的同名类型对齐。
+CLEAN_TYPES: tuple[str, ...] = ('贵重物品', '战术棱镜', '装备', '战术道具', '门禁卡', '其他')
+CLEAN_TYPE_NOTES: dict[str, str] = {'其他': '材料、蓝图等'}
+"""设置页在类型名旁补充的说明。「其他」的完整内容尚未实机确认，已知含材料和蓝图。"""
 CLEAN_QUALITIES: tuple[str, ...] = ('C', 'B', 'A', 'S', 'Z')
 # 每步分别保存类型和品质，不能合并成一组，否则会卖掉 S 品质其他物品。
 DEFAULT_CLEAN_STEPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
@@ -75,12 +78,13 @@ DEFAULT_CLEAN_FILTER_GROUPS: tuple[tuple[str, ...], ...] = tuple(
     for types, qualities in DEFAULT_CLEAN_STEPS
 )
 
-# 入箱黑名单：类型 -> 品质上限，该类型品质不高于上限的物品不拖进安全箱，搜完随「全部拾取」进背包。
+# 低优先级物品：类型 -> 品质上限，该类型品质不高于上限的物品不拖进安全箱，搜完随「全部拾取」进背包。
 # 名称与物品识别的类型角标一致；金币本来就不入箱，「其他」未认出角标、本来就不拖。
-STORE_BLACKLIST_TYPES: tuple[str, ...] = (
-    '材料', '战术道具', '装备', '战术棱镜', '门禁卡', '蓝图', '贵重物品', '特殊奖励',
+# 特殊奖励（菲林、零号业绩）不可选，始终按原优先级入箱。
+LOW_PRIORITY_TYPES: tuple[str, ...] = (
+    '贵重物品', '战术棱镜', '装备', '战术道具', '门禁卡', '材料', '蓝图',
 )
-STORE_BLACKLIST_QUALITIES: tuple[str, ...] = ('C', 'B', 'A', 'S', 'Z')
+LOW_PRIORITY_QUALITIES: tuple[str, ...] = ('C', 'B', 'A', 'S', 'Z')
 
 # 低出货跳过：路线点类型 -> 出货格数上限，不超过上限就直接关面板，不搬运也不全部拾取。
 LOW_YIELD_SKIP_MAX: dict[str, int] = {

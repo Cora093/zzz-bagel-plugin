@@ -1,34 +1,53 @@
-"""贝果设置页的计数输入、方案切换、品质阶梯与范围标签组件。"""
+"""贝果设置页的计数输入、方案切换、品质阶梯、范围标签，以及选择卡、折叠头、胶囊和提示条。"""
 
 from __future__ import annotations
 
 from one_dragon_qt.widgets.adapter_init_mixin import AdapterInitMixin
 from PySide6 import QtCore
 from PySide6.QtCore import (
+    QRectF,
     Qt,
     Signal,
 )
-from PySide6.QtGui import QFont, QWheelEvent
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QResizeEvent,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
     QSizePolicy,
+    QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
+    CardWidget,
     FlowLayout,
+    FluentIcon,
+    FluentIconBase,
     FluentStyleSheet,
+    IconWidget,
     IndicatorPosition,
+    InfoBarIcon,
+    RadioButton,
     SegmentedWidget,
     SpinBox,
+    StrongBodyLabel,
     SwitchButton,
+    TransparentPushButton,
     isDarkTheme,
     qconfig,
     setCustomStyleSheet,
     setFont,
+    themeColor,
 )
 
 from ..config import (
@@ -113,8 +132,9 @@ class AutoSaleSwitch(SwitchButton, AdapterInitMixin):
         """沿用 Fluent 开关和适配器。"""
         SwitchButton.__init__(self, parent, indicatorPos=IndicatorPosition.RIGHT)
         AdapterInitMixin.__init__(self)
-        self.setOnText('已开启')
-        self.setOffText('已关闭')
+        # 只留开关本体：开或关看滑块位置，所在行的标题已说明含义。
+        self.setOnText('')
+        self.setOffText('')
         self.setAccessibleName('自动出售')
         self.checkedChanged.connect(self._save_value)
 
@@ -141,8 +161,8 @@ class SettingSwitch(SwitchButton, AdapterInitMixin):
         """沿用 Fluent 开关和适配器。"""
         SwitchButton.__init__(self, parent, indicatorPos=IndicatorPosition.RIGHT)
         AdapterInitMixin.__init__(self)
-        self.setOnText('已开启')
-        self.setOffText('已关闭')
+        self.setOnText('')
+        self.setOffText('')
         self.setAccessibleName(name)
         self.checkedChanged.connect(self._save_value)
 
@@ -203,7 +223,7 @@ class ChoiceSegment(SegmentedWidget):
 
 
 class SchemeSelector(SegmentedWidget, AdapterInitMixin):
-    """「默认 / 自定义」两项切换，用于中途不入箱和出售范围。切换不清空自定义内容。"""
+    """「默认 / 自定义」两项切换，用于低优先级物品和出售范围。切换不清空自定义内容。"""
 
     state_changed = Signal(bool)
     """用户切换时传 True，加载已保存的方案时传 False。"""
@@ -254,19 +274,29 @@ class QualityLadder(QWidget):
     )
     """未选中按钮的配色：亮色、暗色主题各一组，依次为文字、底色和边框。"""
 
-    def __init__(self, name: str, parent: QWidget) -> None:
+    def __init__(self, name: str, parent: QWidget, note: str = '') -> None:
         """
         Args:
             name: 物品类型，显示在左侧。
+            note: 类型名下方的小字说明，例如「其他」包含哪些物品；空串表示没有。
         """
         super().__init__(parent)
         self.setFixedWidth(self.WIDTH)
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 2, 0, 2)
         row.setSpacing(10)
+        names = QVBoxLayout()
+        names.setContentsMargins(0, 0, 0, 0)
+        names.setSpacing(0)
         label = BodyLabel(name, self)
         label.setFixedWidth(72)
-        row.addWidget(label)
+        names.addWidget(label)
+        if note:
+            caption = CaptionLabel(note, self)
+            caption.setFixedWidth(72)
+            caption.setToolTip(f'{name}：{note}')
+            names.addWidget(caption)
+        row.addLayout(names)
         buttons = QHBoxLayout()
         buttons.setSpacing(3)
         self._buttons: dict[str, QPushButton] = {}
@@ -378,3 +408,227 @@ def tag_row(values: tuple[str, ...], parent: QWidget) -> QWidget:
     for value in values:
         flow.addWidget(value_tag(value, widget))
     return widget
+
+
+_PILL_COLORS: dict[str, tuple[tuple[str, str], tuple[str, str]]] = {
+    'ok': (('#0f7b3f', '#dff6dd'), ('#8fd6a8', '#23382a')),
+    'warn': (('#795200', '#fff3d6'), ('#ffda82', '#473a20')),
+    'neutral': (('#5f6368', 'rgba(0, 0, 0, 0.05)'), ('#a8abb0', 'rgba(255, 255, 255, 0.08)')),
+}
+"""胶囊配色：亮色、暗色主题各一组，依次为文字和底色。"""
+
+
+class StatePill(QLabel):
+    """圆角胶囊：「默认 / 已修改」状态，或选择卡上的适用范围。"""
+
+    def __init__(self, parent: QWidget, dot: bool = True) -> None:
+        """
+        Args:
+            dot: 文字前是否带状态圆点；适用范围标签不带。
+        """
+        super().__init__(parent)
+        self._dot: bool = dot
+        self.setObjectName('statePill')
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        # 先登记到主题样式管理，下面的自定义样式才会生效并随主题切换。
+        FluentStyleSheet.LABEL.apply(self)
+        setFont(self, 12)
+
+    def set_state(self, text: str, kind: str) -> None:
+        """设置文字和配色；``kind`` 取 ok、warn 或 neutral。"""
+        self.setText(f'● {text}' if self._dot else text)
+        setCustomStyleSheet(
+            self,
+            *(
+                f'QLabel#statePill {{ color: {color}; background: {background}; '
+                f'border-radius: 10px; padding: 2px 10px; }}'
+                for color, background in _PILL_COLORS[kind]
+            ),
+        )
+
+
+class ElidedCaption(CaptionLabel):
+    """单行说明：放不下时末尾省略，悬停显示全文。不按文字撑宽所在的行。"""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._full_text: str = ''
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(40)
+
+    def set_full_text(self, text: str) -> None:
+        """设置全文，按当前宽度显示。"""
+        self._full_text = text
+        self.setToolTip(text)
+        self._elide()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        """宽度变了重新省略。"""
+        super().resizeEvent(event)
+        self._elide()
+
+    def _elide(self) -> None:
+        self.setText(self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, self.width()))
+
+
+class ModeChoiceCard(CardWidget):
+    """运行模式的选择卡：图标、名称、单选圈、简介和适用范围标签。选中时描主题色边框。"""
+
+    def __init__(self, key: str, icon: FluentIconBase, title: str, parent: QWidget) -> None:
+        """
+        Args:
+            key: 模式取值，点击后由页面读取。
+            icon: 卡片左上角图标。
+            title: 模式名称。
+        """
+        super().__init__(parent)
+        self.key: str = key
+        self._selected: bool = False
+        self.setBorderRadius(8)
+        self.setMinimumHeight(104)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(f'运行模式-{title}')
+        icon_widget = IconWidget(icon, self)
+        icon_widget.setFixedSize(18, 18)
+        self._radio: RadioButton = RadioButton(self)
+        # 单选圈只显示状态，点击由整张卡片处理。
+        self._radio.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._radio.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._desc: CaptionLabel = CaptionLabel(self)
+        self._desc.setWordWrap(True)
+        self._tags: QHBoxLayout = QHBoxLayout()
+        self._tags.setSpacing(6)
+        self._tags.addStretch(1)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(icon_widget)
+        top.addWidget(StrongBodyLabel(title, self))
+        top.addStretch(1)
+        top.addWidget(self._radio)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 12, 12, 14)
+        layout.setSpacing(6)
+        layout.addLayout(top)
+        layout.addWidget(self._desc)
+        layout.addStretch(1)
+        layout.addLayout(self._tags)
+
+    def set_content(self, desc: str, tags: tuple[str, ...]) -> None:
+        """设置简介和适用范围标签。"""
+        self._desc.setText(desc)
+        while self._tags.count() > 1:
+            item = self._tags.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        for index, text in enumerate(tags):
+            pill = StatePill(self, dot=False)
+            pill.set_state(text, 'neutral')
+            self._tags.insertWidget(index, pill)
+
+    def set_selected(self, selected: bool) -> None:
+        """切换选中状态，不发出信号。"""
+        self._selected = selected
+        self._radio.setChecked(selected)
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        """在卡片底色之上，给选中的卡片描主题色边框。"""
+        super().paintEvent(event)
+        if not self._selected:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(themeColor(), 1.5))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75), 8, 8)
+
+
+class CollapseHeader(CardWidget):
+    """可折叠分组的开关行：图标、标题、一行摘要、状态胶囊和箭头。"""
+
+    toggled = Signal(bool)
+    """用户点击后发出，参数为展开后的状态。"""
+
+    def __init__(self, icon: FluentIconBase, title: str, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._expanded: bool = False
+        self.setFixedHeight(54)
+        self.setBorderRadius(6)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        icon_widget = IconWidget(icon, self)
+        icon_widget.setFixedSize(16, 16)
+        self.summary: ElidedCaption = ElidedCaption(self)
+        self.pill: StatePill = StatePill(self)
+        self._chevron: IconWidget = IconWidget(FluentIcon.CHEVRON_RIGHT_MED, self)
+        self._chevron.setFixedSize(12, 12)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(16, 0, 18, 0)
+        layout.setSpacing(12)
+        layout.addWidget(icon_widget)
+        layout.addWidget(BodyLabel(title, self))
+        layout.addWidget(self.summary, 1)
+        layout.addWidget(self.pill)
+        layout.addWidget(self._chevron)
+        self.clicked.connect(self._on_clicked)
+
+    def add_action(self, widget: QWidget) -> None:
+        """在状态胶囊左侧放一个操作控件；点控件本身不会折叠或展开。"""
+        layout = self.layout()
+        layout.insertWidget(layout.indexOf(self.pill), widget)
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        """切换箭头方向，不发出信号。"""
+        self._expanded = expanded
+        self._chevron.setIcon(FluentIcon.CHEVRON_DOWN_MED if expanded else FluentIcon.CHEVRON_RIGHT_MED)
+
+    def _on_clicked(self) -> None:
+        self.set_expanded(not self._expanded)
+        self.toggled.emit(self._expanded)
+
+
+_NOTICE_COLORS: dict[str, tuple[tuple[str, str], tuple[str, str]]] = {
+    'warn': (('#fff7e0', '#e6cf96'), ('#3b3220', '#6b5a33')),
+}
+"""提示条配色：亮色、暗色主题各一组，依次为底色和边框。"""
+
+
+class NoticeStrip(QWidget):
+    """浅色提示条：图标、一句提示，右侧可带一个操作链接。"""
+
+    action_clicked = Signal()
+
+    def __init__(self, text: str, action: str, parent: QWidget, kind: str = 'warn') -> None:
+        """
+        Args:
+            text: 提示文字。
+            action: 右侧操作的文字；空串表示没有操作。
+            kind: 配色，取 ``_NOTICE_COLORS`` 的键。
+        """
+        super().__init__(parent)
+        self._kind: str = kind
+        icon = IconWidget(InfoBarIcon.WARNING, self)
+        icon.setFixedSize(16, 16)
+        label = BodyLabel(text, self)
+        label.setWordWrap(True)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 6, 8, 6)
+        layout.setSpacing(10)
+        layout.addWidget(icon)
+        layout.addWidget(label, 1)
+        if action:
+            button = TransparentPushButton(action, self)
+            button.clicked.connect(self.action_clicked)
+            layout.addWidget(button)
+        self.setMinimumHeight(44)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        """画圆角底色和细边框，随主题切换。"""
+        background, border = _NOTICE_COLORS[self._kind][isDarkTheme()]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(border), 1))
+        painter.setBrush(QColor(background))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)

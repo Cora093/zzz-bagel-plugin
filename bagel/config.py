@@ -21,6 +21,8 @@ from .defs import (
     DIFFICULTY_NORMAL,
     KEYCARD_DIFFICULTY,
     KEYCARD_KEEP_TYPES,
+    LOW_PRIORITY_QUALITIES,
+    LOW_PRIORITY_TYPES,
     MAP_JANUS,
     MAP_OUTSKIRTS,
     MAPS,
@@ -28,15 +30,13 @@ from .defs import (
     MODE_KEYCARD,
     MODE_RUN,
     MODES,
-    STORE_BLACKLIST_QUALITIES,
-    STORE_BLACKLIST_TYPES,
 )
 
 STRATEGY_DEFAULTS: dict[str, object] = {
     'max_consecutive_failures': 5,
     'blueprint_priority': True,
-    'store_blacklist': {},
-    'store_blacklist_mode': CLEAN_MODE_DEFAULT,
+    'low_priority_items': {},
+    'low_priority_mode': CLEAN_MODE_DEFAULT,
     'skip_low_yield': False,
     'auto_clean_warehouse': True,
     'sell_interval': 5,
@@ -226,41 +226,41 @@ class BagelConfig(ApplicationConfig):
         self.update('blueprint_priority', value)
 
     @property
-    def store_blacklist(self) -> dict[str, str]:
-        """入箱黑名单：类型 -> 品质上限；缺项为空，即全部按优先级入箱。"""
-        value = self.get('store_blacklist', {})
+    def low_priority_items(self) -> dict[str, str]:
+        """低优先级物品：类型 -> 品质上限；缺项为空，即全部按优先级入箱。"""
+        value = self.get('low_priority_items', {})
         return dict(value) if type(value) is dict else value
 
-    @store_blacklist.setter
-    def store_blacklist(self, value: dict[str, str]) -> None:
-        """保存入箱黑名单；只接受已知类型和品质。"""
-        _check_store_blacklist(value)
-        self.update('store_blacklist', dict(value))
+    @low_priority_items.setter
+    def low_priority_items(self, value: dict[str, str]) -> None:
+        """保存低优先级物品；只接受已知类型和品质。"""
+        _check_low_priority_items(value)
+        self.update('low_priority_items', dict(value))
 
     @property
-    def store_blacklist_mode(self) -> str:
-        """中途不入箱方案：default 不限制，custom 按 ``store_blacklist``。
+    def low_priority_mode(self) -> str:
+        """低优先级物品方案：default 不限制，custom 按 ``low_priority_items``。
 
         取值与出售方案相同。旧配置缺这一项时，名单非空按 custom，已设的名单继续生效；
         切回 default 不清空名单，再切回 custom 时恢复。
         """
-        value = self.get('store_blacklist_mode', None)
+        value = self.get('low_priority_mode', None)
         if value is None:
-            stored = self.get('store_blacklist', {})
+            stored = self.get('low_priority_items', {})
             return CLEAN_MODE_CUSTOM if type(stored) is dict and stored else CLEAN_MODE_DEFAULT
         return value
 
-    @store_blacklist_mode.setter
-    def store_blacklist_mode(self, value: str) -> None:
+    @low_priority_mode.setter
+    def low_priority_mode(self, value: str) -> None:
         """只接受默认或自定义。"""
         if value not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
-            raise ValueError('store_blacklist_mode 只能是 default 或 custom')
-        self.update('store_blacklist_mode', value)
+            raise ValueError('low_priority_mode 只能是 default 或 custom')
+        self.update('low_priority_mode', value)
 
     @property
-    def active_store_blacklist(self) -> dict[str, str]:
-        """运行时实际使用的中途不入箱范围：默认方案为空，自定义方案为 ``store_blacklist``。"""
-        return self.store_blacklist if self.store_blacklist_mode == CLEAN_MODE_CUSTOM else {}
+    def active_low_priority_items(self) -> dict[str, str]:
+        """运行时实际使用的低优先级物品范围：默认方案为空，自定义方案为 ``low_priority_items``。"""
+        return self.low_priority_items if self.low_priority_mode == CLEAN_MODE_CUSTOM else {}
 
     @property
     def skip_low_yield(self) -> bool:
@@ -416,9 +416,9 @@ class BagelConfig(ApplicationConfig):
             raise ValueError('max_consecutive_failures 必须是 1 至 10 的整数')
         if type(self.blueprint_priority) is not bool:
             raise ValueError('blueprint_priority 必须是布尔值')
-        _check_store_blacklist(self.store_blacklist)
-        if self.store_blacklist_mode not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
-            raise ValueError('store_blacklist_mode 只能是 default 或 custom')
+        _check_low_priority_items(self.low_priority_items)
+        if self.low_priority_mode not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
+            raise ValueError('low_priority_mode 只能是 default 或 custom')
         if type(self.skip_low_yield) is not bool:
             raise ValueError('skip_low_yield 必须是布尔值')
         if type(self.auto_clean_warehouse) is not bool:
@@ -470,12 +470,12 @@ class BagelCleanMode(Enum):
     CUSTOM = ConfigItem('自定义', CLEAN_MODE_CUSTOM, '按每种类型点选的品质出售')
 
 
-def _check_store_blacklist(value: object) -> None:
-    """中途不入箱配置必须是「已知类型 -> 已知品质」的对象。"""
+def _check_low_priority_items(value: object) -> None:
+    """低优先级物品配置必须是「已知类型 -> 已知品质」的对象。"""
     if type(value) is not dict:
-        raise ValueError('store_blacklist 必须是对象')
+        raise ValueError('low_priority_items 必须是对象')
     for item_type, quality in value.items():
-        if item_type not in STORE_BLACKLIST_TYPES:
-            raise ValueError(f'中途不入箱类型不在可选范围：{item_type}')
-        if quality not in STORE_BLACKLIST_QUALITIES:
-            raise ValueError(f'中途不入箱品质不在可选范围：{quality}')
+        if item_type not in LOW_PRIORITY_TYPES:
+            raise ValueError(f'低优先级物品类型不在可选范围：{item_type}')
+        if quality not in LOW_PRIORITY_QUALITIES:
+            raise ValueError(f'低优先级物品品质不在可选范围：{quality}')

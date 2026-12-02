@@ -522,7 +522,7 @@ class BagelRouteWalker(BagelOperation):
         turn_memory: TurnRatioMemory | None = None,
         organize_backpack: bool = False,
         map_layers: list[MapLocator] | None = None,
-        store_blacklist: Mapping[str, str] | None = None,
+        low_priority: Mapping[str, str] | None = None,
         skip_low_yield: bool = False,
     ) -> None:
         """加载出生点清单并准备定位。
@@ -541,7 +541,7 @@ class BagelRouteWalker(BagelOperation):
                 正式应用传入 True，路线试跑默认 False。
             map_layers: 调用方已加载的只读地图层，多局共用；None 表示本执行器自己加载。
                 每层约 6 MiB，23 层合计约 135 MiB，逐局加载会让内存随局数上涨。
-            store_blacklist: 入箱黑名单（类型 -> 品质上限），开箱入箱与整理背包共用。
+            low_priority: 低优先级物品（类型 -> 品质上限），开箱入箱与整理背包共用。
             skip_low_yield: 是否按 `LOW_YIELD_SKIP_MAX` 跳过低出货容器；路线试跑默认关闭。
 
         Raises:
@@ -581,7 +581,7 @@ class BagelRouteWalker(BagelOperation):
         self.spawn_streak: int = 0
         """连续得出相同出生点结论的新截图次数。"""
         self.blueprint_priority: bool = blueprint_priority
-        self.store_blacklist: Mapping[str, str] = store_blacklist or {}
+        self.low_priority: Mapping[str, str] = low_priority or {}
         self.skip_low_yield: bool = skip_low_yield
         self.locator: MultiMapLocator = MultiMapLocator(
             load_map_locators() if map_layers is None else map_layers,
@@ -667,7 +667,7 @@ class BagelRouteWalker(BagelOperation):
         self.organize_backpack: bool = organize_backpack
         """是否允许在容器的搜查面板内就地整理背包。"""
         self.organized_at_presses: int = 0
-        """上次无黑名单完整整理背包时的 ``pickup_presses``；后续若再拾取，退出前仍会兜底整理。"""
+        """上次不带低优先级限制完整整理背包时的 ``pickup_presses``；后续若再拾取，退出前仍会兜底整理。"""
         self.organized_at_ground_presses: int = 0
         """上次成功整理背包时的 ``ground_pickup_presses``。"""
         self._last_result_centers: tuple[Point, ...] = ()
@@ -1952,11 +1952,11 @@ class BagelRouteWalker(BagelOperation):
     @node_from(from_name='现场交互', status='面板已打开')
     @operation_node(name='收集入箱')
     def collect(self) -> OperationRoundResult:
-        """逐件装入安全箱；最后一个容器放开入箱黑名单，按优先级填满安全箱。"""
-        blacklist = None if self._is_last_container() else self.store_blacklist
+        """逐件装入安全箱；最后一个容器放开低优先级物品，按优先级填满安全箱。"""
+        low_priority = None if self._is_last_container() else self.low_priority
         op = BagelStoreSafe(
             self.ctx, blueprint_priority=self.blueprint_priority, ledger=self.ledger,
-            store_blacklist=blacklist, low_yield_max=self._low_yield_max(),
+            low_priority=low_priority, low_yield_max=self._low_yield_max(),
             low_yield_first_item=self._low_yield_first_item(),
         )
         result = op.execute()
@@ -2019,8 +2019,8 @@ class BagelRouteWalker(BagelOperation):
     def organize_in_panel(self) -> OperationRoundResult:
         """在当前搜查面板左栏整理背包，省去关面板再按 B。
 
-        两种情况整理：最后一个容器内有未整理的拾取（不套入箱黑名单，把空位填满）；
-        或中途容器上次整理后又在地面拾取过（仍套入箱黑名单，给后续高价值物品留空位）。
+        两种情况整理：最后一个容器内有未整理的拾取（不套低优先级物品，把空位填满）；
+        或中途容器上次整理后又在地面拾取过（仍套低优先级物品，给后续高价值物品留空位）。
         """
         if not self.organize_backpack:
             return self.round_success('无需容器内整理')
@@ -2030,14 +2030,14 @@ class BagelRouteWalker(BagelOperation):
                 return self.round_success('无需容器内整理')
         elif not self.has_unorganized_ground_pickup:
             return self.round_success('无需容器内整理')
-        blacklist = None if is_last else self.store_blacklist
+        low_priority = None if is_last else self.low_priority
         op = BagelOrganizeBackpack(
             self.ctx,
             blueprint_priority=self.blueprint_priority,
             ledger=self.ledger,
             in_search_panel=True,
             pickup_at=self._last_pick_all_at,
-            store_blacklist=blacklist,
+            low_priority=low_priority,
         )
         result = op.execute()
         self._adopt_screenshot(op)
@@ -2045,9 +2045,9 @@ class BagelRouteWalker(BagelOperation):
             return self.round_fail(self.STATUS_DEFEATED)
         if result.success:
             self.organized_at_ground_presses = self.ground_pickup_presses
-            # 带黑名单的中途整理会把名单内物品留在背包，不清平 organized_at_presses，
-            # 让最后一个容器或退出前兜底仍能再做一次无黑名单整理、把空位填满。
-            if not blacklist:
+            # 带低优先级限制的中途整理会把这些物品留在背包，不清平 organized_at_presses，
+            # 让最后一个容器或退出前兜底仍能再做一次不带限制的整理、把空位填满。
+            if not low_priority:
                 self.organized_at_presses = self.pickup_presses
             return self.round_success('容器内背包整理完成')
         log.warning('贝果容器内整理背包未完成：%s；留待退出前处理', result.status)

@@ -143,16 +143,16 @@ def is_strictly_better(
     return left.priority(blueprint_priority) > right.priority(blueprint_priority)
 
 
-def store_blocked(mark: BagelSlotMark, blacklist: Mapping[str, str]) -> bool:
-    """是否在入箱黑名单里：该类型有品质上限，且品质不高于上限。
+def is_low_priority(mark: BagelSlotMark, low_priority: Mapping[str, str]) -> bool:
+    """是否属于低优先级物品：该类型有品质上限，且品质不高于上限。
 
     品质未知时不拦：认不出品质的可能是高品质物品，交给原有规则处理。
 
     Args:
         mark: 一格物品。
-        blacklist: 类型 -> 品质上限。
+        low_priority: 类型 -> 品质上限。
     """
-    ceiling = blacklist.get(mark.item_type)
+    ceiling = low_priority.get(mark.item_type)
     if ceiling is None or mark.quality == QUALITY_UNKNOWN:
         return False
     return mark.quality_rank <= QUALITY_RANK[ceiling]

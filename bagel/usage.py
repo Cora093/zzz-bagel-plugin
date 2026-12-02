@@ -12,7 +12,7 @@ from .defs import (
     CLEAN_QUALITIES,
     CLEAN_TYPES,
     DIFFICULTY_HAZARD,
-    STORE_BLACKLIST_TYPES,
+    LOW_PRIORITY_TYPES,
 )
 
 if TYPE_CHECKING:
@@ -43,7 +43,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ('选择角色', ROLE_HINT),
             (
                 '核对设置',
-                '设置只用于当前账号和应用组。切换后，请核对模式、地图、难度、次数、蓝图优先、中途不入箱、低出货跳过、自动出售和出售范围。',
+                '设置只用于当前账号和应用组。切换后，请核对模式、地图、难度、次数、蓝图优先、低优先级物品、低出货跳过、自动出售和出售范围。',
             ),
             (
                 '挑战难度',
@@ -93,7 +93,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ),
     ),
     (
-        '中途不入箱',
+        '低优先级物品',
         (
             ('默认不限制', '默认方案不限制，中途照常按优先级入箱。切换方案不清空自定义的上限。'),
             (
@@ -241,11 +241,11 @@ def log_start(config: BagelConfig, room_name: str | None = None) -> None:
         '蓝图优先：%s。仅影响局内入箱，仓库出售按当前方案执行。',
         '开启' if config.blueprint_priority else '关闭',
     )
-    blacklist = config.active_store_blacklist
-    if blacklist:
+    low_priority = config.active_low_priority_items
+    if low_priority:
         log.info(
-            '中途不入箱：%s。中途不拖进安全箱，搜完随「全部拾取」进背包；最后一个容器及退出前按优先级填满安全箱。',
-            '；'.join(f'{name} {blacklist[name]} 及以下' for name in STORE_BLACKLIST_TYPES if name in blacklist),
+            '低优先级物品：%s。中途不拖进安全箱，搜完随「全部拾取」进背包；最后一个容器及退出前按优先级填满安全箱。',
+            '；'.join(f'{name} {low_priority[name]} 及以下' for name in LOW_PRIORITY_TYPES if name in low_priority),
         )
     if config.skip_low_yield:
         log.info('低出货跳过：开启。机械保险箱不超过 3 格、公文包不超过 1 格或 2 格且第 1 格为紫色材料时直接关闭。')

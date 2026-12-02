@@ -35,9 +35,9 @@ from ..vision.item_vision import (
     choose_stack_action,
     find_stack_target,
     inspect_occupied,
+    is_low_priority,
     plan_store_moves,
     stack_icon_unchanged,
-    store_blocked,
 )
 from ..vision.quantity import read_quantity
 from ..vision.slots import (
@@ -123,7 +123,7 @@ class BagelOrganizeBackpack(BagelOperation):
         ledger: BagelSafeLedger | None = None,
         in_search_panel: bool = False,
         pickup_at: float | None = None,
-        store_blacklist: Mapping[str, str] | None = None,
+        low_priority: Mapping[str, str] | None = None,
     ) -> None:
         """
         Args:
@@ -133,11 +133,11 @@ class BagelOrganizeBackpack(BagelOperation):
             in_search_panel: 是否直接在已打开的容器搜查面板左栏整理；为 True 时不按 B 打开，
                 也不按 esc 关闭面板，由调用方继续关闭搜查面板。
             pickup_at: 若刚在搜查面板执行过「全部拾取」，传入点按时刻（monotonic），用于空包复核。
-            store_blacklist: 入箱黑名单（类型 -> 品质上限），与开箱入箱同一份；名单内的背包物品不换入。
+            low_priority: 低优先级物品（类型 -> 品质上限），与开箱入箱同一份；名单内的背包物品不换入。
         """
         super().__init__(ctx, op_name='贝果-整理背包', timeout_seconds=60)
         self.blueprint_priority: bool = blueprint_priority
-        self.store_blacklist: Mapping[str, str] = store_blacklist or {}
+        self.low_priority: Mapping[str, str] = low_priority or {}
         self.ledger: BagelSafeLedger | None = ledger
         self.in_search_panel: bool = in_search_panel
         self._pickup_at: float | None = pickup_at
@@ -560,15 +560,15 @@ class BagelOrganizeBackpack(BagelOperation):
         return False
 
     def _backpack_marks(self) -> list[BagelSlotMark]:
-        """已定位的背包格里有物品、品质认得出、不在入箱黑名单、且没被跳过的格子。"""
+        """已定位的背包格里有物品、品质认得出、不属于低优先级物品、且没被跳过的格子。"""
         marks: list[BagelSlotMark] = []
         for mark in inspect_occupied(self.last_screenshot, self._centers):
             if mark.index in self._skipped:
                 continue
-            if mark.quality == QUALITY_UNKNOWN or store_blocked(mark, self.store_blacklist):
+            if mark.quality == QUALITY_UNKNOWN or is_low_priority(mark, self.low_priority):
                 if mark.index not in self._logged_excluded:
                     self._logged_excluded.add(mark.index)
-                    reason = '品质认不出' if mark.quality == QUALITY_UNKNOWN else f'{mark.quality} 品质在中途不入箱范围'
+                    reason = '品质认不出' if mark.quality == QUALITY_UNKNOWN else f'{mark.quality} 品质在低优先级物品范围'
                     log.info('贝果整理背包：背包格 %s %s（类型=%s），不拖', mark.index + 1, reason, mark.item_type)
                 continue
             marks.append(mark)
