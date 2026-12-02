@@ -20,7 +20,6 @@ from ..defs import (
 )
 from ..vision.screen import (
     complete_containers,
-    empty_capacity,
     entry_warning,
     parse_capacity_pair,
     read_area,
@@ -30,12 +29,12 @@ from ..vision.screen import (
     warehouse_sale_state,
     zero_containers,
 )
+from .check_keycard import BagelCheckKeycard
 from .clear_loadout import LOADOUT_CENTERS, BagelClearLoadout
 from .exit import BagelExit
 from .go_back import BagelReturn
 from .open_compendium import BagelOpenCompendium
 from .operation import BagelOperation, execute_foreign_operation
-from .pick_keycard import BagelPickKeycard
 from .settle import BagelSettleWarehouse
 from .store_carried import read_carried_backpack
 from .transfer import carried_slot_state
@@ -53,40 +52,43 @@ _ENTRY_DIALOG_TIMEOUT_SECONDS: float = 15
 class BagelEnter(BagelOperation):
     """从已知安全画面进入贝果，核实地图、难度、携带和零投资。
 
-    跑刀要求零携带；开房卡（``carry_card``）要求只在安全箱放 1 件物品，即门禁卡。
+    两种模式都要求零携带。3.4 起门禁卡留在仓库里局内即可使用，开房卡不再把卡放进安全箱；
+    ``check_card_stock`` 为真时，入场前从备战进仓库读邦邦卡包里目标房间的卡张数。
     """
 
-    STATUS_NEED_CARD: str = '需要挑选门禁卡'
+    STATUS_NEED_STOCK_CHECK: str = '需要核对房卡库存'
 
     def __init__(
         self, ctx: ZContext, *, allow_clear_loadout: bool = False,
         allow_world_recovery: bool = False, prepare_shortcut_entry: bool = False,
         recovery_auto_clean: bool = False,
         recovery_filter_groups: tuple[tuple[str, ...], ...] | None = None,
-        difficulty: str = DEFAULT_DIFFICULTY, map_name: str = MAP_JANUS, carry_card: bool = False,
-        card_room_name: str | None = None, card_template: str | None = None, card_reserve: int = 0,
+        difficulty: str = DEFAULT_DIFFICULTY, map_name: str = MAP_JANUS,
+        check_card_stock: bool = False, card_room_name: str | None = None, card_reserve: int = 0,
+        card_room_id: str | None = None,
     ) -> None:
         """正式应用首次入场允许清空并重建快捷手册入口；独立工具默认复用现有贝果页。
 
         Args:
             map_name: 进入的地图，雅努斯幻境或城郊幻境。
-            carry_card: 开房卡模式：安全箱必须正好有 1 件物品（门禁卡），背包与装备槽为空，
-                不自动清空战备。安全箱为空时从备战进仓库挑 1 张卡。
-            card_room_name: 开房卡房间显示名称，挑卡时与门禁卡浮窗标题比对。
-            card_template: 该房间门禁卡的图标模板，挑卡时给候选格排序。
-            card_reserve: 保留张数，挑卡前清点仓库，不多于这个数就不挑。
+            check_card_stock: 开房卡模式：入场前核对该房间门禁卡的持有张数；不核对时只做零携带。
+            card_room_name: 开房卡房间显示名称，核对时与卡包详情里的卡名比对。
+            card_reserve: 保留张数；持有张数不多于它就按没有可用的卡处理，不入场。
+            card_room_id: 开房卡房间标识，用于找卡包图标模板。
         """
         timeout = 660 if allow_clear_loadout else 240
-        super().__init__(ctx, op_name='贝果-入场', timeout_seconds=timeout + (300 if carry_card else 0))
+        super().__init__(ctx, op_name='贝果-入场', timeout_seconds=timeout + (120 if check_card_stock else 0))
         self.card_room_name: str | None = card_room_name
-        self.card_template: str | None = card_template
+        self.card_room_id: str | None = card_room_id
         self.card_reserve: int = card_reserve
-        self.card_picked: bool = False
-        """本次入场是否已经挑过卡；只挑一次，挑完仍不对就停止。"""
+        self.check_card_stock: bool = check_card_stock
+        self.card_stock: int | None = None
+        """本次入场核对到的目标房间门禁卡张数；没核对为 None。"""
+        self.stock_checked: bool = False
+        """本次入场是否已核对过库存；只核对一次。"""
         self.difficulty: str = difficulty
         self.map_name: str = map_name
         self.other_map: str = MAP_OUTSKIRTS if map_name == MAP_JANUS else MAP_JANUS
-        self.carry_card: bool = carry_card
         self.target_recommended_value: str = DIFFICULTY_RECOMMENDED_VALUES.get(difficulty, RECOMMENDED_VALUE)
         """目标难度的推荐价值；两张地图共用同一张表。"""
         self.need_investment: bool = (self.difficulty == DIFFICULTY_HAZARD)
@@ -129,7 +131,8 @@ class BagelEnter(BagelOperation):
         self._warning_started_at = 0
         self._warning_reclicked = False
         self._resume_check = False
-        self.card_picked = False
+        self.card_stock = None
+        self.stock_checked = False
 
     def _map_state(self) -> str:
         """读选图页：``ok`` 地图与难度都对，``wrong`` 明确选错，``unknown`` 读数不明。"""
@@ -399,7 +402,7 @@ class BagelEnter(BagelOperation):
 
     @node_from(from_name='打开备战')
     @node_from(from_name='清空启动战备')
-    @node_from(from_name='挑选门禁卡')
+    @node_from(from_name='核对房卡库存')
     @operation_node(name='核对零携带', timeout_seconds=15)
     def verify_zero_loadout(self) -> OperationRoundResult:
         """未知先重读；首次非零转入清空，其余入场继续拒绝残留。"""
@@ -416,18 +419,13 @@ class BagelEnter(BagelOperation):
             return self.round_fail(f'无法完整识别携带，停止并保留现场 {values}，槽位 {states}')
         self.loadout_misses = 0
         carrying = not zero_containers(values) or any(states)
-        if carrying and self.allow_clear_loadout and not self.clear_attempted and not self.card_picked:
-            # 首次入场两种模式一样：先清空全部携带。开房卡随后安全箱为空，再挑卡。
-            # 挑过卡后安全箱里的就是挑中的卡，不能再清空，否则会清空、挑卡循环。
+        if carrying and self.allow_clear_loadout and not self.clear_attempted:
+            # 首次入场先清空全部携带。
             return self.round_success('需要清空启动战备')
-        if self.carry_card:
-            problem = self._card_loadout_problem(values, states)
-            if problem == self.STATUS_NEED_CARD:
-                return self.round_success(self.STATUS_NEED_CARD)
-            if problem is not None:
-                return self.round_fail(problem)
-        elif carrying:
+        if carrying:
             return self.round_fail(f'无法确认零携带，请先清空武备、装备、道具、背包和安全箱；容器 {values}，槽位 {states}')
+        if self.check_card_stock and not self.stock_checked:
+            return self.round_success(self.STATUS_NEED_STOCK_CHECK)
         result = self.round_by_find_and_click_area(self.last_screenshot, '贝果-备战', '前往空洞')
         if result.is_success:
             self.zero_checked = True
@@ -436,38 +434,22 @@ class BagelEnter(BagelOperation):
             return self.round_success(wait=1)
         return result
 
-    def _card_loadout_problem(self, values: dict[str, str], states: list[bool | None]) -> str | None:
-        """开房卡携带核对：背包与装备槽为空，安全箱正好 1 件。不满足时返回停止原因。
+    @node_from(from_name='核对零携带', status=STATUS_NEED_STOCK_CHECK, ignore_status=False)
+    @operation_node(name='核对房卡库存', screenshot_before_round=False)
+    def check_stock(self) -> OperationRoundResult:
+        """从备战进仓库读卡包里目标房间的门禁卡张数，回到备战后重新核对携带。
 
-        只核对件数，不认卡的种类；带错卡由刷卡处的持卡计数发现。
+        没有可用的卡（张数为 0 或不多于保留张数）时以停止状态结束，由调用方买卡或结束任务。
         """
-        if any(states) or not empty_capacity(values.get('背包数量', '')):
-            return f'开房卡只允许在安全箱放 1 张门禁卡，请清空武备、装备、道具和背包；容器 {values}，槽位 {states}'
-        pair = parse_capacity_pair(values.get('安全箱数量', ''))
-        if pair is None:
-            return f'安全箱数量不明，停止并保留现场；容器 {values}'
-        if pair[0] == 0:
-            if self.card_picked or self.card_room_name is None:
-                return '挑卡后安全箱仍为空，停止并保留现场'
-            return self.STATUS_NEED_CARD
-        if pair[0] != 1:
-            return f'开房卡只允许在安全箱放 1 张门禁卡，当前安全箱 {values.get("安全箱数量")}'
-        log.info('贝果开房卡：安全箱 %s，背包 %s，按带 1 张门禁卡入场', values.get('安全箱数量'), values.get('背包数量'))
-        return None
-
-    @node_from(from_name='核对零携带', status=STATUS_NEED_CARD, ignore_status=False)
-    @operation_node(name='挑选门禁卡', screenshot_before_round=False)
-    def pick_card(self) -> OperationRoundResult:
-        """安全箱为空时从备战进仓库挑 1 张目标房间的卡，回到备战后重新核对携带。"""
-        self.card_picked = True
-        operation = BagelPickKeycard(
-            self.ctx, self.card_room_name or '', self.card_template, from_prepare=True,
-            reserve=self.card_reserve,
-        )
-        result = operation.execute()
+        self.stock_checked = True
+        result = BagelCheckKeycard(
+            self.ctx, self.map_name, self.card_room_name or '', from_prepare=True,
+            reserve=self.card_reserve, room_id=self.card_room_id or '',
+        ).execute()
         self.screenshot()
         if not result.success:
             return self.round_fail(result.status, data=result.data)
+        self.card_stock = result.data if isinstance(result.data, int) else None
         return self.round_success(wait=0.5)
 
     @node_from(from_name='核对零携带', status='需要清空启动战备')
