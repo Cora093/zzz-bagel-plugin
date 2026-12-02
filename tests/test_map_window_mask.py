@@ -32,6 +32,27 @@ def test_recorded_spawn_coordinates() -> None:
             assert (hit[0].name, hit[2]) == (expected['layer'], tuple(expected['center']))
 
 
+def test_blackwater_spawn_minimaps() -> None:
+    """黑水实录中导航点较亮，五个出生点在全图搜索中仍应匹配自己的分块。"""
+    directory = Path(__file__).resolve().parents[1] / 'docs/materials/spawn_points'
+    layers = load_map_locators()
+    for name, layer, center in (
+        ('maintenance_tops', 'Layer01_2', (300, 399)),
+        ('maintenance_sewer', 'Layer01_1', (407, 193)),
+        ('maintenance_tops_live', 'Layer01_2', (298, 399)),
+        ('warehouse_sw_live', 'Layer01_1', (254, 574)),
+        ('maintenance_d23', 'Layer01_1', (373, 211)),
+        ('warehouse_ne', 'Layer01_1', (349, 485)),
+        ('warehouse_sw', 'Layer01_1', (254, 574)),
+    ):
+        with Image.open(directory / f'blackwater_{name}.webp') as image:
+            minimap = np.asarray(image.convert('RGB'))
+        hit = MultiMapLocator(layers).locate(minimap)
+        assert hit is not None, name
+        assert hit[0].name == f'黑水基地/{layer}', name
+        assert np.linalg.norm(np.subtract(hit[2], center)) <= 2, name
+
+
 def test_valid_windows_matches_brute_force() -> None:
     """逐窗口计算方差，核对分批边界两侧的有效性。"""
     texture = np.zeros((96, 36), np.float32)

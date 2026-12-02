@@ -524,6 +524,7 @@ class BagelRouteWalker(BagelOperation):
         map_layers: list[MapLocator] | None = None,
         low_priority: Mapping[str, Collection[str]] | None = None,
         skip_low_yield: bool = False,
+        default_route_id: str = '',
     ) -> None:
         """加载出生点清单并准备定位。
 
@@ -533,6 +534,7 @@ class BagelRouteWalker(BagelOperation):
             route_ref: 试跑时指定的路线，关闭的路线也可以试跑；None 表示正式运行，
                 识别出生点后执行该出生点当前开启的路线。试跑开房卡入口段时接上
                 该房间开启的房间段；试跑房间段时以房间入口代替出生点锚定起点。
+            default_route_id: MCP 试跑默认路线时可直接传标识，不修改当前开启选择。
             keycard_room: 正式运行开房卡模式时的目标房间；识别出生点后执行该出生点
                 去这个房间的「入口段 + 房间段」。None 表示跑刀。试跑时忽略。
             turn_memory: 同一次应用运行内的跨局转向校准记忆；本局从它的值起步，
@@ -550,6 +552,10 @@ class BagelRouteWalker(BagelOperation):
         # 不加「检测游戏窗口」节点：执行器只在确认局内后创建，这个节点用不上；
         # 而它的回调闭包引用执行器自身，执行器结束后要等完整垃圾回收才能释放。
         super().__init__(ctx, op_name='贝果-路线执行', timeout_seconds=-1, need_check_game_win=False)
+        if default_route_id:
+            if route_ref is not None:
+                raise ValueError('试跑只能指定一条路线')
+            route_ref = BagelRouteRef('default', default_route_id)
         self.store: BagelRouteStore = BagelRouteStore(self.ctx)
         self.keycard_room: str | None = keycard_room if route_ref is None else None
         """正式运行开房卡模式的目标房间；跑刀与试跑为 None。"""

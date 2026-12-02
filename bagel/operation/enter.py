@@ -70,7 +70,7 @@ class BagelEnter(BagelOperation):
         """正式应用首次入场允许清空并重建快捷手册入口；独立工具默认复用现有贝果页。
 
         Args:
-            map_name: 进入的地图，雅努斯幻境或城郊幻境。
+            map_name: 进入的跑刀或开房卡地图。
             check_card_stock: 开房卡模式：入场前核对该房间门禁卡的持有张数；不核对时只做零携带。
             card_room_name: 开房卡房间显示名称，核对时与卡包详情里的卡名比对。
             card_reserve: 保留张数；持有张数不多于它就按没有可用的卡处理，不入场。
@@ -89,7 +89,7 @@ class BagelEnter(BagelOperation):
         self.difficulty: str = difficulty
         self.map_name: str = map_name
         self.target_recommended_value: str = DIFFICULTY_RECOMMENDED_VALUES.get(difficulty, RECOMMENDED_VALUE)
-        """目标难度的推荐价值；两张地图共用同一张表。"""
+        """目标难度的推荐价值；三张地图共用同一张表。"""
         self.need_investment: bool = (self.difficulty == DIFFICULTY_HAZARD)
         self.recovery_auto_clean: bool = recovery_auto_clean
         self.recovery_filter_groups: tuple[tuple[str, ...], ...] = (

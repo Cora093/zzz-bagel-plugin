@@ -1,0 +1,44 @@
+{
+ "version": 2,
+ "route_id": "设备检修站下水道-机械保险箱",
+ "name": "设备检修站下水道-机械保险箱",
+ "spawn_id": "blackwater_maintenance_sewer",
+ "points": [
+  {
+   "x": 407,
+   "y": 193,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 339,
+   "y": 193,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 329,
+   "y": 183,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 329,
+   "y": 155,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 335,
+   "y": 138,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 348,
+   "y": 131,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "mechanical_safe"
+  }
+ ]
+}

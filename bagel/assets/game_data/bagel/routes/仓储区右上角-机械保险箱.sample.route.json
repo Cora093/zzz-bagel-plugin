@@ -1,0 +1,44 @@
+{
+ "version": 2,
+ "route_id": "仓储区右上角-机械保险箱",
+ "name": "仓储区右上角-机械保险箱",
+ "spawn_id": "blackwater_warehouse_ne",
+ "points": [
+  {
+   "x": 349,
+   "y": 485,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 349,
+   "y": 524,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 345,
+   "y": 531,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 333,
+   "y": 536,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "door"
+  },
+  {
+   "x": 325,
+   "y": 543,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 310,
+   "y": 542,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "mechanical_safe"
+  }
+ ]
+}

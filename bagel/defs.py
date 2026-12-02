@@ -115,16 +115,13 @@ DEFAULT_MODE: str = MODE_RUN
 
 MAP_JANUS: str = '雅努斯幻境'
 MAP_OUTSKIRTS: str = '城郊幻境'
-MAPS: tuple[str, ...] = (MAP_JANUS, MAP_OUTSKIRTS)
 MAP_BLACKWATER: str = '黑水基地'
+MAPS: tuple[str, ...] = (MAP_JANUS, MAP_OUTSKIRTS, MAP_BLACKWATER)
 SELECT_PAGE_MAPS: tuple[str, ...] = (MAP_OUTSKIRTS, MAP_JANUS, MAP_BLACKWATER)
-"""选图页左栏的地图，按页面从上到下；每张在 ``贝果-选图`` 有同名区域。
-
-``MAPS`` 是其中设置里能选的；黑水基地暂未开放，只用来认出当前选中的地图。
-"""
+"""选图页左栏的地图，按页面从上到下排列，每张在 ``贝果-选图`` 有同名区域。"""
 #: 开房卡模式固定的难度。
 KEYCARD_DIFFICULTY: str = DIFFICULTY_HAZARD
-#: 每种模式的默认地图：配置缺 ``map`` 时用。跑刀两张图都能选；开房卡的地图跟着房间走，
+#: 每种模式的默认地图：配置缺 ``map`` 时用。跑刀可选全部地图；开房卡的地图跟着房间走，
 #: 只能选登记了房间的地图，由启动检查和设置页对照房间清单确认。
 MODE_DEFAULT_MAPS: dict[str, str] = {MODE_RUN: MAP_JANUS, MODE_KEYCARD: MAP_OUTSKIRTS}
 #: 每种模式当前可选的难度。
