@@ -322,6 +322,16 @@ MECHANICAL_PROMPT_LOST_SECONDS: float = 0.5
 MECHANICAL_PROMPT_LOST_LIMIT: int = 2
 """同一个机械保险箱点因长按中提示消失而重新靠近的最多次数，用完后按原超时逻辑处理。"""
 
+PRESS_PROMPT_LOST_SECONDS: float = 0.5
+"""按键前提示列表连续消失多久（秒），就回碎步移动重新靠近。
+
+提示在采信距离内出现一帧就转入交互，角色可能带着余势滑出交互范围，提示随即淡出。
+按键前没有输入在进行，干等只会等满选行上限判本局失败。0.5 秒沿用机械保险箱长按中的判据，尚未单独标定。
+"""
+
+PRESS_PROMPT_LOST_LIMIT: int = 2
+"""同一个点因按键前提示消失而重新靠近的最多次数，用完后按选行超时处理。"""
+
 
 PRESS_F_RESULT_SECONDS: float = 0.4
 """点按 F 后这段时间内只轮询结果、不重按（秒）。
@@ -590,6 +600,10 @@ class BagelRouteWalker(BagelOperation):
         """机械保险箱长按中 F 键开始消失的时刻；F 键在时为 None。"""
         self.mechanical_lost_count: int = 0
         """当前点因长按中提示消失而重新靠近的次数。"""
+        self.prompt_lost_since: float | None = None
+        """按键前提示列表开始消失的时刻；提示在或不在检查范围内时为 None。"""
+        self.prompt_lost_count: int = 0
+        """当前点因按键前提示消失而重新靠近的次数。"""
         self.card_hold_started: float | None = None
         """刷卡处开始长按 F 的时刻；没在长按时为 None。"""
         self.card_retried: bool = False
@@ -1093,6 +1107,7 @@ class BagelRouteWalker(BagelOperation):
     @node_from(from_name='点调度', status='下一格是箱类')
     @node_from(from_name='按类型交互', status='刷卡提示消失')
     @node_from(from_name='按类型交互', status='机械保险箱提示消失')
+    @node_from(from_name='按类型交互', status='交互提示消失')
     @operation_node(name='碎步移动', mute=True)
     def small_step(self) -> OperationRoundResult:
         """按距离逼近箱类点，统一检查到位、提示与单点超时。"""
@@ -1638,6 +1653,48 @@ class BagelRouteWalker(BagelOperation):
             )
         return self.prompt_frame
 
+    def _prompt_lost_before_press(self, kind: str, frame: PromptFrame) -> OperationRoundResult | None:
+        """按键前提示列表连续消失 ``PRESS_PROMPT_LOST_SECONDS``：回碎步移动重新靠近。
+
+        只管「按类型交互」节点里路线上的普通箱、门和机械保险箱，且本点还没有点按或正在长按：
+        按过以后提示消失可能是面板正在打开或门已开。电子保险箱在解锁子操作里选行、刷卡处另有试探，
+        路线末尾的现场交互没有当前点，移动中受阻开门不在交互节点，都不做这项检查。同一点最多重新靠近
+        ``PRESS_PROMPT_LOST_LIMIT`` 次。
+
+        Args:
+            kind: 目标交互类型。
+            frame: 本轮的提示列表。
+
+        Returns:
+            转回碎步移动的结果；提示还在、还没确认消失、不在检查范围或次数用完时返回 None。
+        """
+        point = self._current_point()
+        if (point is None or kind not in ('box', 'door', 'mechanical_safe')
+                or self.opening_blocking_door or self.f_pressed
+                or self.mechanical_hold_until is not None or frame.center is not None):
+            self.prompt_lost_since = None
+            return None
+        if self.prompt_lost_count >= PRESS_PROMPT_LOST_LIMIT:
+            return None
+        now = self._route_time()
+        if self.prompt_lost_since is None:
+            self.prompt_lost_since = now
+        if now - self.prompt_lost_since < PRESS_PROMPT_LOST_SECONDS:
+            return None
+        self.prompt_lost_count += 1
+        self.prompt_lost_since = None
+        self.current_kind = None
+        self.select_since = None
+        self.target_wait_since = None
+        self.small_step_since = None
+        self.selection.reset(self.last_screenshot_time)
+        log.info(
+            '贝果第 %s 点（%s）按键前交互提示消失，回碎步移动重新靠近（第 %s/%s 次），位置 %s',
+            self.cursor + 1, KIND_LABELS.get(point.kind, point.kind),
+            self.prompt_lost_count, PRESS_PROMPT_LOST_LIMIT, self.position,
+        )
+        return self.round_success('交互提示消失')
+
     def _scroll(self, down: bool) -> OperationRoundResult:
         """滚一格后废弃旧观测，只在新截图上决定下一次输入。"""
         self.input_worker.submit_turn(None)
@@ -1659,6 +1716,9 @@ class BagelRouteWalker(BagelOperation):
         if pickup is not None:
             return pickup
         frame = self._prompts()
+        lost = self._prompt_lost_before_press(kind, frame)
+        if lost is not None:
+            return lost
         if not self._ready(frame):
             return self.round_wait('等待选中行稳定', wait=0.1)
         step = frame.step_toward(kind)
@@ -2951,6 +3011,8 @@ class BagelRouteWalker(BagelOperation):
         self.mechanical_retried = False
         self.mechanical_lost_since = None
         self.mechanical_lost_count = 0
+        self.prompt_lost_since = None
+        self.prompt_lost_count = 0
         self.card_hold_started = None
         self.card_retried = False
         self.card_held = False
@@ -3069,6 +3131,7 @@ class BagelRouteWalker(BagelOperation):
             self.card_held = False
         self.mechanical_hold_until = None
         self.mechanical_lost_since = None
+        self.prompt_lost_since = None
         self.pickup_fast_since = None
         self._flush_decision_log()
         self.capture_stats.finish_round('其他', close=True)
