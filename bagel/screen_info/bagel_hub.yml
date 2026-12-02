@@ -5,12 +5,12 @@ pc_alt: false
 area_list:
 - area_name: 标题
   pc_rect:
-  - 170
-  - 20
-  - 500
-  - 85
+  - 1470
+  - 195
+  - 1640
+  - 255
   id_mark: true
-  text: 迷宫诡域
+  text: 赛季委托
   lcs_percent: 0.75
 - area_name: 前往空洞
   pc_rect:
@@ -54,9 +54,9 @@ area_list:
   lcs_percent: 0.7
 - area_name: 商店
   pc_rect:
-  - 1680
-  - 430
-  - 1850
-  - 580
+  - 1500
+  - 440
+  - 1660
+  - 510
   text: 商店
   lcs_percent: 0.7
