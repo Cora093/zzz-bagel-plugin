@@ -19,6 +19,10 @@ if TYPE_CHECKING:
 class BagelSearchProgress:
     """只在同一组格心的新截图上更新；输入动作与面板定位由收集操作负责。"""
 
+    OTHER_STABLE_SECONDS: float = 1.5
+    """类型为「其他」（角标没匹配到模板）的格子，类型与品质须保持不变满该时长才算确认。
+    揭示动画里角标读数会在「其他」「材料」等之间摆动，不能凭两帧一致就当作认不出。"""
+
     LATE_ACTIVE_CONFIRM_SECONDS: float = 0.5
     """登记完成后，已判空格须按截图时间持续非空满该时长才升级为必须揭示，排除邻格揭示光效。"""
 
@@ -34,6 +38,7 @@ class BagelSearchProgress:
         self._empty_frames: list[int] = []
         self._active_since: list[float | None] = []
         self._mark_candidates: dict[int, tuple[str, str]] = {}
+        self._other_since: dict[int, tuple[tuple[str, str], float]] = {}
         self._mark_frame_time: float | None = None
         self._confirmed_once: set[int] = set()
 
@@ -69,6 +74,7 @@ class BagelSearchProgress:
             if state != SLOT_ITEM:
                 self.confirmed.pop(index, None)
                 self._mark_candidates.pop(index, None)
+                self._other_since.pop(index, None)
         self.states = tuple(states)
         self.frame_time = frame_time
         self._frames += 1
@@ -90,7 +96,11 @@ class BagelSearchProgress:
         return len(self.required)
 
     def ready_items(self, marks: list[BagelSlotMark], elapsed: float) -> list[BagelSlotMark]:
-        """两张新截图的类型和品质一致才确认；重复确认同一格不刷新计时。"""
+        """两张新截图的类型和品质一致才确认；重复确认同一格不刷新计时。
+
+        类型为「其他」的格子另要求类型与品质稳定满 ``OTHER_STABLE_SECONDS``，
+        确认后与其他物品一样可以入箱，优先级见 ``BagelSlotMark.priority``。
+        """
         if not self.registered or self.frame_time == self._mark_frame_time:
             return []
         current: dict[int, tuple[str, str]] = {}
@@ -98,11 +108,14 @@ class BagelSearchProgress:
         for mark in marks:
             if mark.index in self.handled or self.states[mark.index] != SLOT_ITEM:
                 continue
-            if mark.item_type == ITEM_TYPE_OTHER:
-                continue
             identity = (mark.item_type, mark.quality)
+            stable = True
+            if mark.item_type == ITEM_TYPE_OTHER:
+                stable = self._other_stable(mark.index, identity, self.frame_time or 0.0)
+            else:
+                self._other_since.pop(mark.index, None)
             current[mark.index] = identity
-            if self._mark_candidates.get(mark.index) != identity:
+            if self._mark_candidates.get(mark.index) != identity or not stable:
                 self.confirmed.pop(mark.index, None)
                 continue
             self.required.add(mark.index)
@@ -117,6 +130,14 @@ class BagelSearchProgress:
         self._mark_candidates = current
         self._mark_frame_time = self.frame_time
         return ready
+
+    def _other_stable(self, index: int, identity: tuple[str, str], frame_time: float) -> bool:
+        """「其他」的读数从首次出现起保持不变满规定时长；读数一变就重新计时。"""
+        since = self._other_since.get(index)
+        if since is None or since[0] != identity:
+            self._other_since[index] = (identity, frame_time)
+            return False
+        return frame_time - since[1] >= self.OTHER_STABLE_SECONDS
 
     def invalidate(self, index: int) -> None:
         """拖拽前复核失效后重新确认，保留必须揭示的登记。"""
