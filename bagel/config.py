@@ -21,6 +21,7 @@ from .defs import (
     DIFFICULTY_NORMAL,
     KEYCARD_DIFFICULTY,
     KEYCARD_KEEP_TYPES,
+    MAP_BLACKWATER,
     MAP_JANUS,
     MAP_OUTSKIRTS,
     MAPS,
@@ -458,6 +459,7 @@ class BagelMap(Enum):
 
     JANUS = ConfigItem('雅努斯幻境', MAP_JANUS)
     OUTSKIRTS = ConfigItem('城郊幻境', MAP_OUTSKIRTS)
+    BLACKWATER = ConfigItem('黑水基地', MAP_BLACKWATER)
 
 
 class BagelDifficulty(Enum):

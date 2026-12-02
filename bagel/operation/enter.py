@@ -15,7 +15,8 @@ from ..defs import (
     DIFFICULTY_HAZARD,
     DIFFICULTY_RECOMMENDED_VALUES,
     MAP_JANUS,
-    MAP_OUTSKIRTS,
+    MAP_TAB_AREAS,
+    MAPS,
     RECOMMENDED_VALUE,
 )
 from ..vision.screen import (
@@ -85,7 +86,8 @@ class BagelEnter(BagelOperation):
         """本次入场是否已经挑过卡；只挑一次，挑完仍不对就停止。"""
         self.difficulty: str = difficulty
         self.map_name: str = map_name
-        self.other_map: str = MAP_OUTSKIRTS if map_name == MAP_JANUS else MAP_JANUS
+        self.other_maps: tuple[str, ...] = tuple(name for name in MAPS if name != map_name)
+        """选图页上除目标以外的地图；读到其中之一才允许点目标页签。"""
         self.carry_card: bool = carry_card
         self.target_recommended_value: str = DIFFICULTY_RECOMMENDED_VALUES.get(difficulty, RECOMMENDED_VALUE)
         """目标难度的推荐价值；两张地图共用同一张表。"""
@@ -138,7 +140,7 @@ class BagelEnter(BagelOperation):
         expected = self.target_recommended_value
         if selected == self.map_name and value == expected:
             return 'ok'
-        if selected == self.other_map:
+        if selected in self.other_maps:
             return 'wrong'
         if selected == self.map_name and value.isdecimal() and value != expected:
             return 'wrong'
@@ -353,10 +355,13 @@ class BagelEnter(BagelOperation):
         selected = read_area(self.ctx, self.last_screenshot, '贝果-选图', '选中地图')
         if selected == self.map_name:
             return self.round_success(f'已核对{self.map_name}')
-        if self.node_clicked or selected != self.other_map:
+        tab = MAP_TAB_AREAS.get(self.map_name)
+        if tab is None:
+            return self.round_wait(f'选图页没有{self.map_name}页签模板，请手动选中', wait=0.5)
+        if self.node_clicked or selected not in self.other_maps:
             return self.round_wait('等待核对选中地图', wait=0.25)
         result = self.round_by_find_and_click_area(
-            self.last_screenshot, '贝果-选图', '雅努斯' if self.map_name == MAP_JANUS else MAP_OUTSKIRTS,
+            self.last_screenshot, '贝果-选图', tab,
             pre_delay=0.15, retry_wait=0.25,
         )
         if result.is_success:
