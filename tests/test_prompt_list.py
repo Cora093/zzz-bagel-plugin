@@ -12,6 +12,7 @@ from bagel.vision.prompt_list import (
     PromptFrame,
     PromptRow,
     PromptSelection,
+    _container_kind,
     highlight_center,
 )
 
@@ -121,3 +122,27 @@ def test_scroll_one_step_and_search_hidden_rows_only_in_full_window() -> None:
     assert ObservedFrame(2, lower, middle).step_toward('card_reader') is None
     assert ObservedFrame(3, lower).step_toward('electronic_safe') == 0
     assert ObservedFrame(4, PromptRow(675, 'box', '')).step_toward('box') is None
+
+
+@pytest.mark.parametrize(('text', 'expected'), [
+    ('数据机箱', 'mechanical_safe'),
+    ('数据机', 'mechanical_safe'),
+    ('据机箱', 'mechanical_safe'),
+    ('机械保险箱', 'mechanical_safe'),
+    ('电子保险箱', 'electronic_safe'),
+    ('板条箱', 'box'),
+    ('工具箱', 'box'),
+    ('武备箱', 'box'),
+    ('单开门', 'door'),
+    ('诡异药粉', 'unknown'),
+])
+def test_container_kind_classifies_data_chassis_as_hold_safe(text: str, expected: str) -> None:
+    assert _container_kind(text) == expected
+
+
+def test_step_toward_data_chassis_below_crate() -> None:
+    crate = PromptRow(555, _container_kind('板条箱'), '板条箱')
+    chassis = PromptRow(635, _container_kind('数据机箱'), '数据机箱')
+    frame = ObservedFrame(1, crate, chassis)
+    assert frame.step_toward('mechanical_safe') == 1
+    assert ObservedFrame(2, chassis, crate).step_toward('mechanical_safe') == 0

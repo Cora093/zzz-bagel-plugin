@@ -74,7 +74,6 @@ from .input_worker import (
 from .round_perf import RepeatMerger, RoundPerf
 from .route_model import (
     BEACON,
-    BOX_CATEGORIES,
     CONTAINER_KINDS,
     ELEVATOR,
     ELEVATOR_EXIT_BACKWARD,
@@ -85,6 +84,7 @@ from .route_model import (
     BagelRouteRef,
     BagelSpawnPoint,
     check_route_start,
+    interaction_kind,
     map_id_of,
 )
 from .route_recorder import is_foreground
@@ -1113,10 +1113,8 @@ class BagelRouteWalker(BagelOperation):
         point = self._current_point()
         if point is None:
             kinds = ('box', 'door', 'mechanical_safe', 'electronic_safe')
-        elif point.kind in BOX_CATEGORIES:
-            kinds = ('box',)
         else:
-            kinds = ('card_reader' if point.kind == KEYCARD_DOOR else point.kind,)
+            kinds = ('card_reader' if point.kind == KEYCARD_DOOR else interaction_kind(point.kind),)
         return next((row.kind for row in self._prompts().rows if row.kind in kinds), None)
 
     @node_from(from_name='现场交互判断', status='现场有交互物')
@@ -1391,7 +1389,7 @@ class BagelRouteWalker(BagelOperation):
             转回碎步移动的结果；F 键仍在、还没确认消失或次数用完时返回 None。
         """
         point = self._current_point()
-        if point is None or point.kind != 'mechanical_safe':
+        if point is None or interaction_kind(point.kind) != 'mechanical_safe':
             return None
         if self.mechanical_lost_count >= MECHANICAL_PROMPT_LOST_LIMIT:
             return None

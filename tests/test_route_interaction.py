@@ -408,6 +408,37 @@ def test_low_yield_skip_by_point_kind(scene: Scene, monkeypatch: pytest.MonkeyPa
     assert received == [(3, None), (1, (2, 'A', '材料'))]
 
 
+def test_data_chassis_interacts_as_mechanical_safe(scene: Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+    """数据机箱点找机械保险箱提示并长按，长按中提示消失同样回碎步移动重新靠近。"""
+    walker = scene.walker
+    monkeypatch.setattr(walker, '_interact_key_rows', lambda: ())
+    scene.target('data_chassis')
+    walker._enter_point(0, 0)
+    scene.show(100, MECHANICAL, DOOR)
+    assert walker._nearby_kind() == 'mechanical_safe'
+    walker.current_kind = 'mechanical_safe'
+    scene.show(100.1, MECHANICAL)
+    walker.interact()
+    scene.show(100.2, MECHANICAL)
+    walker.interact()
+    scene.worker.hold_interact.assert_called_once_with()
+    scene.show(100.3, None)
+    assert walker.interact().status == '长按F等待面板'
+    scene.show(100.9, None)
+    assert walker.interact().status == '机械保险箱提示消失'
+    scene.worker.release_interact.assert_called_once_with()
+
+
+def test_data_chassis_has_no_low_yield_skip(scene: Scene) -> None:
+    """数据机箱不沿用机械保险箱的低出货上限，开关打开也不跳过。"""
+    walker = scene.walker
+    scene.target('data_chassis')
+    walker.cursor = 0
+    walker.skip_low_yield = True
+    assert walker._low_yield_max() is None
+    assert walker._low_yield_first_item() is None
+
+
 def test_low_yield_briefcase_two_slots_first_purple_material(monkeypatch: pytest.MonkeyPatch) -> None:
     """公文包出货 2 格且第 1 格确认为紫色材料时跳过；只按两帧确认结果判断，限时内确认不了照常搜查。"""
     from bagel.defs import LOW_YIELD_FIRST_ITEM_WAIT_SECONDS

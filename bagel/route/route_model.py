@@ -76,19 +76,47 @@ BOX_CATEGORIES: dict[str, str] = {
 相同。唯一的例外是低出货跳过：打开开关时，公文包按 `LOW_YIELD_SKIP_MAX` 判断。
 """
 
+SAFE_CATEGORIES: dict[str, str] = {
+    'data_chassis': '数据机箱',
+}
+"""机械保险箱的具体容器类别，在路线内容里标注这里是什么容器。
+
+这些容器和机械保险箱一样长按 F 打开，执行时走法相同。低出货跳过只认
+`LOW_YIELD_SKIP_MAX` 里登记的类型，这里的类别不沿用机械保险箱的上限。
+"""
+
 CONTAINER_KINDS: frozenset[str] = frozenset(
-    {'electronic_safe', 'mechanical_safe', 'box', *BOX_CATEGORIES},
+    {'electronic_safe', 'mechanical_safe', 'box', *BOX_CATEGORIES, *SAFE_CATEGORIES},
 )
 """会打开搜查面板的容器类点类型。"""
 
 KIND_LABELS: dict[str, str] = dict(POINT_KINDS.values())
 KIND_LABELS.update(BOX_CATEGORIES)
-"""类型标识到中文名，供界面与网页显示；普通箱子的具体类别也在这里。"""
+KIND_LABELS.update(SAFE_CATEGORIES)
+"""类型标识到中文名，供界面与网页显示；普通箱子和机械保险箱的具体类别也在这里。"""
+
+
+def interaction_kind(kind: str) -> str:
+    """路线点类型对应的交互类型：具体容器类别归到所属的普通箱子或机械保险箱。
+
+    Args:
+        kind: 路线点类型标识。
+
+    Returns:
+        执行时按哪种容器交互；不是具体类别时原样返回。
+    """
+    if kind in BOX_CATEGORIES:
+        return 'box'
+    if kind in SAFE_CATEGORIES:
+        return 'mechanical_safe'
+    return kind
+
 
 KIND_COLORS: dict[str, str] = {
     BEACON: '#2233b4',
     'electronic_safe': '#d97400',
     'mechanical_safe': '#8b3fc4',
+    **dict.fromkeys(SAFE_CATEGORIES, '#8b3fc4'),
     'box': '#1f8a4c',
     **dict.fromkeys(BOX_CATEGORIES, '#1f8a4c'),
     'door': '#238495',
