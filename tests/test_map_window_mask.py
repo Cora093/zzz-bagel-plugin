@@ -53,6 +53,45 @@ def test_blackwater_spawn_minimaps() -> None:
         assert np.linalg.norm(np.subtract(hit[2], center)) <= 2, name
 
 
+def test_blackwater_spawn_anchored_search() -> None:
+    """在登记出生点附近比较：实机仓储区右上角全层搜索会落到别的分块，锚定搜索应认回自己的出生点。"""
+    import yaml
+
+    root = Path(__file__).resolve().parents[1]
+    directory = root / 'docs/materials/spawn_points'
+    spawns = yaml.safe_load((root / 'bagel/assets/game_data/bagel/spawn_points.yml').read_text(encoding='utf-8'))
+    anchors = [
+        (item['layer'], (item['x'], item['y']), item['radius'])
+        for item in spawns['spawn_points'] if item['layer'].startswith('黑水基地/')
+    ]
+    layers = load_map_locators()
+    for name, center in (
+        ('maintenance_tops', (299, 399)),
+        ('maintenance_tops_live', (299, 399)),
+        ('maintenance_sewer', (407, 193)),
+        ('maintenance_d23', (373, 211)),
+        ('warehouse_ne', (349, 485)),
+        ('warehouse_ne_live', (349, 485)),
+        ('warehouse_sw', (253, 574)),
+        ('warehouse_sw_live', (253, 574)),
+    ):
+        with Image.open(directory / f'blackwater_{name}.webp') as image:
+            minimap = np.asarray(image.convert('RGB'))
+        hit = MultiMapLocator(layers).locate_at(minimap, anchors)
+        assert hit is not None, name
+        assert np.linalg.norm(np.subtract(hit[2], center)) <= 3, name
+
+    with Image.open(directory / 'blackwater_warehouse_ne_live.webp') as image:
+        minimap = np.asarray(image.convert('RGB'))
+    hit = MultiMapLocator(layers).locate(minimap)
+    assert hit is not None and np.linalg.norm(np.subtract(hit[2], (349, 485))) > 16, '本帧用来复现全层搜索的误判'
+
+    record = json.loads((directory / 'positions.json').read_text(encoding='utf-8'))[0]
+    with Image.open(directory / record['frame']) as image:
+        janus = np.asarray(image.convert('RGB'))[206:407, 1533:1734]
+    assert MultiMapLocator(layers).locate_at(janus, anchors) is None
+
+
 def test_valid_windows_matches_brute_force() -> None:
     """逐窗口计算方差，核对分批边界两侧的有效性。"""
     texture = np.zeros((96, 36), np.float32)

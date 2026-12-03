@@ -38,6 +38,7 @@ from ..defs import (
     INTERACT_TAP_SECONDS,
     LOW_YIELD_FIRST_ITEM_SKIP,
     LOW_YIELD_SKIP_MAX,
+    MAP_BLACKWATER,
     MAP_JANUS,
 )
 from ..diag import diag
@@ -904,6 +905,28 @@ class BagelRouteWalker(BagelOperation):
         self.position = (float(center[0]), float(center[1]))
         return self.position
 
+    def locate_at_spawns(self, map_id: str) -> tuple[float, float] | None:
+        """只在该地图已登记出生点附近重新定位同一帧小地图，并更新所在地图。
+
+        黑水基地各分块墙线相似，全层搜索会把仓储区右上角的出生画面定到别的分块；
+        在登记位置附近比较，真出生点的评分明显高于其它出生点。
+
+        Returns:
+            命中时的全局坐标；没有出生点附近达到门槛时返回 None，调用方沿用全层结果。
+        """
+        anchors = [
+            (spawn.layer, (round(spawn.x), round(spawn.y)), max(1, round(spawn.radius)))
+            for spawn in self.spawns if spawn.map_id == map_id
+        ]
+        with self.perf.measure('定位'):
+            result = self.locator.locate_at(self.minimap(), anchors)
+        if result is None:
+            return None
+        locator, _score, center = result
+        self.last_map_id = locator.map_id
+        self.position = (float(center[0]), float(center[1]))
+        return self.position
+
     def player_angle(self) -> float | None:
         """识别镜头朝向角，正右为 0、逆时针增加。
 
@@ -935,6 +958,8 @@ class BagelRouteWalker(BagelOperation):
             self.spawn_last_match = None
             self.spawn_streak = 0
             return self.round_wait('定位失败，等下一帧', wait=0.2)
+        if self.last_map_id == MAP_BLACKWATER:
+            position = self.locate_at_spawns(MAP_BLACKWATER) or position
         match = match_spawn(self.spawns, self.last_map_id or '', position)
         self.spawn_streak = self.spawn_streak + 1 if match.same_as(self.spawn_last_match) else 1
         self.spawn_last_match = match

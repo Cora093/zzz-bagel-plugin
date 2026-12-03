@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 import cv2
@@ -348,6 +349,46 @@ class MultiMapLocator:
             if self._map_id is None or locator.map_id == self._map_id
         ]
         best = self._search(indices, textures, None, None)
+        return None if best is None else self._accept(best[0], (best[1], best[2]))
+
+    def locate_at(
+        self,
+        minimap_rgb: MatLike,
+        anchors: Sequence[tuple[str, tuple[int, int], int]],
+    ) -> tuple[MapLocator, float, tuple[int, int]] | None:
+        """只在给定分块的给定位置附近搜索，取最高分，命中后从该分块继续追踪。
+
+        黑水基地各分块的墙线相似，全层搜索的最高分可能落到别的分块；出生点只会在
+        登记位置附近，在这些位置之间比较更可靠。锁定地图后跳过其它地图的分块。
+
+        Args:
+            minimap_rgb: 小地图 RGB 图。
+            anchors: (完整分层名, 全局坐标, 搜索半径) 列表。
+
+        Returns:
+            (命中的层, 评分, 全局坐标圆心)；没有候选达到 ``ACCEPT_SCORE`` 时返回 None。
+        """
+        texture, valid = minimap_texture(minimap_rgb)
+        if float(np.abs(texture).sum()) < MINIMAP_MIN_TEXTURE:
+            return None
+        indices = {locator.name: index for index, locator in enumerate(self.locators)}
+        textures: dict[bool, MatLike] = {False: texture}
+        best: tuple[int, float, tuple[int, int]] | None = None
+        for name, center, radius in anchors:
+            index = indices.get(name)
+            if index is None:
+                continue
+            layer = self.locators[index]
+            if self._map_id is not None and layer.map_id != self._map_id:
+                continue
+            blackwater = layer.map_id == MAP_BLACKWATER
+            if blackwater and True not in textures:
+                textures[True] = _blackwater_texture(minimap_rgb, valid)
+            hit = layer.search_with_texture(textures[blackwater], center, radius)
+            if hit is None or hit[0] < ACCEPT_SCORE:
+                continue
+            if best is None or hit[0] > best[1]:
+                best = (index, hit[0], hit[1])
         return None if best is None else self._accept(best[0], (best[1], best[2]))
 
     def _search(
