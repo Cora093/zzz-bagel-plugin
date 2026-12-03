@@ -60,5 +60,6 @@
 {"file": "poster_095.webp", "scene": "poster", "reference": 95, "note": "仓储二层黄色海报；录屏帧，参考方向取日志中转向目标的方位"},
 {"file": "poster_085.webp", "scene": "poster", "reference": 85, "note": "仓储二层黄色海报；MCP 无损截图，参考方向按扇区两条直边目视估计；宽门污染度 0.24，贴近换门阈值"},
 {"file": "poster_100.webp", "scene": "poster", "reference": 100, "note": "仓储二层黄色海报；MCP 无损截图，参考方向按扇区两条直边目视估计；旧实现读成 42 度"},
-{"file": "poster_038.webp", "scene": "poster", "reference": 38, "note": "仓储二层黄色海报；MCP 无损截图，参考方向按扇区两条直边目视估计；旧实现读成 269 度"}
+{"file": "poster_038.webp", "scene": "poster", "reference": 38, "note": "仓储二层黄色海报；MCP 无损截图，参考方向按扇区两条直边目视估计；旧实现读成 269 度"},
+{"file": "haloicon_057.webp", "scene": "haloicon", "reference": 57, "note": "黑水基地 Layer01_3 电子保险箱旁，角色右下方约 24px 有带黄绿光环的黄色图标；贝果应用自动保存的无损截图。参考方向估计：左边线拟合残差 0.45px，右边线受箭头和图标干扰，中线约 57.3 度，按左边线减半个张角约 55.6 度"}
 ]
