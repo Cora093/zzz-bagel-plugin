@@ -9,6 +9,7 @@ import pytest
 from PIL import Image
 
 from bagel.vision.map_locator import (
+    CENTER_SOLID_MARGIN,
     MIN_WINDOW_ENERGY,
     MapLocator,
     MultiMapLocator,
@@ -93,8 +94,9 @@ def test_blackwater_spawn_anchored_search() -> None:
 
     with Image.open(directory / 'blackwater_warehouse_ne_live.webp') as image:
         minimap = np.asarray(image.convert('RGB'))
+    # 圆心限定在底图有效区后，全层搜索不再误锁到其他分块；限定出生点搜索仍能认回自己。
     hit = MultiMapLocator(layers).locate(minimap)
-    assert hit is not None and np.linalg.norm(np.subtract(hit[2], (349, 485))) > 16, '本帧用来复现全层搜索的误判'
+    assert hit is None or np.linalg.norm(np.subtract(hit[2], (349, 485))) <= 3
 
     record = json.loads((directory / 'positions.json').read_text(encoding='utf-8'))[0]
     with Image.open(directory / record['frame']) as image:
@@ -145,8 +147,12 @@ def test_spawn_baseline_anchored_search() -> None:
             assert hit[0].name == spawn['layer'], (record['file'], difficulty)
             assert np.linalg.norm(np.subtract(hit[2], (spawn['x'], spawn['y']))) <= 2, (record['file'], difficulty)
         if record['global_search'] != 'correct':
+            # 旧版无圆心掩码时全层搜索会误锁到 Layer02_1 空白处，加掩码后应不再跨层误锁。
             hit = MultiMapLocator(layers[map_id]).locate(minimap)
-            assert hit is not None and hit[0].name != spawn['layer'], '本帧用来复现全层搜索的误判'
+            assert hit is None or (
+                hit[0].name == spawn['layer']
+                and np.linalg.norm(np.subtract(hit[2], (spawn['x'], spawn['y']))) <= 3
+            ), (record['file'], hit)
 
 
 def test_valid_windows_matches_brute_force() -> None:
@@ -176,6 +182,8 @@ def test_search_matches_integral_reference(tmp_path: Path, height: int, width: i
     energy = (squares[height:, width:] - squares[:-height, width:]
               - squares[height:, :-width] + squares[:-height, :-width])
     valid = energy - total * total / (height * width) > MIN_WINDOW_ENERGY
+    cy, cx = height // 2, width // 2
+    valid &= locator._allowed_center[cy:cy + valid.shape[0], cx:cx + valid.shape[1]]
     # 将候选窗口左上角换为地图上的圆心坐标。
     dx = locator.origin[0] + width // 2 - locator._pad
     dy = locator.origin[1] + height // 2 - locator._pad
@@ -196,3 +204,36 @@ def test_search_matches_integral_reference(tmp_path: Path, height: int, width: i
             _, score, _, point = cv2.minMaxLoc(scores)
             expected = (score, (point[0] + x1 + dx, point[1] + y1 + dy)) if np.isfinite(score) else None
             assert locator.search_with_texture(query, center, radius) == expected
+
+
+def test_center_must_stay_near_solid_map(tmp_path: Path) -> None:
+    """圆心超出底图不透明区外扩边界时不参与匹配，避免黑水小房间在它层空白处出假高分。"""
+    rng = np.random.default_rng(7)
+    pixels = np.zeros((240, 240, 4), np.uint8)
+    # 只在右半块画实心纹理；左半块 (x < 120) 全透明。
+    pixels[:, 120:, 3] = 255
+    pixels[:, 120:, :3] = rng.integers(256, size=(240, 120, 3), dtype=np.uint8)
+    path = tmp_path / 'half.png'
+    Image.fromarray(pixels).save(path)
+    locator = MapLocator('半图', path, origin=(0, 0))
+    # 取圆心在透明区 x = 120 - CENTER_SOLID_MARGIN - 5 处的窗口（窗口右半仍含大量纹理）。
+    void_x = 120 - CENTER_SOLID_MARGIN - 5
+    void_y = 120
+    lx = void_x + locator._pad
+    ly = void_y + locator._pad
+    query = locator._texture[ly - 100:ly + 101, lx - 100:lx + 101].copy()
+    assert locator.search_with_texture(query, (void_x, void_y), radius=0) is None
+    # 圆心在实心边缘外扩范围内仍可命中。
+    edge_x = 120 - CENTER_SOLID_MARGIN
+    lx_edge = edge_x + locator._pad
+    query_edge = locator._texture[ly - 100:ly + 101, lx_edge - 100:lx_edge + 101].copy()
+    hit_edge = locator.search_with_texture(query_edge, (edge_x, void_y), radius=0)
+    assert hit_edge is not None and hit_edge[1] == (edge_x, void_y)
+
+    # 黑水 Layer01_3 西侧透明空白 (102, 264)（距实心 16px）已从有效圆心表中剔除，
+    # 而南侧电梯出梯位 (141, 212)（距实心 11px）仍在允许范围内。
+    layer13 = next(layer for layer in load_map_locators(map_id='黑水基地') if layer.name == '黑水基地/Layer01_3')
+    for gx, gy, allowed in ((102, 264, False), (141, 212, True)):
+        lx = gx - layer13.origin[0] + layer13._pad
+        ly = gy - layer13.origin[1] + layer13._pad
+        assert bool(layer13._allowed_center[ly, lx]) is allowed, (gx, gy)

@@ -50,6 +50,13 @@ LONG_MISS_SECONDS = 1.0
 MIN_WINDOW_ENERGY = 1e-4
 """底图窗口方差下限。零方差窗口会返回有限的 1.0 假高分。"""
 
+CENTER_SOLID_MARGIN = 12
+"""搜索圆心相对底图不透明区允许的最大外扩像素。
+
+角色只能在地图可站立区域或贴边电梯轿厢内（实测黑水最深轿厢距实心底图 11px），
+不允许把搜索圆心落到四周补边或层外大片透明空白处，避免小房间与空白边缘撞出假高分。
+"""
+
 
 def high_pass(gray: MatLike, kernel: int = TEXTURE_HP_KERNEL) -> MatLike:
     """灰度减高斯模糊，提取纹理。
@@ -165,8 +172,16 @@ class MapLocator:
         else:
             texture = base_texture(rgba)
         self._texture: MatLike = np.pad(texture, self._pad)
+        solid = np.pad((rgba[:, :, 3] > 128).astype(np.uint8), self._pad)
         del rgba
-        self._valid: MatLike = _valid_windows(self._texture, MINIMAP_SIZE, MINIMAP_SIZE)
+        diameter = 2 * CENTER_SOLID_MARGIN + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (diameter, diameter))
+        self._allowed_center: MatLike = cv2.dilate(solid, kernel) > 0
+        valid = _valid_windows(self._texture, MINIMAP_SIZE, MINIMAP_SIZE)
+        half = MINIMAP_SIZE // 2
+        self._valid: MatLike = valid & self._allowed_center[
+            half:half + valid.shape[0], half:half + valid.shape[1],
+        ]
 
     def intersects(self, center: tuple[int, int], radius: int) -> bool:
         """判断圆形视窗是否与本层画布相交，坐标均为地图全局坐标。
@@ -240,6 +255,8 @@ class MapLocator:
             valid = self._valid[y1:y2 - height + 1, x1:x2 - width + 1]
         else:
             valid = _valid_windows(region, height, width)
+            cy, cx = y1 + height // 2, x1 + width // 2
+            valid = valid & self._allowed_center[cy:cy + valid.shape[0], cx:cx + valid.shape[1]]
         if not valid.any():
             return None
         response = cv2.matchTemplate(region, texture, cv2.TM_CCOEFF_NORMED)
