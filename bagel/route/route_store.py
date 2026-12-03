@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 from one_dragon.utils.log_utils import log
 
-from ..defs import PLUGIN_DIR, get_plugin_data_dir
+from ..defs import DIFFICULTIES, PLUGIN_DIR, get_plugin_data_dir
 from .route_model import (
     SEGMENT_ENTRY,
     SEGMENT_ROOM,
@@ -336,6 +336,7 @@ class BagelRouteStore:
                     y=float(item['y']),
                     radius=float(item['radius']),
                     initial_route=item.get('initial_route') or None,
+                    difficulties=tuple(str(value) for value in item.get('difficulties') or ()),
                 )
                 for item in data['spawn_points']
             ]
@@ -344,6 +345,9 @@ class BagelRouteStore:
         ids = [item.spawn_id for item in spawns]
         if len(set(ids)) != len(ids):
             raise BagelRouteConfigError('出生点清单中有重复标识')
+        unknown = sorted({value for item in spawns for value in item.difficulties} - set(DIFFICULTIES))
+        if unknown:
+            raise BagelRouteConfigError(f'出生点清单中有未知难度：{"、".join(unknown)}')
         return spawns
 
     def load_rooms(self) -> list[BagelKeycardRoom]:

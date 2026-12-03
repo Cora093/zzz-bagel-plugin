@@ -86,6 +86,7 @@ def test_pause_preserves_spawn_and_point_deadlines(scene: Scene, monkeypatch: py
     """暂停期间不扣路线预算，重复暂停通知也只扣一次，恢复后仍按原时限结束。"""
     walker = scene.walker
     monkeypatch.setattr(walker, 'locate', lambda: None)
+    monkeypatch.setattr(walker, 'spawn_candidates', lambda: [])
     scene.target(BEACON)
     walker._enter_point(0, 0)
     assert not walker.anchor().is_fail

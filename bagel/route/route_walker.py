@@ -38,7 +38,6 @@ from ..defs import (
     INTERACT_TAP_SECONDS,
     LOW_YIELD_FIRST_ITEM_SKIP,
     LOW_YIELD_SKIP_MAX,
-    MAP_BLACKWATER,
     MAP_JANUS,
 )
 from ..diag import diag
@@ -525,6 +524,7 @@ class BagelRouteWalker(BagelOperation):
         map_layers: list[MapLocator] | None = None,
         low_priority: Mapping[str, Collection[str]] | None = None,
         skip_low_yield: bool = False,
+        difficulty: str | None = None,
     ) -> None:
         """加载出生点清单并准备定位。
 
@@ -544,6 +544,8 @@ class BagelRouteWalker(BagelOperation):
                 每层约 6 MiB，23 层合计约 135 MiB，逐局加载会让内存随局数上涨。
             low_priority: 低优先级物品（类型 -> 选中的品质），开箱入箱与整理背包共用。
             skip_low_yield: 是否按 `LOW_YIELD_SKIP_MAX` 跳过低出货容器；路线试跑默认关闭。
+            difficulty: 本局难度；出生点识别只比较该难度会出现的出生点。
+                None 表示难度未知（路线试跑），比较全部出生点。
 
         Raises:
             ValueError: 出生点清单无法读取，或指定路线不存在、损坏、绑定的出生点未登记。
@@ -568,6 +570,8 @@ class BagelRouteWalker(BagelOperation):
             spawn.spawn_id == self.trial_route.spawn_id for spawn in self.spawns
         ):
             raise ValueError(f'路线绑定的出生点未登记：{self.trial_route.spawn_id}')
+        self.difficulty: str | None = difficulty
+        """本局难度；None 表示未知（路线试跑）。"""
         self.routes: list[BagelRoute] = []
         """本局执行的路线快照；识别出生点后才确定，只含一条。"""
         self.spawn: BagelSpawnPoint | None = None
@@ -905,19 +909,33 @@ class BagelRouteWalker(BagelOperation):
         self.position = (float(center[0]), float(center[1]))
         return self.position
 
-    def locate_at_spawns(self, map_id: str) -> tuple[float, float] | None:
-        """只在该地图已登记出生点附近重新定位同一帧小地图，并更新所在地图。
+    def spawn_candidates(self) -> list[BagelSpawnPoint]:
+        """出生点识别参与比较的出生点：本局难度会出现的那些；试跑只比较路线所在地图。"""
+        trial_map = next(
+            (spawn.map_id for spawn in self.spawns
+             if self.trial_route is not None and spawn.spawn_id == self.trial_route.spawn_id),
+            None,
+        )
+        return [
+            spawn for spawn in self.spawns
+            if spawn.appears_in(self.difficulty) and (trial_map is None or spawn.map_id == trial_map)
+        ]
 
-        黑水基地各分块墙线相似，全层搜索会把仓储区右上角的出生画面定到别的分块；
-        在登记位置附近比较，真出生点的评分明显高于其它出生点。
+    def locate_at_spawns(self, candidates: list[BagelSpawnPoint]) -> tuple[float, float] | None:
+        """只在候选出生点的识别半径内定位同一帧小地图，取最高分，并更新所在地图。
+
+        出生点是固定的几处：在它们之间比较，比全层搜索可靠。房间段试跑的房间入口用接缝半径。黑水基地各分块墙线相似，
+        全层搜索曾把仓储区右上角的出生画面定到别的分块。未加载的地图会被跳过。
 
         Returns:
-            命中时的全局坐标；没有出生点附近达到门槛时返回 None，调用方沿用全层结果。
+            命中时的全局坐标；没有候选出生点，或没有出生点附近达到门槛时返回 None。
         """
         anchors = [
             (spawn.layer, (round(spawn.x), round(spawn.y)), max(1, round(spawn.radius)))
-            for spawn in self.spawns if spawn.map_id == map_id
+            for spawn in candidates
         ]
+        if not anchors:
+            return None
         with self.perf.measure('定位'):
             result = self.locator.locate_at(self.minimap(), anchors)
         if result is None:
@@ -942,9 +960,10 @@ class BagelRouteWalker(BagelOperation):
     def anchor(self) -> OperationRoundResult:
         """识别出生点并确定本局路线，期间不移动角色。
 
-        每轮使用新截图定位一次。连续 ``SPAWN_CONFIRM_FRAMES`` 次得出相同结论才采用；
-        定位缺失或命中多个出生点时等下一帧，超过 ``SPAWN_OBSERVE_SECONDS`` 仍无结论则失败，
-        不按路线顺序任取一条。
+        每轮使用新截图，只在本局难度会出现的出生点的识别半径内比较，
+        取最高分。所有出生点附近都达不到门槛时，才用全层搜索判断角色是否在已登记出生点外。
+        连续 ``SPAWN_CONFIRM_FRAMES`` 次得出相同结论才采用；定位缺失或命中多个出生点时
+        等下一帧，超过 ``SPAWN_OBSERVE_SECONDS`` 仍无结论则失败，不按路线顺序任取一条。
         """
         now = self._route_time()
         if self.spawn_started_at is None:
@@ -953,14 +972,16 @@ class BagelRouteWalker(BagelOperation):
             reason = '定位失败' if self.spawn_last_match is None else self.spawn_last_match.describe()
             log.warning('贝果出生点识别：%.0f 秒内没有稳定结论（%s）', SPAWN_OBSERVE_SECONDS, reason)
             return self.round_fail(self.STATUS_SPAWN_FAILED, data=reason)
-        position = self.locate()
+        candidates = self.spawn_candidates()
+        position = self.locate_at_spawns(candidates)
+        if position is None:
+            # 兜底：出生点附近都不像时，用全层结果判断是否站在未登记的位置。
+            position = self.locate()
         if position is None:
             self.spawn_last_match = None
             self.spawn_streak = 0
             return self.round_wait('定位失败，等下一帧', wait=0.2)
-        if self.last_map_id == MAP_BLACKWATER:
-            position = self.locate_at_spawns(MAP_BLACKWATER) or position
-        match = match_spawn(self.spawns, self.last_map_id or '', position)
+        match = match_spawn(candidates, self.last_map_id or '', position)
         self.spawn_streak = self.spawn_streak + 1 if match.same_as(self.spawn_last_match) else 1
         self.spawn_last_match = match
         if match.kind == SPAWN_AMBIGUOUS or self.spawn_streak < SPAWN_CONFIRM_FRAMES:

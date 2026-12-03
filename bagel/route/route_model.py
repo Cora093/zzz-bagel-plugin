@@ -225,6 +225,8 @@ class BagelSpawnPoint:
     """识别半径（地图像素）：定位结果与出生点坐标的距离不超过它才算命中。"""
     initial_route: str | None = None
     """首次安装时默认开启的默认路线标识；None 表示首次安装时不开启任何路线。"""
+    difficulties: tuple[str, ...] = ()
+    """会出现该出生点的难度；空表示各难度都会出现。"""
 
     @property
     def map_id(self) -> str:
@@ -234,6 +236,10 @@ class BagelSpawnPoint:
     def distance_to(self, x: float, y: float) -> float:
         """与某个全局坐标的距离。"""
         return hypot(self.x - x, self.y - y)
+
+    def appears_in(self, difficulty: str | None) -> bool:
+        """该难度下是否会出现这个出生点；难度未知时一律算出现。"""
+        return difficulty is None or not self.difficulties or difficulty in self.difficulties
 
     def to_json(self) -> dict[str, Any]:
         """网页使用的出生点数据。"""

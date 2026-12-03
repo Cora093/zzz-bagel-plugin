@@ -53,17 +53,26 @@ def test_blackwater_spawn_minimaps() -> None:
         assert np.linalg.norm(np.subtract(hit[2], center)) <= 2, name
 
 
-def test_blackwater_spawn_anchored_search() -> None:
-    """在登记出生点附近比较：实机仓储区右上角全层搜索会落到别的分块，锚定搜索应认回自己的出生点。"""
+def _spawn_anchors(prefix: str, difficulty: str | None = None) -> list[tuple[str, tuple[int, int], int]]:
+    """按出生点清单生成限定搜索的锚点：所选地图、该难度会出现的出生点，半径取各点的识别半径。"""
     import yaml
 
     root = Path(__file__).resolve().parents[1]
-    directory = root / 'docs/materials/spawn_points'
     spawns = yaml.safe_load((root / 'bagel/assets/game_data/bagel/spawn_points.yml').read_text(encoding='utf-8'))
-    anchors = [
+    return [
         (item['layer'], (item['x'], item['y']), item['radius'])
-        for item in spawns['spawn_points'] if item['layer'].startswith('黑水基地/')
+        for item in spawns['spawn_points']
+        if item['layer'].startswith(prefix)
+        and (difficulty is None or difficulty in (item.get('difficulties') or [difficulty]))
     ]
+
+
+def test_blackwater_spawn_anchored_search() -> None:
+    """在登记出生点附近比较：实机仓储区右上角全层搜索会落到别的分块，限定搜索应认回自己的出生点。"""
+    directory = Path(__file__).resolve().parents[1] / 'docs/materials/spawn_points'
+    anchors = _spawn_anchors('黑水基地/')
+    hard = _spawn_anchors('黑水基地/', '困难')
+    assert len(anchors) == 5 and len(hard) == 3
     layers = load_map_locators()
     for name, center in (
         ('maintenance_tops', (299, 399)),
@@ -77,9 +86,10 @@ def test_blackwater_spawn_anchored_search() -> None:
     ):
         with Image.open(directory / f'blackwater_{name}.webp') as image:
             minimap = np.asarray(image.convert('RGB'))
-        hit = MultiMapLocator(layers).locate_at(minimap, anchors)
-        assert hit is not None, name
-        assert np.linalg.norm(np.subtract(hit[2], center)) <= 3, name
+        for candidates in (anchors, hard) if name.startswith('maintenance') else (anchors,):
+            hit = MultiMapLocator(layers).locate_at(minimap, candidates)
+            assert hit is not None, name
+            assert np.linalg.norm(np.subtract(hit[2], center)) <= 3, name
 
     with Image.open(directory / 'blackwater_warehouse_ne_live.webp') as image:
         minimap = np.asarray(image.convert('RGB'))
@@ -90,6 +100,53 @@ def test_blackwater_spawn_anchored_search() -> None:
     with Image.open(directory / record['frame']) as image:
         janus = np.asarray(image.convert('RGB'))[206:407, 1533:1734]
     assert MultiMapLocator(layers).locate_at(janus, anchors) is None
+
+
+def test_janus_spawn_anchored_search() -> None:
+    """雅努斯五张出生画面在全部登记出生点附近比较时，都应认回自己的位置。"""
+    directory = Path(__file__).resolve().parents[1] / 'docs/materials/spawn_points'
+    anchors = _spawn_anchors('雅努斯幻境/')
+    layers = load_map_locators(map_id='雅努斯幻境')
+    for record in json.loads((directory / 'positions.json').read_text(encoding='utf-8')):
+        expected = record['hits'][0]
+        with Image.open(directory / record['frame']) as image:
+            minimap = np.asarray(image.convert('RGB'))[206:407, 1533:1734]
+        hit = MultiMapLocator(layers).locate_at(minimap, anchors)
+        assert hit is not None, record['frame']
+        assert hit[0].name == expected['layer'], record['frame']
+        assert np.linalg.norm(np.subtract(hit[2], expected['center'])) <= 2, record['frame']
+
+
+def test_spawn_baseline_anchored_search() -> None:
+    """三张地图每个登记出生点的实机小地图，在本局会出现的出生点附近比较时，都应认回自己。"""
+    import yaml
+
+    root = Path(__file__).resolve().parents[1]
+    directory = root / 'docs/materials/spawn_points/baseline'
+    spawns = {
+        item['id']: item
+        for item in yaml.safe_load(
+            (root / 'bagel/assets/game_data/bagel/spawn_points.yml').read_text(encoding='utf-8')
+        )['spawn_points']
+    }
+    index = json.loads((directory / 'index.json').read_text(encoding='utf-8'))
+    assert {record['spawn_id'] for record in index} == set(spawns)
+    layers: dict[str, list[MapLocator]] = {}
+    for record in index:
+        spawn = spawns[record['spawn_id']]
+        map_id = spawn['layer'].split('/')[0]
+        layers.setdefault(map_id, load_map_locators(map_id=map_id))
+        with Image.open(directory / record['file']) as image:
+            minimap = np.asarray(image.convert('RGB'))
+        for difficulty in (None, *(spawn.get('difficulties') or ())):
+            anchors = _spawn_anchors(f'{map_id}/', difficulty)
+            hit = MultiMapLocator(layers[map_id]).locate_at(minimap, anchors)
+            assert hit is not None, (record['file'], difficulty)
+            assert hit[0].name == spawn['layer'], (record['file'], difficulty)
+            assert np.linalg.norm(np.subtract(hit[2], (spawn['x'], spawn['y']))) <= 2, (record['file'], difficulty)
+        if record['global_search'] != 'correct':
+            hit = MultiMapLocator(layers[map_id]).locate(minimap)
+            assert hit is not None and hit[0].name != spawn['layer'], '本帧用来复现全层搜索的误判'
 
 
 def test_valid_windows_matches_brute_force() -> None:

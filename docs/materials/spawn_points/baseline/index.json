@@ -1,0 +1,154 @@
+[
+ {
+  "file": "windworn_highway_low.webp",
+  "spawn_id": "windworn_highway_low",
+  "date": "2026-12-02",
+  "video_time": "00:13:14.633",
+  "score": 0.49,
+  "global_search": "correct"
+ },
+ {
+  "file": "bunless_bae_town_west.webp",
+  "spawn_id": "bunless_bae_town_west",
+  "date": "2026-12-02",
+  "video_time": "00:08:22.533",
+  "score": 0.336,
+  "global_search": "correct"
+ },
+ {
+  "file": "windworn_highway_high.webp",
+  "spawn_id": "windworn_highway_high",
+  "date": "2026-12-02",
+  "video_time": "00:04:41.800",
+  "score": 0.356,
+  "global_search": "correct"
+ },
+ {
+  "file": "bunless_bae_town_east.webp",
+  "spawn_id": "bunless_bae_town_east",
+  "date": "2026-12-02",
+  "video_time": "00:09:37.100",
+  "score": 0.434,
+  "global_search": "correct"
+ },
+ {
+  "file": "bahamut_warehouse_east.webp",
+  "spawn_id": "bahamut_warehouse_east",
+  "date": "2026-12-02",
+  "video_time": "00:18:55.467",
+  "score": 0.336,
+  "global_search": "correct"
+ },
+ {
+  "file": "bahamut_warehouse_north.webp",
+  "spawn_id": "bahamut_warehouse_north",
+  "date": "2026-12-02",
+  "video_time": "00:00:47.833",
+  "score": 0.463,
+  "global_search": "correct"
+ },
+ {
+  "file": "janus_video_store.webp",
+  "spawn_id": "janus_video_store",
+  "date": "2026-12-02",
+  "video_time": "00:11:04.667",
+  "score": 0.55,
+  "global_search": "correct"
+ },
+ {
+  "file": "janus_worksite_depths.webp",
+  "spawn_id": "janus_worksite_depths",
+  "date": "2026-12-02",
+  "video_time": "00:04:56.600",
+  "score": 0.379,
+  "global_search": "correct"
+ },
+ {
+  "file": "janus_south_station.webp",
+  "spawn_id": "janus_south_station",
+  "date": "2026-12-01",
+  "video_time": "00:11:29.967",
+  "score": 0.5,
+  "global_search": "correct"
+ },
+ {
+  "file": "janus_worksite_station.webp",
+  "spawn_id": "janus_worksite_station",
+  "date": "2026-11-30",
+  "video_time": "00:43:57.100",
+  "score": 0.532,
+  "global_search": "correct"
+ },
+ {
+  "file": "janus_construction.webp",
+  "spawn_id": "janus_construction",
+  "date": "2026-12-01",
+  "video_time": "00:09:44.167",
+  "score": 0.556,
+  "global_search": "correct"
+ },
+ {
+  "file": "blackwater_maintenance_tops.webp",
+  "spawn_id": "blackwater_maintenance_tops",
+  "date": "2026-12-02",
+  "video_time": "00:11:03.467",
+  "score": 0.319,
+  "global_search": "correct"
+ },
+ {
+  "file": "blackwater_maintenance_sewer.webp",
+  "spawn_id": "blackwater_maintenance_sewer",
+  "date": "2026-12-02",
+  "video_time": "00:05:30.367",
+  "score": 0.367,
+  "global_search": "correct"
+ },
+ {
+  "file": "blackwater_maintenance_d23.webp",
+  "spawn_id": "blackwater_maintenance_d23",
+  "date": "2026-12-02",
+  "video_time": "00:27:40.167",
+  "score": 0.454,
+  "global_search": "correct"
+ },
+ {
+  "file": "blackwater_warehouse_ne_hard1.webp",
+  "spawn_id": "blackwater_warehouse_ne",
+  "date": "2026-12-02",
+  "video_time": "00:19:24.800",
+  "score": 0.221,
+  "global_search": "黑水基地/Layer02_1 (398, 961)"
+ },
+ {
+  "file": "blackwater_warehouse_ne_hard2.webp",
+  "spawn_id": "blackwater_warehouse_ne",
+  "date": "2026-12-02",
+  "video_time": "00:18:33.667",
+  "score": 0.228,
+  "global_search": "黑水基地/Layer02_1 (379, 1032)"
+ },
+ {
+  "file": "blackwater_warehouse_ne_hard3.webp",
+  "spawn_id": "blackwater_warehouse_ne",
+  "date": "2026-12-02",
+  "video_time": "00:13:31.267",
+  "score": 0.23,
+  "global_search": "黑水基地/Layer02_1 (398, 961)"
+ },
+ {
+  "file": "blackwater_warehouse_ne.webp",
+  "spawn_id": "blackwater_warehouse_ne",
+  "date": "2026-12-02",
+  "video_time": "00:07:38.700",
+  "score": 0.247,
+  "global_search": "correct"
+ },
+ {
+  "file": "blackwater_warehouse_sw.webp",
+  "spawn_id": "blackwater_warehouse_sw",
+  "date": "2026-12-02",
+  "video_time": "00:14:27.667",
+  "score": 0.305,
+  "global_search": "correct"
+ }
+]
