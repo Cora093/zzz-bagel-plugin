@@ -88,6 +88,7 @@ def _blackwater_texture(rgb: MatLike, valid: MatLike) -> MatLike:
     walls = gray * np.clip((low - 36) / 48, 0, 1) * np.clip((175 - high) / 50, 0, 1)
     horizontal = cv2.morphologyEx(walls, cv2.MORPH_OPEN, np.ones((1, 9), np.uint8))
     vertical = cv2.morphologyEx(walls, cv2.MORPH_OPEN, np.ones((9, 1), np.uint8))
+    valid = valid.copy()  # 只在本函数里挖掉角色箭头，不改调用方的掩码。
     height, width = valid.shape
     cv2.circle(valid, (width // 2, height // 2), 12, 0, -1)
     return high_pass(100 * np.maximum(horizontal, vertical)) * valid
