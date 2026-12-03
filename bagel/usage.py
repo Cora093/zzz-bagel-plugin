@@ -230,8 +230,7 @@ def log_start(config: BagelConfig, room_name: str | None = None) -> None:
             )
     else:
         log.info(
-            '即将进入%s%s。成功次数上限：%s。连续失败上限：%s。',
-            config.map_name,
+            '即将进入雅努斯%s。成功次数上限：%s。连续失败上限：%s。',
             config.difficulty,
             limit,
             config.max_consecutive_failures,

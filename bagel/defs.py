@@ -103,10 +103,7 @@ DEFAULT_MODE: str = MODE_RUN
 
 MAP_JANUS: str = '雅努斯幻境'
 MAP_OUTSKIRTS: str = '城郊幻境'
-MAP_BLACKWATER: str = '黑水基地'
-MAPS: tuple[str, ...] = (MAP_JANUS, MAP_OUTSKIRTS, MAP_BLACKWATER)
-#: 选图页的地图页签区域名。没有登记的地图没有点击模板，选图时只核对不代点。
-MAP_TAB_AREAS: dict[str, str] = {MAP_JANUS: '雅努斯', MAP_OUTSKIRTS: '城郊幻境'}
+MAPS: tuple[str, ...] = (MAP_JANUS, MAP_OUTSKIRTS)
 #: 开房卡模式固定的难度。
 KEYCARD_DIFFICULTY: str = DIFFICULTY_HAZARD
 #: 每种模式的默认地图：配置缺 ``map`` 时用。跑刀两张图都能选；开房卡的地图跟着房间走，
