@@ -204,30 +204,36 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
 )
 
 
-def log_start(config: BagelConfig, room_name: str | None = None) -> None:
+def log_start(config: BagelConfig, room_names: list[str] | None = None) -> None:
     """仅在配置和资源校验通过后说明本次将执行的动作。
 
     Args:
         config: 本次任务的配置。
-        room_name: 开房卡模式的房间显示名称；跑刀为 None。
+        room_names: 开房卡模式的房间显示名称，按优先级排列；跑刀为 None。
     """
     limit = str(config.max_success_rounds) if config.max_success_rounds else '不限'
     if config.is_keycard:
         log.info(
-            '开房卡模式：即将进入城郊幻境%s，开「%s」。成功局数上限：%s。连续失败上限：%s。'
+            '开房卡模式：即将进入%s%s，按顺序开「%s」，每局开 1 个。成功局数上限：%s。连续失败上限：%s。'
             '成功指刷开房卡门且有物资入仓。',
-            config.run_difficulty, room_name or config.keycard_room, limit, config.max_consecutive_failures,
+            config.map_name, config.run_difficulty, '、'.join(room_names or config.keycard_rooms),
+            limit, config.max_consecutive_failures,
         )
+        log.info('每局按出生点，去排在最前、有卡且开启了入口段的房间；都去不了就退出重开。')
         if config.auto_buy_keycard:
-            log.info('自动购买房卡：开启，缺卡时自动前往常驻商店购买 %s 张（上限 30 张）。', config.buy_keycard_count)
+            log.info(
+                '自动购买房卡：开启，已选房间都没卡时一次去常驻商店，每个房间买 %s 张（上限 30 张）。',
+                config.buy_keycard_count,
+            )
         else:
-            log.info('仓库没有该房间的卡（不自动购买）或刷卡处显示没有该卡时任务结束。')
+            log.info('已选房间都没有可用的卡时任务结束。')
+        log.info('刷卡处显示没有某个房间的卡时，退出入仓，本次运行不再去这个房间。')
         log.info(
-            '开房卡不再把卡放进安全箱：卡留在仓库，局内直接刷。入场前和每局结算后读邦邦卡包里该房间的卡张数（含仓库与安全箱）。'
+            '开房卡不再把卡放进安全箱：卡留在仓库，局内直接刷。入场前和每局结算后读邦邦卡包里已选房间的卡张数（含仓库与安全箱）。'
         )
         if config.keycard_reserve > 0:
             log.info(
-                '保留张数：%s。卡包里该房间的卡不多于 %s 张就不再入场，任务结束（开启自动购买时先去买）。',
+                '保留张数：%s。某个房间的卡不多于 %s 张就不再去；已选房间都这样时任务结束（开启自动购买时先去买）。',
                 config.keycard_reserve, config.keycard_reserve,
             )
     else:

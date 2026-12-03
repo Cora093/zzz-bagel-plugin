@@ -16,6 +16,8 @@ from .open_compendium import BagelOpenCompendium
 from .operation import BagelOperation
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from one_dragon.base.operation.context_event_bus import ContextEventItem
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
@@ -73,6 +75,37 @@ def buy_count_for_capacity(wanted: int, capacity: tuple[int, int] | None) -> int
     return max(0, min(wanted, total - used))
 
 
+def plan_keycard_orders(
+    rooms: Sequence[str], wanted: int, capacity: tuple[int, int] | None,
+) -> list[tuple[str, int]]:
+    """按优先级把仓库空位分给要买卡的房间。
+
+    门禁卡在仓库里一张占一格，放不下的卡会进背包。每个房间最多买 ``wanted`` 张，
+    空位不够时排在后面的房间少买或不买。读不到空位时只给第一个房间买 1 张。
+
+    Args:
+        rooms: 要买卡的房间，按优先级排列。
+        wanted: 配置的每个房间购买张数。
+        capacity: 核对库存时读到的仓库 ``(占用, 容量)``；读不到为 None。
+
+    Returns:
+        ``(房间, 张数)`` 列表，只含张数大于 0 的房间；空列表表示仓库已满或没有要买的房间。
+    """
+    if not rooms:
+        return []
+    if capacity is None:
+        return [(rooms[0], 1)]
+    free = max(0, capacity[1] - capacity[0])
+    orders: list[tuple[str, int]] = []
+    for room in rooms:
+        count = min(wanted, free)
+        if count <= 0:
+            break
+        orders.append((room, count))
+        free -= count
+    return orders
+
+
 def card_title_score(text: str, target: str) -> float:
     """商品标题与目标卡名的相似度：去掉空格和间隔号后，LCS 长度除以较长串长度。"""
     clean_text = text.replace(' ', '').replace('·', '')
@@ -84,38 +117,65 @@ def card_title_score(text: str, target: str) -> float:
 
 
 class BagelBuyKeycard(BagelOperation):
-    """自动前往主页面的商店购买指定房间的门禁卡。
+    """自动前往主页面的商店，一次购买一个或多个房间的门禁卡。
 
     具体流程：
     1. 确保停在贝果计划-主页面（若在仓库/备战/选图则退回，若在大世界则通过快捷手册进入）；
     2. 点击右侧「商店」卡片进入大富豪商店；
     3. 左侧选择「常驻商店」，上方选择「门卡专柜」；
-    4. 下滑商品列表，OCR 识别匹配目标房间名称的房卡；
+    4. 下滑商品列表，OCR 识别匹配当前房间名称的房卡；
     5. 点击房卡呼出「兑换确认」弹窗；
     6. 点击「+」调整购买数量至指定数量（上限 30 张）；
     7. 点击「确认」完成购买，处理可能的「获得」提示；
-    8. 点击左上角返回，回到主页面。
+    8. 还有下一个房间时，把商品列表滑回顶部，回到第 4 步；
+    9. 全部买完后点击左上角返回，回到主页面。
+
+    某个房间失败时停止，已买到的保留在 ``bought`` 里。
     """
 
-    def __init__(self, ctx: ZContext, room_name: str, count: int = 1) -> None:
+    def __init__(self, ctx: ZContext, orders: Sequence[tuple[str, int]]) -> None:
         """
         Args:
             ctx: 绝区零上下文。
-            room_name: 房间显示名称（与商店内房卡名称对应）。
-            count: 购买数量，上限 30 张。
+            orders: 依次购买的 ``(房间显示名称, 张数)``；名称与商店内房卡名称对应，张数上限 30 张。
         """
-        super().__init__(ctx, op_name='贝果-购买门禁卡', timeout_seconds=120)
-        self.room_name: str = room_name
-        self.count: int = max(1, min(count, 30))
+        if not orders:
+            raise ValueError('没有要买的门禁卡')
+        super().__init__(ctx, op_name='贝果-购买门禁卡', timeout_seconds=120 + 60 * (len(orders) - 1))
+        self.orders: tuple[tuple[str, int], ...] = tuple((name, max(1, min(count, 30))) for name, count in orders)
+        self.bought: list[tuple[str, int]] = []
+        """已确认买到的 ``(房间显示名称, 张数)``。"""
+        self._order_index: int = 0
         self._scroll_count: int = 0
+        self._scroll_back: int = 0
+        """换下一个房间前，还要把商品列表往回滑几次。"""
+        self._gain_seen: bool = False
+        """这一笔是否见过「获得」弹窗。"""
+        self._clear_frames: int = 0
+        """这一笔确认后，既没有「获得」弹窗也没有兑换弹窗的帧数。"""
         self._dialog_checks: int = 0
         self._finish_checks: int = 0
         self._exchange_paused: Event = Event()
 
+    @property
+    def room_name(self) -> str:
+        """当前要买的房间显示名称。"""
+        return self.orders[self._order_index][0]
+
+    @property
+    def count(self) -> int:
+        """当前房间要买的张数。"""
+        return self.orders[self._order_index][1]
+
     def handle_init(self) -> None:
         """每次运行重置计数与状态。"""
         super().handle_init()
+        self.bought = []
+        self._order_index = 0
         self._scroll_count = 0
+        self._scroll_back = 0
+        self._gain_seen = False
+        self._clear_frames = 0
         self._dialog_checks = 0
         self._finish_checks = 0
         self._exchange_paused.clear()
@@ -227,11 +287,21 @@ class BagelBuyKeycard(BagelOperation):
         return best_rect
 
     @node_from(from_name='切换门卡专柜')
+    @node_from(from_name='处理购买结果并返回', status='购买下一个房间的房卡')
     @operation_node(name='查找并选择房卡', timeout_seconds=30)
     def find_and_select_card(self) -> OperationRoundResult:
-        """在商品列表中查找对应房卡；未显示则下滑列表。"""
+        """在商品列表中查找对应房卡；未显示则下滑列表。换房间后先滑回顶部再找。"""
         # 准备打开一笔新的兑换，先前在商品列表里的暂停不影响新弹窗的数量。
         self._exchange_paused.clear()
+        if self._scroll_back > 0:
+            self._scroll_back -= 1
+            # 以 300 像素/s 的速度向下拖拽 500 像素使列表上滑；滑过顶部不影响。
+            self.ctx.controller.drag_to(
+                start=Point(1100, 250),
+                end=Point(1100, 750),
+                duration=500.0 / 300.0,
+            )
+            return self.round_wait('商品列表滑回顶部', wait=0.5)
         rect = self._match_card_rect()
         if rect is not None:
             click_point = Point(rect.center.x, rect.center.y + 40)
@@ -343,6 +413,7 @@ class BagelBuyKeycard(BagelOperation):
         """
         # 处理可能出现的「获得」提示弹窗
         if any('获得' in text for text in self._ocr_texts(GAIN_TITLE_RECT)):
+            self._gain_seen = True
             log.info('关闭房卡获得提示弹窗')
             self.ctx.controller.click(Point(960, 950))
             return self.round_wait('等待获得弹窗关闭', wait=0.6)
@@ -356,6 +427,23 @@ class BagelBuyKeycard(BagelOperation):
                 return self.round_fail('房卡兑换未完成，可能齿轮硬币不足')
             return self.round_wait('等待兑换确认弹窗关闭', wait=0.6)
 
+        if len(self.bought) <= self._order_index:
+            # 「获得」弹窗已关、兑换弹窗不在：这一笔已买到。没见过「获得」弹窗时多看一帧，防止弹窗晚出现。
+            self._clear_frames += 1
+            if not self._gain_seen and self._clear_frames < 2:
+                return self.round_wait('确认获得弹窗未出现', wait=0.6)
+            self._gain_seen = False
+            self._clear_frames = 0
+            self.bought.append((self.room_name, self.count))
+            log.info('已购买「%s」房卡 %s 张', self.room_name, self.count)
+            if self._order_index + 1 < len(self.orders):
+                self._order_index += 1
+                self._dialog_checks = 0
+                self._finish_checks = 0
+                self._scroll_back = self._scroll_count + 1
+                self._scroll_count = 0
+                return self.round_success('购买下一个房间的房卡')
+
         # 已在商店，点击返回回到主页面
         if self._in_shop():
             self.ctx.controller.click(SHOP_BACK_POS)
@@ -363,8 +451,9 @@ class BagelBuyKeycard(BagelOperation):
 
         # 检查是否已回到主页面
         if self._at_main_page():
-            log.info('已成功购买「%s」房卡 %s 张并返回主页面', self.room_name, self.count)
-            return self.round_success(f'已成功购买 {self.room_name} 房卡 {self.count} 张')
+            summary = '、'.join(f'{name} {count} 张' for name, count in self.bought)
+            log.info('已购买房卡并返回主页面：%s', summary)
+            return self.round_success(f'已成功购买房卡：{summary}')
 
         # 兜底返回
         self.round_by_click_area('菜单', '返回')

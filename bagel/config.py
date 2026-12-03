@@ -120,17 +120,33 @@ class BagelConfig(ApplicationConfig):
         return None
 
     @property
-    def keycard_room(self) -> str:
-        """开房卡模式的目标房间标识，对应 ``keycard_rooms.yml`` 的 ``id``；未选为空串。"""
-        value = self.get('keycard_room', '')
-        return value if type(value) is str else ''
+    def keycard_rooms(self) -> list[str]:
+        """开房卡模式的目标房间标识，对应 ``keycard_rooms.yml`` 的 ``id``；列表顺序即优先级。
 
-    @keycard_room.setter
-    def keycard_room(self, value: str) -> None:
-        """保存目标房间；是否已登记由启动检查对照房间清单确认。"""
-        if type(value) is not str:
-            raise ValueError('keycard_room 必须是文本')
-        self.update('keycard_room', value)
+        没有 ``keycard_rooms`` 时沿用旧的单房间 ``keycard_room``。非文本、空串和重复项跳过；未选为空列表。
+        """
+        value = self.get('keycard_rooms', None)
+        if value is None:
+            old = self.get('keycard_room', '')
+            return [old] if type(old) is str and old else []
+        if type(value) is not list:
+            return []
+        rooms: list[str] = []
+        for item in value:
+            if type(item) is str and item and item not in rooms:
+                rooms.append(item)
+        return rooms
+
+    @keycard_rooms.setter
+    def keycard_rooms(self, value: list[str]) -> None:
+        """保存目标房间及顺序，并删除旧的单房间字段；是否已登记由启动检查对照房间清单确认。"""
+        if type(value) is not list or any(type(item) is not str or not item for item in value):
+            raise ValueError('keycard_rooms 必须是房间标识列表')
+        if len(set(value)) != len(value):
+            raise ValueError('keycard_rooms 不能重复')
+        if isinstance(self.data, dict):
+            self.data.pop('keycard_room', None)
+        self.update('keycard_rooms', list(value))
 
     @property
     def keycard_reserve(self) -> int:
@@ -413,8 +429,16 @@ class BagelConfig(ApplicationConfig):
         problem = self.stored_mode_map_problem()
         if problem is not None:
             raise ValueError(f'{problem}；打开设置页会改回默认值，确认后再运行')
-        if self.is_keycard and not self.keycard_room:
-            raise ValueError('开房卡模式还没有选择房间')
+        if self.is_keycard:
+            stored = self.get('keycard_rooms', None)
+            if stored is not None and (
+                type(stored) is not list or any(type(item) is not str or not item for item in stored)
+            ):
+                raise ValueError('keycard_rooms 必须是房间标识列表')
+            if stored is not None and len(set(stored)) != len(stored):
+                raise ValueError('keycard_rooms 不能重复')
+            if not self.keycard_rooms:
+                raise ValueError('开房卡模式还没有选择房间')
         reserve = self.get('keycard_reserve', 0)
         if type(reserve) is not int or not 0 <= reserve <= 999:
             raise ValueError('keycard_reserve 必须是 0 至 999 的整数')

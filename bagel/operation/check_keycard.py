@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from one_dragon.base.operation.operation_edge import node_from
@@ -26,6 +27,8 @@ from ..vision.screen import parse_capacity_pair, read_area
 from .operation import BagelOperation
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Sequence
+
     from one_dragon.base.geometry.rectangle import Rect
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
@@ -41,58 +44,74 @@ TAB_CLICK_MAX: int = 3
 CELL_CLICK_MAX: int = 2
 """复核卡名时最多点同一格两次，未选中就略过。"""
 COUNT_READ_MAX: int = 3
-"""认出目标卡后，读不清持有张数时最多重读几帧。"""
+"""认出卡格后，读不清持有张数时最多重读几帧。"""
 CELL_SETTLE_SECONDS: float = 0.5
 """点卡格后等右侧详情切换的时间。"""
 
 
-class BagelCheckKeycard(BagelOperation):
-    """打开邦邦卡包，读目标房间门禁卡的持有张数，读完关闭卡包。
+@dataclass(frozen=True)
+class KeycardStock:
+    """一次读卡包的结果：各已选房间的持有张数和仓库占用。"""
 
-    持有张数包含仓库和安全箱里的卡。优先用卡面定位，读取同一帧中该格下方的张数。
-    模板未确认时，逐格核对选中高亮和右侧卡名，再读选中格的张数。
-    张数为 0 以 ``STATUS_NO_CARD`` 结束；不多于 ``reserve`` 以 ``STATUS_RESERVE`` 结束；
-    否则以 ``STATUS_OK`` 成功，``data`` 为张数。两个停止状态的 ``data`` 是仓库 ``(占用, 容量)``，
-    读不到为 None，供自动买卡定张数。
+    counts: dict[str, int | None]
+    """房间标识 -> 持有张数；没找到卡或读不清张数为 None。"""
+    capacity: tuple[int, int] | None
+    """仓库 ``(占用, 容量)``；读不到为 None，自动买卡按它定张数。"""
+
+
+class BagelCheckKeycard(BagelOperation):
+    """打开邦邦卡包，读所选地图页上各已选房间门禁卡的持有张数，读完关闭卡包。
+
+    持有张数包含仓库和安全箱里的卡。先用卡面模板在同一帧定位各房间的卡格，读格下方的张数；
+    模板认不出的房间，再逐格核对选中高亮和右侧卡名，读选中格的张数。找不到或读不清的房间记为未知。
+
+    结果的 ``data`` 是 ``KeycardStock``。至少一个房间可用（张数未知，或多于 ``reserve``，
+    且不在 ``unavailable`` 里）时以 ``STATUS_OK`` 成功；全部房间都已读到且没有可用的卡时以
+    ``STATUS_NONE_AVAILABLE`` 结束；一个房间都没读到时按读取失败结束，``data`` 为 None。
 
     ``from_prepare`` 为真时从备战页进出仓库；否则就在当前仓库（结算仓库）读，读完不离开。
     无论读到什么，结束前都会关掉卡包。
     """
 
     STATUS_OK: str = '房卡库存充足'
-    STATUS_NO_CARD: str = '仓库没有该房间的门禁卡'
-    STATUS_RESERVE: str = '仓库该房间的门禁卡已到保留张数'
-    STOP_STATUSES: tuple[str, ...] = (STATUS_NO_CARD, STATUS_RESERVE)
+    STATUS_NONE_AVAILABLE: str = '仓库没有可用的已选房间门禁卡'
+    STOP_STATUSES: tuple[str, ...] = (STATUS_NONE_AVAILABLE,)
     """仓库没有可用的卡：调用方应买卡或正常结束任务。"""
 
     def __init__(
-        self, ctx: ZContext, map_name: str, room_name: str, *, from_prepare: bool, reserve: int = 0,
-        room_id: str = '',
+        self, ctx: ZContext, map_name: str, rooms: Sequence[tuple[str, str]], *, from_prepare: bool,
+        reserve: int = 0, unavailable: Collection[str] = (),
     ) -> None:
         """
         Args:
             map_name: 房间所在地图，决定点卡包里的哪个页签。
-            room_name: 房间显示名称，与卡包详情里的卡名一致。
-            room_id: 房间标识，用于定位卡包模板；缺省时按卡名复核。
+            rooms: 要读的房间 ``(标识, 显示名称)``，按优先级排列。标识用于定位卡面模板，
+                显示名称与卡包详情里的卡名一致，模板认不出时按卡名复核。
             from_prepare: 是否从备战页进入仓库并在读完后返回备战。
             reserve: 保留张数；持有张数不多于它就按没有可用的卡处理。
+            unavailable: 照常读张数、但不算作可用的房间，例如本次运行刷卡处已显示没卡的房间。
         """
         super().__init__(ctx, op_name='贝果-核对房卡库存', timeout_seconds=90)
         self.map_name: str = map_name
-        self.room_name: str = room_name
-        self.room_id: str = room_id
+        self.rooms: tuple[tuple[str, str], ...] = tuple(rooms)
         self.from_prepare: bool = from_prepare
         self.reserve: int = reserve
+        self.unavailable: frozenset[str] = frozenset(unavailable)
         self.capacity: tuple[int, int] | None = None
-        self.count: int | None = None
+        self.counts: dict[str, int | None] = {}
+        """已有结论的房间 -> 张数；放弃读取的房间值为 None。"""
         self.outcome: OperationRoundResult | None = None
         self._filter_clicks: int = 0
         self._pack_clicks: int = 0
         self._close_clicks: int = 0
         self._viewing_backpack: bool = False
         self._tab_clicks: int = 0
+        self._template_cells: dict[str, int] | None = None
+        """卡面模板定位到的房间 -> 卡格；页签确认后匹配一次，之前为 None。"""
+        self._template_reads: int = 0
         self._cell: int = 0
         self._cell_clicks: int = 0
+        self._title_room: str | None = None
         self._title_confirmed: bool = False
         self._count_reads: int = 0
 
@@ -100,13 +119,15 @@ class BagelCheckKeycard(BagelOperation):
         """重复执行时清除前次读数与进度。"""
         super().handle_init()
         self.capacity = None
-        self.count = None
+        self.counts = {}
         self.outcome = None
         self._filter_clicks = 0
         self._pack_clicks = 0
         self._close_clicks = 0
         self._viewing_backpack = False
         self._tab_clicks = 0
+        self._template_cells = None
+        self._template_reads = 0
         self._visit_cell(0)
 
     def _at_warehouse(self) -> bool:
@@ -179,7 +200,7 @@ class BagelCheckKeycard(BagelOperation):
     @node_from(from_name='打开卡包')
     @operation_node(name='读取房卡张数', timeout_seconds=40)
     def read_count(self) -> OperationRoundResult:
-        """确认地图页签后，同一帧匹配卡格并读张数。"""
+        """确认地图页签后，先按卡面模板读各房间，模板认不出的再逐格核对卡名。"""
         tab = MAP_TAB_POS.get(self.map_name)
         if tab is None:
             return self._conclude(self.round_fail(f'卡包没有「{self.map_name}」页签'))
@@ -192,55 +213,130 @@ class BagelCheckKeycard(BagelOperation):
             self._visit_cell(0)
             self.ctx.controller.click(tab, press_time=0.05)
             return self.round_wait('等待目标地图页签高亮', wait=0.8)
-        if self.room_id:
-            cell = match_pack_card(self.last_screenshot, self.room_id)
+        if self._template_cells is None:
+            self._template_cells = self._match_templates()
+        waiting = self._read_template_counts()
+        if waiting is not None:
+            return waiting
+        if self._pending_rooms():
+            return self._read_count_by_title()
+        return self._conclude(self._stock_outcome())
+
+    def _match_templates(self) -> dict[str, int]:
+        """在同一帧里给每个房间找卡格；两个房间落到同一格时都不采用，改按卡名复核。"""
+        cells: dict[str, int] = {}
+        for room_id, _name in self.rooms:
+            cell = match_pack_card(self.last_screenshot, room_id)
             if cell is not None:
-                return self._read_cell_count(cell, '卡面模板')
-        return self._read_count_by_title()
+                cells[room_id] = cell
+        taken = list(cells.values())
+        return {room_id: cell for room_id, cell in cells.items() if taken.count(cell) == 1}
+
+    def _read_template_counts(self) -> OperationRoundResult | None:
+        """读模板定位到的卡格下方张数；有读不清的就重读，次数用完记为未知。读完返回 None。"""
+        assert self._template_cells is not None
+        unread = [
+            (room_id, name) for room_id, name in self.rooms
+            if room_id in self._template_cells and room_id not in self.counts
+        ]
+        missing: list[str] = []
+        for room_id, name in unread:
+            cell = self._template_cells[room_id]
+            if not self._record_count(room_id, name, cell, '卡面模板'):
+                missing.append(name)
+        if not missing:
+            return None
+        self._template_reads += 1
+        if self._template_reads < COUNT_READ_MAX:
+            return self.round_wait('重读持有张数', wait=0.3)
+        for room_id, name in unread:
+            if room_id not in self.counts:
+                self.counts[room_id] = None
+                log.warning('贝果房卡库存：认出「%s」但读不清持有张数，记为未知', name)
+        return None
+
+    def _pending_rooms(self) -> list[tuple[str, str]]:
+        """还没有结论的房间。"""
+        return [(room_id, name) for room_id, name in self.rooms if room_id not in self.counts]
 
     def _visit_cell(self, index: int) -> None:
         """换格后清除前一个卡格的点击、卡名和张数读数进度。"""
         self._cell = index
         self._cell_clicks = 0
+        self._title_room = None
         self._title_confirmed = False
         self._count_reads = 0
 
+    def _next_cell(self, reason: str) -> OperationRoundResult:
+        """看下一格，跳过模板已经定位的卡格。"""
+        taken = set((self._template_cells or {}).values())
+        index = self._cell + 1
+        while index in taken:
+            index += 1
+        self._visit_cell(index)
+        return self.round_wait(reason, wait=0.05)
+
     def _read_count_by_title(self) -> OperationRoundResult:
-        """模板读不准时，先确认选中格，再复核右侧卡名。"""
+        """模板认不出的房间：逐格确认选中格，再用右侧卡名对上房间，读该格张数。"""
+        if self._cell in set((self._template_cells or {}).values()):
+            return self._next_cell('该格已按卡面读过，看下一格')
         if self._cell >= CELL_COUNT:
-            return self._conclude(self._fail(f'卡包「{self.map_name}」页里没找到「{self.room_name}」'))
+            for room_id, name in self._pending_rooms():
+                self.counts[room_id] = None
+                log.warning('贝果房卡库存：卡包「%s」页里没找到「%s」，记为未知', self.map_name, name)
+            return self._conclude(self._stock_outcome())
         if selected_pack_cell(self.last_screenshot) != self._cell:
             if self._cell_clicks >= CELL_CLICK_MAX:
-                self._visit_cell(self._cell + 1)
-                return self.round_wait('卡格未选中，检查下一格', wait=0.05)
+                return self._next_cell('卡格未选中，检查下一格')
+            self._title_room = None
             self._title_confirmed = False
             self._cell_clicks += 1
             self.ctx.controller.click(cell_center(self._cell), press_time=0.05)
             return self.round_wait('等待卡格高亮和详情切换', wait=CELL_SETTLE_SECONDS)
-        if not title_matches(self._ocr(DETAIL_TITLE_RECT), self.room_name):
-            self._visit_cell(self._cell + 1)
-            return self.round_wait('卡名不符，看下一格', wait=0.05)
-        if not self._title_confirmed:
+        title = self._ocr(DETAIL_TITLE_RECT)
+        room = next(((room_id, name) for room_id, name in self._pending_rooms() if title_matches(title, name)), None)
+        if room is None:
+            return self._next_cell('卡名不是待读房间，看下一格')
+        if not self._title_confirmed or room[0] != self._title_room:
+            self._title_room = room[0]
             self._title_confirmed = True
             return self.round_wait('再次确认选中格和卡名', wait=0.2)
-        return self._read_cell_count(self._cell, '选中格与卡名')
+        if self._record_count(room[0], room[1], self._cell, '选中格与卡名'):
+            return self._next_cell('已读到张数，看下一格')
+        self._count_reads += 1
+        if self._count_reads >= COUNT_READ_MAX:
+            self.counts[room[0]] = None
+            log.warning('贝果房卡库存：认出「%s」但读不清持有张数，记为未知', room[1])
+            return self._next_cell('读不清张数，看下一格')
+        return self.round_wait('重读持有张数', wait=0.3)
 
-    def _read_cell_count(self, cell: int, source: str) -> OperationRoundResult:
-        """读取本帧已确认的卡格下方数字，并区分零张与读数失败。"""
+    def _record_count(self, room_id: str, name: str, cell: int, source: str) -> bool:
+        """读本帧该卡格下方的数字并记下；读不清返回 False，零张也算读到。"""
         count = parse_pack_count(self._ocr(count_rect(cell)))
         if count is None:
-            self._count_reads += 1
-            if self._count_reads >= COUNT_READ_MAX:
-                return self._conclude(self._fail(f'认出「{self.room_name}」但读不清持有张数'))
-            return self.round_wait('重读持有张数', wait=0.3)
-        self.count = count
+            return False
+        self.counts[room_id] = count
         log.info('贝果房卡库存：「%s」持有 %s 张，保留 %s 张，仓库 %s（第 %s 格，%s）',
-                 self.room_name, count, self.reserve, self.capacity, cell + 1, source)
-        if count == 0:
-            return self._conclude(self.round_fail(self.STATUS_NO_CARD, data=self.capacity))
-        if count <= self.reserve:
-            return self._conclude(self.round_fail(self.STATUS_RESERVE, data=self.capacity))
-        return self._conclude(self.round_success(self.STATUS_OK, data=count))
+                 name, count, self.reserve, self.capacity, cell + 1, source)
+        return True
+
+    def _stock_outcome(self) -> OperationRoundResult:
+        """按全部房间的读数给出库存结论。"""
+        counts = {room_id: self.counts.get(room_id) for room_id, _name in self.rooms}
+        if all(count is None for count in counts.values()):
+            names = '、'.join(name for _room_id, name in self.rooms)
+            return self._fail(f'卡包「{self.map_name}」页里没读到「{names}」的持有张数')
+        if any(count is None for count in counts.values()):
+            path = save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
+            log.warning('贝果房卡库存：有房间张数未知，按可用处理，到刷卡处再确认；现场截图 %s', path)
+        stock = KeycardStock(counts=counts, capacity=self.capacity)
+        available = [
+            room_id for room_id, count in counts.items()
+            if room_id not in self.unavailable and (count is None or count > self.reserve)
+        ]
+        if not available:
+            return self.round_fail(self.STATUS_NONE_AVAILABLE, data=stock)
+        return self.round_success(self.STATUS_OK, data=stock)
 
     def _fail(self, reason: str) -> OperationRoundResult:
         """读取失败：存下现场截图，记下失败结果，等关卡包后返回。"""

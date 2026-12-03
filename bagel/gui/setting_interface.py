@@ -12,7 +12,6 @@ from one_dragon_qt.widgets.setting_card.expand_setting_card_group import (
 )
 from one_dragon_qt.widgets.setting_card.setting_card_base import SettingCardBase
 from one_dragon_qt.widgets.vertical_scroll_interface import VerticalScrollInterface
-from PySide6 import QtCore
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QKeyEvent, QResizeEvent
 from PySide6.QtWidgets import (
@@ -25,7 +24,6 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
-    ComboBox,
     FluentIcon,
     FluentIconBase,
     HyperlinkButton,
@@ -81,6 +79,7 @@ from .setting_widgets import (
     ModeChoiceCard,
     QualityHintLabel,
     QualityLadder,
+    RoomOrderList,
     SchemeSelector,
     SettingSwitch,
     StatePill,
@@ -535,11 +534,15 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
 
     def _make_keycard_cards(self, parent: QWidget) -> list[QWidget]:
         """开房卡：房间、仓库保留张数、没卡时自动购买。只在开房卡模式显示。"""
-        self.room_box: ComboBox = ComboBox(parent)
-        self.room_box.setMinimumWidth(ChoiceSegment.WIDTH)
-        self.room_box.setAccessibleName('开房卡房间')
-        self.room_box.currentIndexChanged.connect(self._on_room_changed)
-        room_card = _row_card(FluentIcon.HOME, '房间', '', parent, [self.room_box])
+        room_card = _row_card(FluentIcon.HOME, '房间', '按顺序优先，每局开 1 个', parent, [])
+        self.room_list_card: SimpleCardWidget = SimpleCardWidget(parent)
+        self.room_list_card.setBorderRadius(6)
+        room_layout = QVBoxLayout(self.room_list_card)
+        room_layout.setContentsMargins(_ROW_TEXT_LEFT, 8, 16, 8)
+        self.room_list: RoomOrderList = RoomOrderList(self.room_list_card)
+        self.room_list.setAccessibleName('开房卡房间')
+        self.room_list.changed.connect(self._on_rooms_changed)
+        room_layout.addWidget(self.room_list)
         self.keycard_reserve: CountSpinBox = CountSpinBox(0, 999, parent)
         self.keycard_reserve.setAccessibleName('保留张数')
         self.keycard_reserve.valueChanged.connect(lambda _value: self._refresh_status())
@@ -556,7 +559,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             FluentIcon.SHOPPING_CART, '没卡时自动购买', '', parent,
             [self.buy_keycard_count, self.buy_count_unit, self.auto_buy_keycard],
         )
-        self.keycard_cards: list[QWidget] = [room_card, reserve_card, self.buy_card]
+        self.keycard_cards: list[QWidget] = [room_card, self.room_list_card, reserve_card, self.buy_card]
         """只在开房卡模式显示的行。"""
         return self.keycard_cards
 
@@ -616,7 +619,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             return
         items: list[tuple[str, str]] = []
         if self.config.is_keycard:
-            items.append(self._keycard_check())
+            items.extend(self._keycard_check())
         else:
             items.append(self._run_route_check())
             if self.config.difficulty != DIFFICULTY_HAZARD:
@@ -644,37 +647,44 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             return 'error', f'读取路线失败：{error}'
         return 'ok', f'{map_name}有 {count} 个出生点开启了跑刀路线。'
 
-    def _keycard_check(self) -> tuple[str, str]:
-        """开房卡：所选房间能不能跑，列出可用出生点，或写清缺什么。"""
+    def _keycard_check(self) -> list[tuple[str, str]]:
+        """开房卡：已选房间能不能跑，每个房间一行列出可用出生点或缺什么；多选时再写覆盖了几个出生点。"""
         assert self.config is not None
-        room_id = self.config.keycard_room
-        problems: list[str] = []
-        spawns: list[str] = []
-        room_name = ''
         try:
             catalog = BagelRouteStore(self.ctx).load_catalog()
         except (OSError, ValueError, BagelRouteConfigError) as error:
-            catalog = None
-            problems.append(str(error))
-        if catalog is not None:
+            return [('error', f'开房卡：{error}')]
+        room_ids = self.config.keycard_rooms
+        if not room_ids:
+            return [('error', '开房卡：未选择房间')]
+        items: list[tuple[str, str]] = []
+        covered: set[str] = set()
+        for room_id in room_ids:
             room = catalog.room(room_id)
             if room is None:
-                problems.append('未选择房间')
-            else:
-                room_name = room.name
-                problem = catalog.keycard_problem(room_id)
-                if problem is not None:
-                    problems.append(problem)
-                selection = catalog.keycard_selection(room_id)
-                if selection.room is None or catalog.route(selection.room) is None:
-                    problems.append('未开启房间段')
-                spawns = [spawn.name for spawn in catalog.spawns if selection.entries.get(spawn.spawn_id) is not None]
-                if not spawns:
-                    problems.append('没有出生点开启入口段')
-        prefix = f'{room_name}：' if room_name else '开房卡：'
-        if problems:
-            return 'error', prefix + '；'.join(problems)
-        return 'ok', f'{prefix}可用出生点 {"、".join(spawns)}'
+                items.append(('error', f'{room_id}：未登记'))
+                continue
+            problems: list[str] = []
+            if room.map_id != self.config.map_name:
+                problems.append(f'不在{self.config.map_name}')
+            problem = catalog.keycard_problem(room_id)
+            if problem is not None:
+                problems.append(problem)
+            selection = catalog.keycard_selection(room_id)
+            if selection.room is None or catalog.route(selection.room) is None:
+                problems.append('未开启房间段')
+            spawns = [spawn for spawn in catalog.spawns if selection.entries.get(spawn.spawn_id) is not None]
+            if not spawns:
+                problems.append('没有出生点开启入口段')
+            if problems:
+                items.append(('error', f'{room.name}：{"；".join(problems)}'))
+                continue
+            covered.update(spawn.spawn_id for spawn in spawns)
+            items.append(('ok', f'{room.name}：可用出生点 {"、".join(spawn.name for spawn in spawns)}'))
+        if len(room_ids) > 1 and all(level == 'ok' for level, _text in items):
+            total = sum(1 for spawn in catalog.spawns if spawn.map_id == self.config.map_name)
+            items.append(('ok', f'已选房间共覆盖 {len(covered)}/{total} 个出生点，其余出生点会退出重开'))
+        return items
 
     def _read_rooms(self) -> None:
         """读开房卡房间清单；读不到时按没有房间处理。"""
@@ -711,20 +721,34 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.config.map_name = maps[0]
         return previous
 
-    def _fill_room_box(self) -> None:
-        """房间下拉框只列所选地图的房间；开房卡模式下所选房间不在其中时选第一个并保存。"""
+    def _fill_room_list(self) -> None:
+        """房间列表只列所选地图的房间。开房卡模式下去掉不在这张图上的已选房间，都去掉时选第一个，有变化就保存。"""
         if self.config is None:
             return
-        rooms = [room for room in self._rooms if room.map_id == self.config.map_name]
-        with QtCore.QSignalBlocker(self.room_box):
-            self.room_box.clear()
-            for room in rooms:
-                self.room_box.addItem(room.name, userData=room.room_id)
-            ids = [room.room_id for room in rooms]
-            if self.config.keycard_room not in ids and ids and self.config.is_keycard:
-                self.config.keycard_room = ids[0]
-            if self.config.keycard_room in ids:
-                self.room_box.setCurrentIndex(ids.index(self.config.keycard_room))
+        rooms = [(room.room_id, room.name) for room in self._rooms if room.map_id == self.config.map_name]
+        ids = [room_id for room_id, _name in rooms]
+        stored = self.config.keycard_rooms
+        selected = [room_id for room_id in stored if room_id in ids]
+        if not selected and ids:
+            selected = [ids[0]]
+        if self.config.is_keycard and selected and selected != stored:
+            self.config.keycard_rooms = selected
+        self.room_list.set_rooms(rooms, selected, self._room_spawns())
+
+    def _room_spawns(self) -> dict[str, str]:
+        """各房间开启了入口段的出生点，用顿号连起来；读不到路线时返回空，列表就不显示出生点。"""
+        try:
+            catalog = BagelRouteStore(self.ctx).load_catalog()
+        except (OSError, ValueError, BagelRouteConfigError):
+            log.error('贝果设置页读取房间出生点失败', exc_info=True)
+            return {}
+        spawns: dict[str, str] = {}
+        for room in self._rooms:
+            selection = catalog.keycard_selection(room.room_id)
+            names = [spawn.name for spawn in catalog.spawns if selection.entries.get(spawn.spawn_id) is not None]
+            if names:
+                spawns[room.room_id] = '、'.join(names)
+        return spawns
 
     def _on_mode_changed(self, mode: str) -> None:
         """切换模式；切到开房卡时，所选地图没有房间就跳到第一张有房间的地图。"""
@@ -732,7 +756,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             return
         self.config.mode = mode
         self._fit_map()
-        self._fill_room_box()
+        self._fill_room_list()
         self._refresh_target()
 
     def _on_map_changed(self, map_name: str) -> None:
@@ -740,16 +764,14 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         if not self._config_loaded or self.config is None:
             return
         self.config.map_name = map_name
-        self._fill_room_box()
+        self._fill_room_list()
         self._refresh_target()
 
-    def _on_room_changed(self, index: int) -> None:
-        """保存房间并刷新启动检查。"""
-        if not self._config_loaded or self.config is None or index < 0:
+    def _on_rooms_changed(self, room_ids: list[str]) -> None:
+        """保存已选房间及顺序并刷新启动检查。"""
+        if not self._config_loaded or self.config is None or not room_ids:
             return
-        room_id = self.room_box.itemData(index)
-        if isinstance(room_id, str):
-            self.config.keycard_room = room_id
+        self.config.keycard_rooms = room_ids
         self._refresh_status()
 
     def _on_difficulty_changed(self, difficulty: str) -> None:
@@ -1163,6 +1185,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             return
         editor.exec()
         editor.deleteLater()
+        self._fill_room_list()
         self._refresh_status()
 
     def on_interface_shown(self) -> None:
@@ -1195,7 +1218,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         if previous is not None:
             # 开房卡存了一张没有房间的地图（手改配置）：改到第一张有房间的地图。
             log.warning('贝果设置：开房卡没有%s的房间，已改到 %s', previous, self.config.map_name)
-        self._fill_room_box()
+        self._fill_room_list()
         for control, field in (
             (self.success_count, 'max_success_rounds'),
             (self.failure_count, 'max_consecutive_failures'),

@@ -12,7 +12,7 @@ from one_dragon.base.geometry.point import Point
 from one_dragon.base.geometry.rectangle import Rect
 
 from bagel.operation import check_keycard
-from bagel.operation.check_keycard import BagelCheckKeycard
+from bagel.operation.check_keycard import BagelCheckKeycard, KeycardStock
 from bagel.vision.keycard_pack import (
     CELL_COUNT,
     DETAIL_TITLE_RECT,
@@ -86,14 +86,18 @@ def test_match_pack_card_in_capture(page: str, map_name: str, room_id: str, inde
 def _op(
     monkeypatch: pytest.MonkeyPatch,
     titles: dict[int, str], counts: dict[int, str], *,
-    reserve: int = 0, matched: int | None = None, start_selected: int | None = None,
+    reserve: int = 0, matched: dict[str, int] | None = None, start_selected: int | None = None,
     select_on_click: bool = True, page: str = '城郊幻境',
+    rooms: tuple[tuple[str, str], ...] = ((ROOM_ID, ROOM),), unavailable: tuple[str, ...] = (),
 ) -> tuple[BagelCheckKeycard, Mock, Mock]:
-    """详情随实际选中格变化，格下张数随读取区域变化。"""
+    """详情随实际选中格变化，格下张数随读取区域变化；``matched`` 是卡面模板定位到的房间 -> 卡格。"""
     ctx = Mock()
-    op = BagelCheckKeycard(ctx, '城郊幻境', ROOM, from_prepare=False, reserve=reserve, room_id=ROOM_ID)
+    op = BagelCheckKeycard(
+        ctx, '城郊幻境', rooms, from_prepare=False, reserve=reserve, unavailable=unavailable,
+    )
     op.capacity = (263, 280)
     selected = start_selected
+    templates = matched or {}
 
     def click(point: Point, **_kwargs: object) -> bool:
         nonlocal selected
@@ -115,14 +119,14 @@ def _op(
     monkeypatch.setattr(op, '_pack_open', Mock(return_value=True))
     monkeypatch.setattr(check_keycard, 'selected_pack_map', Mock(return_value=page))
     monkeypatch.setattr(check_keycard, 'selected_pack_cell', Mock(side_effect=lambda _frame: selected))
-    monkeypatch.setattr(check_keycard, 'match_pack_card', Mock(return_value=matched))
+    monkeypatch.setattr(check_keycard, 'match_pack_card', Mock(side_effect=lambda _frame, room_id: templates.get(room_id)))
     monkeypatch.setattr(check_keycard, 'save_screenshot', Mock(return_value='x.png'))
     return op, ctx, ocr_mock
 
 
 def _run(op: BagelCheckKeycard) -> None:
     """反复执行读数节点，直到它记下结论。"""
-    for _ in range(80):
+    for _ in range(120):
         op.read_count()
         if op.outcome is not None:
             return
@@ -133,11 +137,10 @@ def test_read_count_fallback_verifies_selected_card(monkeypatch: pytest.MonkeyPa
     """模板未命中时，先核实名字，再读实际选中格的张数。"""
     op, _ctx, ocr = _op(monkeypatch, {0: '巴哈姆特仓库二层', 1: ROOM}, {0: '15', 1: '4'})
     _run(op)
-    assert op.count == 4
     assert op.outcome is not None
     assert op.outcome.is_success
     assert op.outcome.status == BagelCheckKeycard.STATUS_OK
-    assert op.outcome.data == 4
+    assert op.outcome.data == KeycardStock({ROOM_ID: 4}, (263, 280))
     ocr.assert_has_calls([call(DETAIL_TITLE_RECT), call(DETAIL_TITLE_RECT), call(count_rect(1))])
 
 
@@ -149,23 +152,23 @@ def test_read_count_fallback_ignores_stale_detail(monkeypatch: pytest.MonkeyPatc
     assert call(count_rect(0)) not in ocr.call_args_list
     assert op.outcome is not None
     assert op.outcome.is_success
-    assert op.outcome.data == 4
+    assert op.outcome.data == KeycardStock({ROOM_ID: 4}, (263, 280))
 
 
-@pytest.mark.parametrize(('count', 'status', 'data'), [
-    (0, BagelCheckKeycard.STATUS_NO_CARD, (263, 280)),
-    (2, BagelCheckKeycard.STATUS_RESERVE, (263, 280)),
-    (3, BagelCheckKeycard.STATUS_OK, 3),
+@pytest.mark.parametrize(('count', 'status'), [
+    (0, BagelCheckKeycard.STATUS_NONE_AVAILABLE),
+    (2, BagelCheckKeycard.STATUS_NONE_AVAILABLE),
+    (3, BagelCheckKeycard.STATUS_OK),
 ])
 def test_read_count_template_uses_matched_slot(
-    monkeypatch: pytest.MonkeyPatch, count: int, status: str, data: int | tuple[int, int],
+    monkeypatch: pytest.MonkeyPatch, count: int, status: str,
 ) -> None:
-    """模板命中第 4 格时，只读该格数字，保留原库存结论与容量。"""
-    op, ctx, ocr = _op(monkeypatch, {0: '另一张卡'}, {0: '15', 4: str(count)}, reserve=2, matched=4)
+    """模板命中第 4 格时，只读该格数字；没有可用的卡也带回读数与容量。"""
+    op, ctx, ocr = _op(monkeypatch, {0: '另一张卡'}, {0: '15', 4: str(count)}, reserve=2, matched={ROOM_ID: 4})
     _run(op)
     assert op.outcome is not None
     assert op.outcome.status == status
-    assert op.outcome.data == data
+    assert op.outcome.data == KeycardStock({ROOM_ID: count}, (263, 280))
     assert op.outcome.is_success is (status == BagelCheckKeycard.STATUS_OK)
     ctx.controller.click.assert_not_called()
     ocr.assert_called_once_with(count_rect(4))
@@ -173,7 +176,7 @@ def test_read_count_template_uses_matched_slot(
 
 def test_read_count_unverified_map_never_reads_card(monkeypatch: pytest.MonkeyPatch) -> None:
     """切页未生效时，留在别的地图上的卡不能当成目标卡。"""
-    op, ctx, ocr = _op(monkeypatch, {}, {4: '0'}, matched=4, page='黑水基地')
+    op, ctx, ocr = _op(monkeypatch, {}, {4: '0'}, matched={ROOM_ID: 4}, page='黑水基地')
     _run(op)
     assert op.outcome is not None
     assert op.outcome.is_fail
@@ -190,3 +193,57 @@ def test_read_count_not_found_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     assert op.outcome is not None
     assert op.outcome.is_fail
     assert op.outcome.status not in BagelCheckKeycard.STOP_STATUSES
+    assert op.outcome.data is None
+
+
+MOTEL = ('windworn_motel_2f', '风蚀公路汽车旅馆二层')
+DINER = ('bunless_zhibangbang', '无力野人镇芝邦邦餐厅')
+
+
+def test_read_count_multiple_rooms_mixes_template_and_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    """一次读多个房间：模板认出的直接读格下张数，认不出的逐格核对卡名，跳过模板已读的格。"""
+    op, ctx, ocr = _op(
+        monkeypatch, {0: '巴哈姆特仓库二层', 2: DINER[1], 4: ROOM}, {1: '6', 2: '0', 4: '3'},
+        matched={MOTEL[0]: 1}, rooms=(MOTEL, DINER, (ROOM_ID, ROOM)),
+    )
+    _run(op)
+    assert op.outcome is not None
+    assert op.outcome.is_success
+    assert op.outcome.data == KeycardStock({MOTEL[0]: 6, DINER[0]: 0, ROOM_ID: 3}, (263, 280))
+    clicked = [attempt.args[0].tuple() for attempt in ctx.controller.click.call_args_list]
+    assert cell_center(1).tuple() not in clicked
+    assert call(count_rect(0)) not in ocr.call_args_list
+
+
+def test_read_count_unknown_room_counts_as_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    """有房间没找到时记为未知并按可用处理；读到的房间照常记下。"""
+    op, _ctx, _ocr = _op(
+        monkeypatch, {}, {2: '0'}, matched={DINER[0]: 2}, rooms=(DINER, MOTEL),
+    )
+    _run(op)
+    assert op.outcome is not None
+    assert op.outcome.status == BagelCheckKeycard.STATUS_OK
+    assert op.outcome.data == KeycardStock({DINER[0]: 0, MOTEL[0]: None}, (263, 280))
+
+
+def test_read_count_unavailable_room_is_not_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """刷卡处显示没卡的房间即使读到有卡也不算可用；其他房间都没卡时按没有可用的卡结束。"""
+    op, _ctx, _ocr = _op(
+        monkeypatch, {}, {1: '5', 2: '0'}, matched={MOTEL[0]: 1, DINER[0]: 2},
+        rooms=(MOTEL, DINER), unavailable=(MOTEL[0],),
+    )
+    _run(op)
+    assert op.outcome is not None
+    assert op.outcome.status == BagelCheckKeycard.STATUS_NONE_AVAILABLE
+    assert op.outcome.data == KeycardStock({MOTEL[0]: 5, DINER[0]: 0}, (263, 280))
+
+
+def test_read_count_duplicate_template_cell_falls_back_to_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    """两个房间的模板落到同一格时都不采用，改按卡名核对。"""
+    op, _ctx, _ocr = _op(
+        monkeypatch, {1: MOTEL[1], 2: DINER[1]}, {1: '4', 2: '7'}, matched={MOTEL[0]: 1, DINER[0]: 1},
+        rooms=(MOTEL, DINER),
+    )
+    _run(op)
+    assert op.outcome is not None
+    assert op.outcome.data == KeycardStock({MOTEL[0]: 4, DINER[0]: 7}, (263, 280))

@@ -1,15 +1,17 @@
-"""贝果设置页的计数输入、方案切换、品质阶梯、范围标签，以及选择卡、折叠头、胶囊和提示条。"""
+"""贝果设置页的计数输入、方案切换、品质阶梯、范围标签、房间优先级列表，以及选择卡、折叠头、胶囊和提示条。"""
 
 from __future__ import annotations
 
 from one_dragon_qt.widgets.adapter_init_mixin import AdapterInitMixin
 from PySide6 import QtCore
 from PySide6.QtCore import (
+    QPoint,
     QRectF,
     Qt,
     Signal,
 )
 from PySide6.QtGui import (
+    QColor,
     QFont,
     QPainter,
     QPaintEvent,
@@ -26,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    Action,
     BodyLabel,
     CaptionLabel,
     CardWidget,
@@ -36,10 +39,13 @@ from qfluentwidgets import (
     IconWidget,
     IndicatorPosition,
     RadioButton,
+    RoundMenu,
     SegmentedWidget,
     SpinBox,
     StrongBodyLabel,
     SwitchButton,
+    TransparentPushButton,
+    TransparentToolButton,
     isDarkTheme,
     qconfig,
     setCustomStyleSheet,
@@ -584,3 +590,155 @@ class CollapseHeader(CardWidget):
     def _on_clicked(self) -> None:
         self.set_expanded(not self._expanded)
         self.toggled.emit(self._expanded)
+
+
+class _OrderBadge(QWidget):
+    """房间优先级序号：主题色圆底，亮色主题白字、暗色主题黑字。"""
+
+    def __init__(self, number: int, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._number: int = number
+        self.setFixedSize(22, 22)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        """每次按当前主题色画，切换主题后不用重建。"""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(themeColor())
+        painter.drawEllipse(self.rect())
+        font = QFont(self.font())
+        font.setPixelSize(12)
+        font.setBold(True)
+        painter.setFont(font)
+        # 暗色主题的主题色偏亮，配黑字；亮色主题配白字。
+        painter.setPen(QColor(0, 0, 0) if isDarkTheme() else QColor(255, 255, 255))
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, str(self._number))
+
+
+class RoomOrderList(QWidget):
+    """开房卡房间列表：只列已选房间，按优先级排；可上移、下移、移除，没选的从「添加房间」加。至少保留 1 个。"""
+
+    changed = Signal(list)
+    """选择或顺序变化后发出，参数为按优先级排列的房间标识。"""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._rooms: list[tuple[str, str]] = []
+        self._selected: list[str] = []
+        self._spawns: dict[str, str] = {}
+        """房间标识 → 可去的出生点说明；没有的房间不显示。"""
+        self._layout: QVBoxLayout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(2)
+
+    def set_rooms(
+        self, rooms: list[tuple[str, str]], selected: list[str], spawns: dict[str, str] | None = None,
+    ) -> None:
+        """换一组房间和选择，不发出信号。
+
+        Args:
+            rooms: 可选房间 ``(标识, 显示名称)``，按房间清单顺序。
+            selected: 已选房间标识，按优先级排列；不在 ``rooms`` 里的忽略。
+            spawns: 各房间可去的出生点说明，显示在行右侧。
+        """
+        ids = {room_id for room_id, _name in rooms}
+        self._rooms = list(rooms)
+        self._selected = [room_id for room_id in selected if room_id in ids]
+        self._spawns = dict(spawns or {})
+        self._rebuild()
+
+    def selected(self) -> list[str]:
+        """按优先级排列的已选房间。"""
+        return list(self._selected)
+
+    def _rebuild(self) -> None:
+        """按优先级重排已选房间；还有没选的房间时在末尾放「添加房间」。"""
+        while self._layout.count():
+            item = self._layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        names = dict(self._rooms)
+        for index, room_id in enumerate(self._selected):
+            self._layout.addWidget(self._make_row(index, room_id, names[room_id]))
+        rest = [(room_id, name) for room_id, name in self._rooms if room_id not in self._selected]
+        if rest:
+            self._layout.addWidget(self._make_add_row(rest))
+
+    def _make_row(self, index: int, room_id: str, name: str) -> QWidget:
+        """一行：序号、房间名、可去的出生点、上移、下移、移除。"""
+        row = QWidget(self)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 2, 0, 2)
+        layout.setSpacing(10)
+        layout.addWidget(_OrderBadge(index + 1, row))
+        layout.addWidget(BodyLabel(name, row))
+        layout.addStretch(1)
+        spawns = self._spawns.get(room_id)
+        if spawns:
+            hint = CaptionLabel(spawns, row)
+            hint.setTextColor(QColor(0, 0, 0, 140), QColor(255, 255, 255, 140))
+            layout.addWidget(hint)
+            layout.addSpacing(12)
+        last = len(self._selected) - 1
+        for icon, enabled, tip, delta in (
+            (FluentIcon.UP, index > 0, '上移', -1),
+            (FluentIcon.DOWN, index < last, '下移', 1),
+            (FluentIcon.CLOSE, last > 0, '移除', 0),
+        ):
+            button = TransparentToolButton(icon, row)
+            button.setFixedSize(28, 28)
+            button.setToolTip(tip)
+            button.setAccessibleName(f'{name}{tip}')
+            button.setEnabled(enabled)
+            if delta:
+                button.clicked.connect(lambda _checked=False, key=room_id, step=delta: self._move(key, step))
+            else:
+                button.clicked.connect(lambda _checked=False, key=room_id: self._remove(key))
+            layout.addWidget(button)
+        return row
+
+    def _make_add_row(self, rest: list[tuple[str, str]]) -> QWidget:
+        """「添加房间」按钮，点开列出没选的房间。"""
+        row = QWidget(self)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        button = TransparentPushButton(FluentIcon.ADD, '添加房间', row)
+        button.setAccessibleName('添加开房卡房间')
+        menu = RoundMenu(parent=button)
+        for room_id, name in rest:
+            action = Action(name, menu)
+            action.triggered.connect(lambda _checked=False, key=room_id: self._add(key))
+            menu.addAction(action)
+        button.clicked.connect(lambda: menu.exec(button.mapToGlobal(QPoint(0, button.height()))))
+        layout.addWidget(button)
+        layout.addStretch(1)
+        return row
+
+    def _add(self, room_id: str) -> None:
+        """新加的房间排到最后。"""
+        if room_id in self._selected:
+            return
+        self._selected.append(room_id)
+        # 菜单的信号还在分发，等它结束再重建各行。
+        QtCore.QTimer.singleShot(0, self._rebuild)
+        self.changed.emit(self.selected())
+
+    def _remove(self, room_id: str) -> None:
+        """移除一个房间；只剩 1 个时不移除。"""
+        if room_id not in self._selected or len(self._selected) <= 1:
+            return
+        self._selected.remove(room_id)
+        QtCore.QTimer.singleShot(0, self._rebuild)
+        self.changed.emit(self.selected())
+
+    def _move(self, room_id: str, delta: int) -> None:
+        """在已选房间里上移或下移一位。"""
+        index = self._selected.index(room_id)
+        target = index + delta
+        if not 0 <= target < len(self._selected):
+            return
+        self._selected[index], self._selected[target] = self._selected[target], self._selected[index]
+        QtCore.QTimer.singleShot(0, self._rebuild)
+        self.changed.emit(self.selected())

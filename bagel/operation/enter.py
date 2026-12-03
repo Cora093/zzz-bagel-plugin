@@ -29,7 +29,7 @@ from ..vision.screen import (
     warehouse_sale_state,
     zero_containers,
 )
-from .check_keycard import BagelCheckKeycard
+from .check_keycard import BagelCheckKeycard, KeycardStock
 from .clear_loadout import LOADOUT_CENTERS, BagelClearLoadout
 from .exit import BagelExit
 from .go_back import BagelReturn
@@ -40,6 +40,8 @@ from .store_carried import read_carried_backpack
 from .transfer import carried_slot_state
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Sequence
+
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
 
@@ -53,7 +55,7 @@ class BagelEnter(BagelOperation):
     """从已知安全画面进入贝果，核实地图、难度、携带和零投资。
 
     两种模式都要求零携带。3.4 起门禁卡留在仓库里局内即可使用，开房卡不再把卡放进安全箱；
-    ``check_card_stock`` 为真时，入场前从备战进仓库读邦邦卡包里目标房间的卡张数。
+    ``check_card_stock`` 为真时，入场前从备战进仓库读邦邦卡包里各已选房间的卡张数。
     """
 
     STATUS_NEED_STOCK_CHECK: str = '需要核对房卡库存'
@@ -64,26 +66,26 @@ class BagelEnter(BagelOperation):
         recovery_auto_clean: bool = False,
         recovery_filter_groups: tuple[tuple[str, ...], ...] | None = None,
         difficulty: str = DEFAULT_DIFFICULTY, map_name: str = MAP_JANUS,
-        check_card_stock: bool = False, card_room_name: str | None = None, card_reserve: int = 0,
-        card_room_id: str | None = None,
+        check_card_stock: bool = False, card_rooms: Sequence[tuple[str, str]] = (), card_reserve: int = 0,
+        card_unavailable: Collection[str] = (),
     ) -> None:
         """正式应用首次入场允许清空并重建快捷手册入口；独立工具默认复用现有贝果页。
 
         Args:
             map_name: 进入的地图，雅努斯幻境或城郊幻境。
-            check_card_stock: 开房卡模式：入场前核对该房间门禁卡的持有张数；不核对时只做零携带。
-            card_room_name: 开房卡房间显示名称，核对时与卡包详情里的卡名比对。
-            card_reserve: 保留张数；持有张数不多于它就按没有可用的卡处理，不入场。
-            card_room_id: 开房卡房间标识，用于找卡包图标模板。
+            check_card_stock: 开房卡模式：入场前核对已选房间门禁卡的持有张数；不核对时只做零携带。
+            card_rooms: 开房卡已选房间 ``(标识, 显示名称)``，按优先级排列。
+            card_reserve: 保留张数；持有张数不多于它就按没有可用的卡处理。全部房间都没有可用的卡时不入场。
+            card_unavailable: 照常读张数、但不算作可用的房间。
         """
         timeout = 660 if allow_clear_loadout else 240
         super().__init__(ctx, op_name='贝果-入场', timeout_seconds=timeout + (120 if check_card_stock else 0))
-        self.card_room_name: str | None = card_room_name
-        self.card_room_id: str | None = card_room_id
+        self.card_rooms: tuple[tuple[str, str], ...] = tuple(card_rooms)
         self.card_reserve: int = card_reserve
+        self.card_unavailable: frozenset[str] = frozenset(card_unavailable)
         self.check_card_stock: bool = check_card_stock
-        self.card_stock: int | None = None
-        """本次入场核对到的目标房间门禁卡张数；没核对为 None。"""
+        self.card_stock: KeycardStock | None = None
+        """本次入场核对到的各房间门禁卡张数；没核对或一个房间都没读到为 None。"""
         self.stock_checked: bool = False
         """本次入场是否已核对过库存；只核对一次。"""
         self.difficulty: str = difficulty
@@ -436,19 +438,21 @@ class BagelEnter(BagelOperation):
     @node_from(from_name='核对零携带', status=STATUS_NEED_STOCK_CHECK, ignore_status=False)
     @operation_node(name='核对房卡库存', screenshot_before_round=False)
     def check_stock(self) -> OperationRoundResult:
-        """从备战进仓库读卡包里目标房间的门禁卡张数，回到备战后重新核对携带。
+        """从备战进仓库读卡包里各已选房间的门禁卡张数，回到备战后重新核对携带。
 
-        没有可用的卡（张数为 0 或不多于保留张数）时以停止状态结束，由调用方买卡或结束任务。
+        全部房间都没有可用的卡（张数不多于保留张数）时以停止状态结束，``data`` 为读数，
+        由调用方买卡或结束任务。
         """
         self.stock_checked = True
         result = BagelCheckKeycard(
-            self.ctx, self.map_name, self.card_room_name or '', from_prepare=True,
-            reserve=self.card_reserve, room_id=self.card_room_id or '',
+            self.ctx, self.map_name, self.card_rooms, from_prepare=True,
+            reserve=self.card_reserve, unavailable=self.card_unavailable,
         ).execute()
         self.screenshot()
+        if isinstance(result.data, KeycardStock):
+            self.card_stock = result.data
         if not result.success:
             return self.round_fail(result.status, data=result.data)
-        self.card_stock = result.data if isinstance(result.data, int) else None
         return self.round_success(wait=0.5)
 
     @node_from(from_name='核对零携带', status='需要清空启动战备')
