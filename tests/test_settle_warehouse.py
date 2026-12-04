@@ -124,13 +124,25 @@ def test_unlimited_zero_item_rounds_never_stop(monkeypatch: pytest.MonkeyPatch) 
     assert app.success_rounds == 4
 
 
-def test_zero_item_success_clears_only_own_route_failures(monkeypatch: pytest.MonkeyPatch) -> None:
-    """先有连续失败，再正常走完并以 0 件结算：全局和本路线清零，其他路线保留。"""
+def test_zero_item_success_clears_consecutive_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """先有连续失败，再正常走完并以 0 件结算：连续失败清零。"""
     app = _counting_app(monkeypatch, 0, [BagelDeposit.STATUS_EMPTY])
-    route = Mock()
-    route.ref = 'run:a'
-    app._round_route = route
     app.consecutive_failures = 2
-    app.route_failures = {'run:a': 2, 'run:b': 1}
     assert app.settle().is_success
-    assert app.consecutive_failures == 0 and app.route_failures == {'run:b': 1}
+    assert app.consecutive_failures == 0
+
+
+def test_failure_limit_ignores_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    """连续失败上限只看连续失败局数，不分路线：同一路线失败夹着其他路线的成功不会触发停止。"""
+    app = _counting_app(monkeypatch, 0, [BagelDeposit.STATUS_DONE] * 5)
+    app.config.max_consecutive_failures = 2
+    route = Mock()
+    route.name = '设备检修站 TOPS-默认'
+    for _ in range(5):
+        app._round_route = route
+        app.consecutive_failures += 1  # 本路线失败一局
+        assert app._defeat_limit_subject() is None
+        assert app.settle().is_success  # 其他路线成功一局
+        assert app.consecutive_failures == 0
+    app.consecutive_failures = 2
+    assert app._defeat_limit_subject() == '连续失败 2 局'
