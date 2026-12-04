@@ -20,7 +20,13 @@ from bagel.operation.store import BagelStoreSafe
 from bagel.operation.unlock_safe import BagelUnlockSafe
 from bagel.route import route_walker
 from bagel.route.input_worker import STEP_REST_SECONDS, BagelInputWorker
-from bagel.route.route_model import BEACON, KEYCARD_DOOR, BagelRoute, BagelRoutePoint
+from bagel.route.route_model import (
+    BEACON,
+    ELEVATOR,
+    KEYCARD_DOOR,
+    BagelRoute,
+    BagelRoutePoint,
+)
 from bagel.route.route_walker import BagelRouteWalker
 from bagel.vision.prompt_list import PromptRow
 
@@ -981,3 +987,38 @@ def test_route_end_prompt_lost_keeps_old_timeout(scene: Scene) -> None:
     for stamp in (100, 101, 102):
         scene.show(stamp, None)
         assert walker.interact_nearby().status == '等待选中行稳定'
+
+
+def test_elevator_exit_needs_minimap_on_next_layer_for_two_frames(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """电梯里误读到朝向但定位不到、或定位在原层时继续按住前进；连续两帧定位到下一点所在层才出梯。"""
+    walker = scene.walker
+    elevator = BagelRoutePoint(1077, 532, '城郊幻境/05_1_0', ELEVATOR)
+    following = BagelRoutePoint(1086, 447, '城郊幻境/Custom4', BEACON)
+    walker.routes = [BagelRoute('test', '测试路线', 'spawn', points=[elevator, following])]
+    walker.elevator_phase = route_walker.ELEVATOR_PHASE_EXIT
+    frames = iter([
+        (12.0, None, None),                       # 橙色灯条被认成扇形，定位不到
+        (12.0, (1077.0, 535.0), '城郊幻境/05_1_0'),  # 定位落在电梯所在层
+        (30.0, (1080.0, 520.0), '城郊幻境/Custom4'),
+        (None, None, None),                       # 又丢了，计数清零
+        (30.0, (1081.0, 515.0), '城郊幻境/Custom4'),
+        (31.0, (1082.0, 510.0), '城郊幻境/Custom4'),
+    ])
+    current: list = [None]
+
+    def angle() -> float | None:
+        current[0] = next(frames)
+        return current[0][0]
+
+    def locate() -> tuple[float, float] | None:
+        walker.position_layer = current[0][2]
+        return current[0][1]
+
+    monkeypatch.setattr(walker, 'player_angle', angle)
+    monkeypatch.setattr(walker, 'locate', locate)
+    statuses = [walker.elevator().status for _ in range(6)]
+    assert statuses[:5] == ['出电梯 0.0s'] * 5
+    assert statuses[5] == '已离开电梯'
+    assert walker.elevator_phase is None
