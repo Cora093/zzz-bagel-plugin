@@ -537,7 +537,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
 
     def _make_keycard_cards(self, parent: QWidget) -> list[QWidget]:
         """开房卡：房间、每个房间保留张数、可用卡用完后结束或自动购买。只在开房卡模式显示。"""
-        room_card = _row_card(FluentIcon.HOME, '房间', '每局开 1 个，去卡多的', parent, [])
+        room_card = _row_card(FluentIcon.HOME, '房卡列表', '每局开 1 个，剩卡多的先开', parent, [])
         self.room_list_card: SimpleCardWidget = SimpleCardWidget(parent)
         self.room_list_card.setBorderRadius(6)
         room_layout = QVBoxLayout(self.room_list_card)
@@ -550,7 +550,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.keycard_reserve.setAccessibleName('每个房间保留')
         self.keycard_reserve.valueChanged.connect(lambda _value: self._refresh_status())
         reserve_card = _row_card(
-            FluentIcon.LIBRARY, '每个房间保留', '这些卡留着不用；0 为用完为止',
+            FluentIcon.LIBRARY, '每个房间保留', '保留的卡不会用掉；0 为全部用掉',
             parent, [self.keycard_reserve, BodyLabel('张', parent)],
         )
         self.auto_buy_keycard: CardsOutSelector = CardsOutSelector(parent)
