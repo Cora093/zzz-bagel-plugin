@@ -1022,3 +1022,71 @@ def test_elevator_exit_needs_minimap_on_next_layer_for_two_frames(
     assert statuses[:5] == ['出电梯 0.0s'] * 5
     assert statuses[5] == '已离开电梯'
     assert walker.elevator_phase is None
+
+
+def _elevator_scene(scene: Scene, monkeypatch: pytest.MonkeyPatch, position: list) -> BagelRoutePoint:
+    """电梯点在原点正上方，角色朝向始终对准电梯；position 可在用例中改写。"""
+    walker = scene.walker
+    elevator = BagelRoutePoint(0.0, 0.0, '测试层', ELEVATOR)
+    walker.routes = [BagelRoute('test', '测试路线', 'spawn', points=[elevator])]
+    monkeypatch.setattr(walker, 'locate', lambda: tuple(position[0]))
+    monkeypatch.setattr(walker, 'player_angle', lambda: walker._target_angle(tuple(position[0]), elevator))
+    scene.worker.forward_held_seconds.return_value = 1.0
+    return elevator
+
+
+def test_elevator_enter_sprints_beyond_sprint_distance(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """离电梯点超过 30px 时冲刺并点闪避，进入 30px 内松键退出冲刺、改走路。"""
+    walker = scene.walker
+    position = [(0.0, 140.0)]
+    _elevator_scene(scene, monkeypatch, position)
+    assert walker.elevator().status == '走向电梯（冲刺）'
+    assert walker.sprinting
+    scene.worker.dodge.assert_called_once()
+
+    position[0] = (0.0, 25.0)
+    scene.now += 1.0
+    assert walker.elevator().status == '走向电梯'
+    assert not walker.sprinting
+    scene.worker.stop_forward.assert_called()
+
+
+def test_elevator_enter_timeout_counts_from_sprint_distance(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """远处走了 20 秒不判超时；进入 30px 后再走满 10 秒才判门口超时。"""
+    walker = scene.walker
+    position = [(0.0, 140.0)]
+    _elevator_scene(scene, monkeypatch, position)
+    walker.elevator()
+    scene.now += 20.0
+    assert walker.elevator().status == '走向电梯（冲刺）'
+
+    position[0] = (0.0, 20.0)
+    walker.elevator()
+    scene.now += 9.9
+    assert walker.elevator().status == '走向电梯'
+    scene.now += 0.1
+    result = walker.elevator()
+    assert result.result == OperationRoundResultEnum.FAIL
+    assert result.status == '电梯门口走了 10 秒还没进入电梯'
+    assert walker.elevator_phase is None
+    assert walker.elevator_near_since is None
+
+
+def test_elevator_enter_total_timeout_when_stuck_far(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """始终进不了 30px 范围时，从开始走向电梯满 30 秒判失败。"""
+    walker = scene.walker
+    position = [(0.0, 140.0)]
+    _elevator_scene(scene, monkeypatch, position)
+    walker.elevator()
+    scene.now += 29.9
+    assert walker.elevator().status == '走向电梯（冲刺）'
+    scene.now += 0.1
+    result = walker.elevator()
+    assert result.result == OperationRoundResultEnum.FAIL
+    assert result.status == '走向电梯 30 秒还没进入电梯'
