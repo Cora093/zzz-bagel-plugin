@@ -89,11 +89,13 @@ def _op(
     reserve: int = 0, matched: dict[str, int] | None = None, start_selected: int | None = None,
     select_on_click: bool = True, page: str = '城郊幻境',
     rooms: tuple[tuple[str, str], ...] = ((ROOM_ID, ROOM),), unavailable: tuple[str, ...] = (),
+    need_groups: tuple[tuple[str, ...], ...] = (),
 ) -> tuple[BagelCheckKeycard, Mock, Mock]:
     """详情随实际选中格变化，格下张数随读取区域变化；``matched`` 是卡面模板定位到的房间 -> 卡格。"""
     ctx = Mock()
     op = BagelCheckKeycard(
         ctx, '城郊幻境', rooms, from_prepare=False, reserve=reserve, unavailable=unavailable,
+        need_groups=need_groups,
     )
     op.capacity = (263, 280)
     selected = start_selected
@@ -236,6 +238,24 @@ def test_read_count_unavailable_room_is_not_counted(monkeypatch: pytest.MonkeyPa
     assert op.outcome is not None
     assert op.outcome.status == BagelCheckKeycard.STATUS_NONE_AVAILABLE
     assert op.outcome.data == KeycardStock({MOTEL[0]: 5, DINER[0]: 0}, (263, 280))
+
+
+@pytest.mark.parametrize(('diner', 'status'), [
+    ('0', BagelCheckKeycard.STATUS_NEED_BUY),
+    ('2', BagelCheckKeycard.STATUS_OK),
+])
+def test_read_count_stops_when_a_spawn_group_has_no_card(
+    monkeypatch: pytest.MonkeyPatch, diner: str, status: str,
+) -> None:
+    """给了出生点分组时，某组房间都没有可用的卡就停止，由调用方先买卡；其他组有卡也一样。"""
+    op, _ctx, _ocr = _op(
+        monkeypatch, {}, {1: '5', 2: diner}, matched={MOTEL[0]: 1, DINER[0]: 2},
+        rooms=(MOTEL, DINER), need_groups=((MOTEL[0],), (DINER[0],)),
+    )
+    _run(op)
+    assert op.outcome is not None
+    assert op.outcome.status == status
+    assert op.outcome.data == KeycardStock({MOTEL[0]: 5, DINER[0]: int(diner)}, (263, 280))
 
 
 def test_read_count_duplicate_template_cell_falls_back_to_title(monkeypatch: pytest.MonkeyPatch) -> None:

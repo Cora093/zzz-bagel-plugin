@@ -67,22 +67,24 @@ class BagelEnter(BagelOperation):
         recovery_filter_groups: tuple[tuple[str, ...], ...] | None = None,
         difficulty: str = DEFAULT_DIFFICULTY, map_name: str = MAP_JANUS,
         check_card_stock: bool = False, card_rooms: Sequence[tuple[str, str]] = (), card_reserve: int = 0,
-        card_unavailable: Collection[str] = (),
+        card_unavailable: Collection[str] = (), card_need_groups: Sequence[Collection[str]] = (),
     ) -> None:
         """正式应用首次入场允许清空并重建快捷手册入口；独立工具默认复用现有贝果页。
 
         Args:
             map_name: 进入的地图，雅努斯幻境或城郊幻境。
             check_card_stock: 开房卡模式：入场前核对已选房间门禁卡的持有张数；不核对时只做零携带。
-            card_rooms: 开房卡已选房间 ``(标识, 显示名称)``，按优先级排列。
+            card_rooms: 开房卡已选房间 ``(标识, 显示名称)``，按房间清单顺序。
             card_reserve: 保留张数；持有张数不多于它就按没有可用的卡处理。全部房间都没有可用的卡时不入场。
             card_unavailable: 照常读张数、但不算作可用的房间。
+            card_need_groups: 各出生点能去的房间；某组都没有可用的卡时不入场，由调用方先买卡。
         """
         timeout = 660 if allow_clear_loadout else 240
         super().__init__(ctx, op_name='贝果-入场', timeout_seconds=timeout + (120 if check_card_stock else 0))
         self.card_rooms: tuple[tuple[str, str], ...] = tuple(card_rooms)
         self.card_reserve: int = card_reserve
         self.card_unavailable: frozenset[str] = frozenset(card_unavailable)
+        self.card_need_groups: tuple[frozenset[str], ...] = tuple(frozenset(group) for group in card_need_groups)
         self.check_card_stock: bool = check_card_stock
         self.card_stock: KeycardStock | None = None
         """本次入场核对到的各房间门禁卡张数；没核对或一个房间都没读到为 None。"""
@@ -440,13 +442,13 @@ class BagelEnter(BagelOperation):
     def check_stock(self) -> OperationRoundResult:
         """从备战进仓库读卡包里各已选房间的门禁卡张数，回到备战后重新核对携带。
 
-        全部房间都没有可用的卡（张数不多于保留张数）时以停止状态结束，``data`` 为读数，
-        由调用方买卡或结束任务。
+        全部房间都没有可用的卡（张数不多于保留张数），或 ``card_need_groups`` 里有一组都没有可用的卡时，
+        以停止状态结束，``data`` 为读数，由调用方买卡或结束任务。
         """
         self.stock_checked = True
         result = BagelCheckKeycard(
             self.ctx, self.map_name, self.card_rooms, from_prepare=True,
-            reserve=self.card_reserve, unavailable=self.card_unavailable,
+            reserve=self.card_reserve, unavailable=self.card_unavailable, need_groups=self.card_need_groups,
         ).execute()
         self.screenshot()
         if isinstance(result.data, KeycardStock):

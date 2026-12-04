@@ -210,21 +210,22 @@ def log_start(config: BagelConfig, room_names: list[str] | None = None) -> None:
 
     Args:
         config: 本次任务的配置。
-        room_names: 开房卡模式的房间显示名称，按优先级排列；跑刀为 None。
+        room_names: 开房卡模式的房间显示名称，按房间清单顺序；跑刀为 None。
     """
     limit = str(config.max_success_rounds) if config.max_success_rounds else '不限'
     if config.is_keycard:
         log.info(
-            '开房卡模式：即将进入%s%s，按顺序开「%s」，每局开 1 个。成功局数上限：%s。连续失败上限：%s。'
+            '开房卡模式：即将进入%s%s，开「%s」，每局开 1 个。成功局数上限：%s。连续失败上限：%s。'
             '成功指刷开房卡门且有物资入仓。',
             config.map_name, config.run_difficulty, '、'.join(room_names or config.keycard_rooms),
             limit, config.max_consecutive_failures,
         )
-        log.info('每局按出生点，去排在最前、有卡且开启了入口段的房间；都去不了就退出重开。')
+        log.info('每局按出生点，去开了入口段、可用卡最多的房间；都去不了就退出重开。')
         reserve = f'每个房间保留 {config.keycard_reserve} 张不用，' if config.keycard_reserve > 0 else ''
         if config.auto_buy_keycard:
             log.info(
-                '%s某个房间的可用卡用完时，结算后去常驻商店补到 %s 张可用；本次最多买 %s 张，买够后用完就不再去。',
+                '%s某个出生点能去的房间都没有可用的卡时，去常驻商店把这些房间各补到 %s 张可用；'
+                '本次最多买 %s 张，买够后用完就不再去。',
                 reserve, KEYCARD_TOPUP, config.buy_keycard_limit,
             )
         else:

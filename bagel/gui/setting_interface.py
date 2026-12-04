@@ -82,7 +82,7 @@ from .setting_widgets import (
     ModeChoiceCard,
     QualityHintLabel,
     QualityLadder,
-    RoomOrderList,
+    RoomCheckList,
     SchemeSelector,
     SettingSwitch,
     StatePill,
@@ -537,12 +537,12 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
 
     def _make_keycard_cards(self, parent: QWidget) -> list[QWidget]:
         """开房卡：房间、每个房间保留张数、可用卡用完后结束或自动购买。只在开房卡模式显示。"""
-        room_card = _row_card(FluentIcon.HOME, '房间', '按顺序优先，每局开 1 个', parent, [])
+        room_card = _row_card(FluentIcon.HOME, '房间', '每局开 1 个，去卡多的', parent, [])
         self.room_list_card: SimpleCardWidget = SimpleCardWidget(parent)
         self.room_list_card.setBorderRadius(6)
         room_layout = QVBoxLayout(self.room_list_card)
         room_layout.setContentsMargins(_ROW_TEXT_LEFT, 8, 16, 8)
-        self.room_list: RoomOrderList = RoomOrderList(self.room_list_card)
+        self.room_list: RoomCheckList = RoomCheckList(self.room_list_card)
         self.room_list.setAccessibleName('开房卡房间')
         self.room_list.changed.connect(self._on_rooms_changed)
         room_layout.addWidget(self.room_list)
@@ -771,7 +771,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self._refresh_target()
 
     def _on_rooms_changed(self, room_ids: list[str]) -> None:
-        """保存已选房间及顺序并刷新启动检查。"""
+        """保存已选房间并刷新启动检查。"""
         if not self._config_loaded or self.config is None or not room_ids:
             return
         self.config.keycard_rooms = room_ids

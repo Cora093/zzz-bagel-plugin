@@ -533,7 +533,7 @@ class BagelRouteWalker(BagelOperation):
             route_ref: 试跑时指定的路线，关闭的路线也可以试跑；None 表示正式运行，
                 识别出生点后执行该出生点当前开启的路线。试跑开房卡入口段时接上
                 该房间开启的房间段；试跑房间段时以房间入口代替出生点锚定起点。
-            keycard_rooms: 正式运行开房卡模式时本局可去的房间，按优先级排列；识别出生点后
+            keycard_rooms: 正式运行开房卡模式时本局可去的房间，可用卡多的在前；识别出生点后
                 选第一个开启了该出生点入口段的房间，执行「入口段 + 房间段」。None 表示跑刀。试跑时忽略。
             turn_memory: 同一次应用运行内的跨局转向校准记忆；本局从它的值起步，
                 局末由 remember_turn_ratio 记回。None 表示从 1.0 起步、局末不记。
@@ -554,7 +554,7 @@ class BagelRouteWalker(BagelOperation):
         self.keycard_rooms: tuple[str, ...] | None = (
             tuple(keycard_rooms) if keycard_rooms is not None and route_ref is None else None
         )
-        """正式运行开房卡模式本局可去的房间，按优先级排列；跑刀与试跑为 None。"""
+        """正式运行开房卡模式本局可去的房间，可用卡多的在前；跑刀与试跑为 None。"""
         self.keycard_room_id: str | None = None
         """开房卡模式本局选中的房间；还没选或没有可去的房间时为 None。"""
         try:

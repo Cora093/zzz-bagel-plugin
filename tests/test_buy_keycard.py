@@ -34,24 +34,24 @@ def test_single_room_capped_by_free_slots(
 
 @pytest.mark.parametrize(('capacity', 'expected'), [
     ((200, 280), [('a', 5), ('b', 4), ('c', 3)]),
-    ((273, 280), [('a', 5), ('b', 2)]),
+    ((273, 280), [('a', 3), ('b', 2), ('c', 2)]),
     ((280, 280), []),
     (None, [('a', 1)]),
 ])
-def test_multiple_rooms_split_free_slots_by_priority(
+def test_multiple_rooms_share_free_slots_in_turn(
     capacity: tuple[int, int] | None, expected: list[tuple[str, int]],
 ) -> None:
-    """多个房间按各自需要的张数、按优先级分空位，靠后的少买或不买；读不到空位只给第一个房间买 1 张。"""
+    """空位够时各买所需；不够时一张一张轮流分；读不到空位只给第一个房间买 1 张。"""
     assert plan_keycard_orders([('a', 5), ('b', 4), ('c', 3)], 999, capacity) == expected
 
 
 @pytest.mark.parametrize(('quota', 'expected'), [
-    (7, [('a', 5), ('b', 2)]),
-    (5, [('a', 5)]),
+    (7, [('a', 4), ('b', 3)]),
+    (5, [('a', 3), ('b', 2)]),
     (0, []),
 ])
 def test_remaining_quota_limits_total(quota: int, expected: list[tuple[str, int]]) -> None:
-    """本次剩余额度按优先级分，用完后靠后的房间不买。"""
+    """本次剩余额度一张一张轮流分。"""
     assert plan_keycard_orders([('a', 5), ('b', 5)], quota, (0, 280)) == expected
 
 

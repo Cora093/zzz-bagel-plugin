@@ -67,7 +67,8 @@ class BagelCheckKeycard(BagelOperation):
 
     结果的 ``data`` 是 ``KeycardStock``。至少一个房间可用（张数未知，或多于 ``reserve``，
     且不在 ``unavailable`` 里）时以 ``STATUS_OK`` 成功；全部房间都已读到且没有可用的卡时以
-    ``STATUS_NONE_AVAILABLE`` 结束；一个房间都没读到时按读取失败结束，``data`` 为 None。
+    ``STATUS_NONE_AVAILABLE`` 结束；给了 ``need_groups`` 且其中某组房间都不可用时以 ``STATUS_NEED_BUY``
+    结束；一个房间都没读到时按读取失败结束，``data`` 为 None。
 
     ``from_prepare`` 为真时从备战页进出仓库；否则就在当前仓库（结算仓库）读，读完不离开。
     无论读到什么，结束前都会关掉卡包。
@@ -75,21 +76,24 @@ class BagelCheckKeycard(BagelOperation):
 
     STATUS_OK: str = '房卡库存充足'
     STATUS_NONE_AVAILABLE: str = '仓库没有可用的已选房间门禁卡'
-    STOP_STATUSES: tuple[str, ...] = (STATUS_NONE_AVAILABLE,)
-    """仓库没有可用的卡：调用方应买卡或正常结束任务。"""
+    STATUS_NEED_BUY: str = '有出生点能去的已选房间都没有可用的门禁卡'
+    STOP_STATUSES: tuple[str, ...] = (STATUS_NONE_AVAILABLE, STATUS_NEED_BUY)
+    """没有可用的卡或有出生点无房可去：调用方应买卡或正常结束任务。"""
 
     def __init__(
         self, ctx: ZContext, map_name: str, rooms: Sequence[tuple[str, str]], *, from_prepare: bool,
-        reserve: int = 0, unavailable: Collection[str] = (),
+        reserve: int = 0, unavailable: Collection[str] = (), need_groups: Sequence[Collection[str]] = (),
     ) -> None:
         """
         Args:
             map_name: 房间所在地图，决定点卡包里的哪个页签。
-            rooms: 要读的房间 ``(标识, 显示名称)``，按优先级排列。标识用于定位卡面模板，
+            rooms: 要读的房间 ``(标识, 显示名称)``，按房间清单顺序。标识用于定位卡面模板，
                 显示名称与卡包详情里的卡名一致，模板认不出时按卡名复核。
             from_prepare: 是否从备战页进入仓库并在读完后返回备战。
             reserve: 保留张数；持有张数不多于它就按没有可用的卡处理。
             unavailable: 照常读张数、但不算作可用的房间，例如本次运行刷卡处已显示没卡的房间。
+            need_groups: 每组是一个出生点能去的房间；某组都不可用时以 ``STATUS_NEED_BUY`` 结束，
+                由调用方先买卡。为空时只在全部房间都不可用时停止。
         """
         super().__init__(ctx, op_name='贝果-核对房卡库存', timeout_seconds=90)
         self.map_name: str = map_name
@@ -97,6 +101,7 @@ class BagelCheckKeycard(BagelOperation):
         self.from_prepare: bool = from_prepare
         self.reserve: int = reserve
         self.unavailable: frozenset[str] = frozenset(unavailable)
+        self.need_groups: tuple[frozenset[str], ...] = tuple(frozenset(group) for group in need_groups)
         self.capacity: tuple[int, int] | None = None
         self.counts: dict[str, int | None] = {}
         """已有结论的房间 -> 张数；放弃读取的房间值为 None。"""
@@ -336,6 +341,8 @@ class BagelCheckKeycard(BagelOperation):
         ]
         if not available:
             return self.round_fail(self.STATUS_NONE_AVAILABLE, data=stock)
+        if any(group and group.isdisjoint(available) for group in self.need_groups):
+            return self.round_fail(self.STATUS_NEED_BUY, data=stock)
         return self.round_success(self.STATUS_OK, data=stock)
 
     def _fail(self, reason: str) -> OperationRoundResult:

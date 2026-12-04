@@ -123,7 +123,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def keycard_rooms(self) -> list[str]:
-        """开房卡模式的目标房间标识，对应 ``keycard_rooms.yml`` 的 ``id``；列表顺序即优先级。
+        """开房卡模式的目标房间标识，对应 ``keycard_rooms.yml`` 的 ``id``；顺序不影响运行。
 
         没有 ``keycard_rooms`` 时沿用旧的单房间 ``keycard_room``。非文本、空串和重复项跳过；未选为空列表。
         """
@@ -141,7 +141,7 @@ class BagelConfig(ApplicationConfig):
 
     @keycard_rooms.setter
     def keycard_rooms(self, value: list[str]) -> None:
-        """保存目标房间及顺序，并删除旧的单房间字段；是否已登记由启动检查对照房间清单确认。"""
+        """保存目标房间，并删除旧的单房间字段；是否已登记由启动检查对照房间清单确认。"""
         if type(value) is not list or any(type(item) is not str or not item for item in value):
             raise ValueError('keycard_rooms 必须是房间标识列表')
         if len(set(value)) != len(value):

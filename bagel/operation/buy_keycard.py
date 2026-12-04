@@ -82,13 +82,13 @@ ORDER_MAX_COUNT: int = 30
 def plan_keycard_orders(
     needs: Sequence[tuple[str, int]], quota: int, capacity: tuple[int, int] | None,
 ) -> list[tuple[str, int]]:
-    """按优先级把仓库空位和本次剩余购买额度分给要买卡的房间。
+    """把仓库空位和本次剩余购买额度轮流分给要买卡的房间。
 
     门禁卡在仓库里一张占一格，放不下的卡会进背包。每个房间最多买它需要的张数（不超过
-    ``ORDER_MAX_COUNT``），空位或额度不够时排在后面的房间少买或不买。读不到空位时只给第一个房间买 1 张。
+    ``ORDER_MAX_COUNT``）；空位或额度不够时按 ``needs`` 的顺序一张一张轮流分。读不到空位时只给第一个房间买 1 张。
 
     Args:
-        needs: 要买卡的 ``(房间, 需要的张数)``，按优先级排列。
+        needs: 要买卡的 ``(房间, 需要的张数)``，按房间清单顺序。
         quota: 本次任务还能买的张数。
         capacity: 核对库存时读到的仓库 ``(占用, 容量)``；读不到为 None。
 
@@ -99,16 +99,19 @@ def plan_keycard_orders(
         return []
     if capacity is None:
         return [(needs[0][0], 1)]
-    free = max(0, capacity[1] - capacity[0])
-    orders: list[tuple[str, int]] = []
-    for room, wanted in needs:
-        count = min(wanted, ORDER_MAX_COUNT, free, quota)
-        if count <= 0:
+    budget = min(max(0, capacity[1] - capacity[0]), quota)
+    wanted = [min(count, ORDER_MAX_COUNT) for _room, count in needs]
+    got = [0] * len(needs)
+    while budget > 0:
+        progressed = False
+        for index, limit in enumerate(wanted):
+            if budget > 0 and got[index] < limit:
+                got[index] += 1
+                budget -= 1
+                progressed = True
+        if not progressed:
             break
-        orders.append((room, count))
-        free -= count
-        quota -= count
-    return orders
+    return [(room, count) for (room, _wanted), count in zip(needs, got, strict=True) if count > 0]
 
 
 def card_title_score(text: str, target: str) -> float:
