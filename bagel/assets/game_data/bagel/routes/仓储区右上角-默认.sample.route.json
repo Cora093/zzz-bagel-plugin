@@ -19,6 +19,12 @@
    "kind": "beacon"
   },
   {
+   "x": 300,
+   "y": 566,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
    "x": 286,
    "y": 553,
    "layer": "黑水基地/Layer01_1",
