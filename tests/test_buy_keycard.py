@@ -1,4 +1,4 @@
-"""自动买卡：按仓库空位分配各房间张数（#91、#157），兑换数量核对与多房间连续购买。"""
+"""自动买卡：按仓库空位和本次额度分配各房间张数（#91、#157），兑换数量核对与多房间连续购买。"""
 
 from unittest.mock import Mock, call
 
@@ -11,6 +11,7 @@ from bagel.operation.buy_keycard import (
     CONFIRM_BUTTON_POS,
     DIALOG_COUNT_RECT,
     DIALOG_ITEM_RECT,
+    ORDER_MAX_COUNT,
     PLUS_BUTTON_POS,
     BagelBuyKeycard,
     card_title_score,
@@ -28,11 +29,11 @@ def test_single_room_capped_by_free_slots(
     capacity: tuple[int, int] | None, expected: list[tuple[str, int]],
 ) -> None:
     """单个房间：张数不超过仓库空位，读不到空位只买 1 张。"""
-    assert plan_keycard_orders(['a'], 10, capacity) == expected
+    assert plan_keycard_orders([('a', 10)], 999, capacity) == expected
 
 
 @pytest.mark.parametrize(('capacity', 'expected'), [
-    ((200, 280), [('a', 5), ('b', 5), ('c', 5)]),
+    ((200, 280), [('a', 5), ('b', 4), ('c', 3)]),
     ((273, 280), [('a', 5), ('b', 2)]),
     ((280, 280), []),
     (None, [('a', 1)]),
@@ -40,8 +41,23 @@ def test_single_room_capped_by_free_slots(
 def test_multiple_rooms_split_free_slots_by_priority(
     capacity: tuple[int, int] | None, expected: list[tuple[str, int]],
 ) -> None:
-    """多个房间按优先级分空位，靠后的少买或不买；读不到空位只给第一个房间买 1 张。"""
-    assert plan_keycard_orders(['a', 'b', 'c'], 5, capacity) == expected
+    """多个房间按各自需要的张数、按优先级分空位，靠后的少买或不买；读不到空位只给第一个房间买 1 张。"""
+    assert plan_keycard_orders([('a', 5), ('b', 4), ('c', 3)], 999, capacity) == expected
+
+
+@pytest.mark.parametrize(('quota', 'expected'), [
+    (7, [('a', 5), ('b', 2)]),
+    (5, [('a', 5)]),
+    (0, []),
+])
+def test_remaining_quota_limits_total(quota: int, expected: list[tuple[str, int]]) -> None:
+    """本次剩余额度按优先级分，用完后靠后的房间不买。"""
+    assert plan_keycard_orders([('a', 5), ('b', 5)], quota, (0, 280)) == expected
+
+
+def test_one_order_is_capped() -> None:
+    """一个房间一次最多买 ``ORDER_MAX_COUNT`` 张，剩下的下次再补。"""
+    assert plan_keycard_orders([('a', 40)], 999, (0, 280)) == [('a', ORDER_MAX_COUNT)]
 
 
 def test_no_rooms_to_buy() -> None:

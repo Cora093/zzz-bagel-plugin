@@ -75,34 +75,39 @@ def buy_count_for_capacity(wanted: int, capacity: tuple[int, int] | None) -> int
     return max(0, min(wanted, total - used))
 
 
-def plan_keycard_orders(
-    rooms: Sequence[str], wanted: int, capacity: tuple[int, int] | None,
-) -> list[tuple[str, int]]:
-    """按优先级把仓库空位分给要买卡的房间。
+ORDER_MAX_COUNT: int = 30
+"""一个房间一次最多买的张数：兑换确认弹窗里逐次点「+」加量，张数越多越耗时。"""
 
-    门禁卡在仓库里一张占一格，放不下的卡会进背包。每个房间最多买 ``wanted`` 张，
-    空位不够时排在后面的房间少买或不买。读不到空位时只给第一个房间买 1 张。
+
+def plan_keycard_orders(
+    needs: Sequence[tuple[str, int]], quota: int, capacity: tuple[int, int] | None,
+) -> list[tuple[str, int]]:
+    """按优先级把仓库空位和本次剩余购买额度分给要买卡的房间。
+
+    门禁卡在仓库里一张占一格，放不下的卡会进背包。每个房间最多买它需要的张数（不超过
+    ``ORDER_MAX_COUNT``），空位或额度不够时排在后面的房间少买或不买。读不到空位时只给第一个房间买 1 张。
 
     Args:
-        rooms: 要买卡的房间，按优先级排列。
-        wanted: 配置的每个房间购买张数。
+        needs: 要买卡的 ``(房间, 需要的张数)``，按优先级排列。
+        quota: 本次任务还能买的张数。
         capacity: 核对库存时读到的仓库 ``(占用, 容量)``；读不到为 None。
 
     Returns:
-        ``(房间, 张数)`` 列表，只含张数大于 0 的房间；空列表表示仓库已满或没有要买的房间。
+        ``(房间, 张数)`` 列表，只含张数大于 0 的房间；空列表表示仓库已满、额度用完或没有要买的房间。
     """
-    if not rooms:
+    if not needs or quota <= 0:
         return []
     if capacity is None:
-        return [(rooms[0], 1)]
+        return [(needs[0][0], 1)]
     free = max(0, capacity[1] - capacity[0])
     orders: list[tuple[str, int]] = []
-    for room in rooms:
-        count = min(wanted, free)
+    for room, wanted in needs:
+        count = min(wanted, ORDER_MAX_COUNT, free, quota)
         if count <= 0:
             break
         orders.append((room, count))
         free -= count
+        quota -= count
     return orders
 
 
@@ -142,7 +147,9 @@ class BagelBuyKeycard(BagelOperation):
         if not orders:
             raise ValueError('没有要买的门禁卡')
         super().__init__(ctx, op_name='贝果-购买门禁卡', timeout_seconds=120 + 60 * (len(orders) - 1))
-        self.orders: tuple[tuple[str, int], ...] = tuple((name, max(1, min(count, 30))) for name, count in orders)
+        self.orders: tuple[tuple[str, int], ...] = tuple(
+            (name, max(1, min(count, ORDER_MAX_COUNT))) for name, count in orders
+        )
         self.bought: list[tuple[str, int]] = []
         """已确认买到的 ``(房间显示名称, 张数)``。"""
         self._order_index: int = 0

@@ -259,6 +259,43 @@ class SchemeSelector(SegmentedWidget, AdapterInitMixin):
         self.state_changed.emit(True)
 
 
+class CardsOutSelector(SegmentedWidget, AdapterInitMixin):
+    """开房卡「可用卡用完后」：结束任务或自动购买，绑定布尔配置 ``auto_buy_keycard``。"""
+
+    END: str = 'end'
+    BUY: str = 'buy'
+
+    state_changed = Signal()
+
+    def __init__(self, parent: QWidget) -> None:
+        """两项分段按钮，默认结束任务。"""
+        SegmentedWidget.__init__(self, parent)
+        AdapterInitMixin.__init__(self)
+        self.addItem(self.END, '结束任务')
+        self.addItem(self.BUY, '自动购买')
+        self.setCurrentItem(self.END)
+        self.setFixedWidth(180)
+        self.setAccessibleName('可用卡用完后')
+        self.currentItemChanged.connect(self._save_value)
+
+    def is_buy(self) -> bool:
+        """当前是否选了自动购买。"""
+        return self.currentRouteKey() == self.BUY
+
+    def _set_value_from_adapter(self, value: bool) -> None:
+        """载入配置，不发送保存信号。"""
+        with QtCore.QSignalBlocker(self):
+            self.setCurrentItem(self.BUY if value else self.END)
+        self.setEnabled(True)
+        self.state_changed.emit()
+
+    def _save_value(self, key: str) -> None:
+        """保存为布尔值，再刷新可见区域。"""
+        if self.adapter is not None:
+            self.adapter.set_value(key == self.BUY)
+        self.state_changed.emit()
+
+
 class QualityLadder(QWidget):
     """一种物品类型的品质阶梯：类型名、C B A S Z 五个按钮和一句当前值。
 

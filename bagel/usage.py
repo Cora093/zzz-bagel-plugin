@@ -12,6 +12,7 @@ from .defs import (
     CLEAN_QUALITIES,
     CLEAN_TYPES,
     DIFFICULTY_HAZARD,
+    KEYCARD_TOPUP,
     LOW_PRIORITY_TYPES,
 )
 
@@ -220,22 +221,18 @@ def log_start(config: BagelConfig, room_names: list[str] | None = None) -> None:
             limit, config.max_consecutive_failures,
         )
         log.info('每局按出生点，去排在最前、有卡且开启了入口段的房间；都去不了就退出重开。')
+        reserve = f'每个房间保留 {config.keycard_reserve} 张不用，' if config.keycard_reserve > 0 else ''
         if config.auto_buy_keycard:
             log.info(
-                '自动购买房卡：开启，已选房间都没卡时一次去常驻商店，每个房间买 %s 张（上限 30 张）。',
-                config.buy_keycard_count,
+                '%s某个房间的可用卡用完时，结算后去常驻商店补到 %s 张可用；本次最多买 %s 张，买够后用完就不再去。',
+                reserve, KEYCARD_TOPUP, config.buy_keycard_limit,
             )
         else:
-            log.info('已选房间都没有可用的卡时任务结束。')
-        log.info('刷卡处显示没有某个房间的卡时，退出入仓，本次运行不再去这个房间。')
+            log.info('%s某个房间的可用卡用完就不再去；已选房间都用完时任务结束。', reserve)
+        log.info('刷卡处显示没有某个房间的卡时，退出入仓，按可用卡用完处理。')
         log.info(
             '开房卡不再把卡放进安全箱：卡留在仓库，局内直接刷。入场前和每局结算后读邦邦卡包里已选房间的卡张数（含仓库与安全箱）。'
         )
-        if config.keycard_reserve > 0:
-            log.info(
-                '保留张数：%s。某个房间的卡不多于 %s 张就不再去；已选房间都这样时任务结束（开启自动购买时先去买）。',
-                config.keycard_reserve, config.keycard_reserve,
-            )
     else:
         log.info(
             '即将进入雅努斯%s。成功局数上限：%s。连续失败上限：%s。',

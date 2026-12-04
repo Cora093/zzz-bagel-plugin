@@ -90,7 +90,7 @@ def _app(reserve: int = 0, auto_buy: bool = True) -> bagel_app.BagelApp:
     """三个房间、优先级 a > b > c 的开房卡任务。"""
     app = bagel_app.BagelApp(Mock(), Mock(), Mock())
     app.config = Mock(
-        is_keycard=True, keycard_reserve=reserve, auto_buy_keycard=auto_buy, buy_keycard_count=5,
+        is_keycard=True, keycard_reserve=reserve, auto_buy_keycard=auto_buy, buy_keycard_limit=10,
         map_name='城郊幻境', auto_clean_warehouse=True, sell_interval=5, max_consecutive_failures=3,
     )
     app._room_names = {'a': '房间甲', 'b': '房间乙', 'c': '房间丙'}
@@ -113,20 +113,58 @@ def test_available_rooms_follow_stock_and_swipe() -> None:
     assert app._cards_out()
 
 
-def test_bought_room_is_not_bought_again_until_stock_returns() -> None:
-    """买过的房间读到可用库存前不再买；刷卡处没卡的房间即使读到有卡也不解除防重复。"""
-    app = _app()
-    app._card_stocks = {'a': 0, 'b': 0, 'c': 0}
-    app._buy_attempted = {'a', 'b'}
+def test_purchase_tops_up_to_reserve_plus_topup() -> None:
+    """每个可用卡用完的房间补到保留张数外 3 张；刷卡处没卡的按 0 张算；额度不够时靠后的少买。"""
+    app = _app(reserve=2)
+    app._card_stocks = {'a': 1, 'b': 5, 'c': None}
     app._swipe_disabled = {'b'}
-    assert app._rooms_to_buy() == ['c']
-    app._apply_stock(KeycardStock({'a': 3, 'b': 3, 'c': 0}, None))
-    assert app._buy_attempted == {'b'}
-    assert app._available_rooms() == ['a']
+    app._warehouse_capacity = (0, 280)
+    assert app._rooms_to_buy() == ['a', 'b']
+    assert app._purchase_orders() == [('a', 4), ('b', 5)]
+    app._cards_bought = 4
+    assert app._purchase_orders() == [('a', 4), ('b', 2)]
+    app = _app(reserve=2, auto_buy=False)
+    app._card_stocks = {'a': 1, 'b': 5, 'c': None}
+    assert app._purchase_orders() == []
 
 
-def test_cards_out_decision_buys_only_unbought_rooms() -> None:
-    """都没卡时：开自动买卡且有没买过的房间就去买，否则结束任务。"""
+def test_any_room_out_triggers_buy() -> None:
+    """开了自动买卡：任一房间可用卡用完就去买，不等其他房间用完；没开时继续用其他房间。"""
+    app = _app()
+    app._card_stocks = {'a': 0, 'b': 3, 'c': 3}
+    app._warehouse_capacity = (100, 280)
+    assert app._card_decision() == (True, app.STATUS_BUY_CARDS)
+    app = _app(auto_buy=False)
+    app._card_stocks = {'a': 0, 'b': 3, 'c': 3}
+    assert app._card_decision() == (True, app.STATUS_CONTINUE)
+    app._card_stocks = {'a': 0, 'b': 0, 'c': 0}
+    assert app._card_decision() == (True, app.STATUS_CARDS_OUT)
+
+
+def test_buy_limit_stops_buying() -> None:
+    """买够「本次最多买」后不再买：还有可用房间就继续，都用完就结束任务。"""
+    app = _app()
+    app._warehouse_capacity = (100, 280)
+    app._cards_bought = 10
+    app._card_stocks = {'a': 0, 'b': 3, 'c': 3}
+    assert app._card_decision() == (True, app.STATUS_CONTINUE)
+    app._card_stocks = {'a': 0, 'b': 0, 'c': 0}
+    assert app._card_decision() == (True, app.STATUS_CARDS_OUT)
+
+
+def test_full_warehouse_uses_other_rooms_then_stops() -> None:
+    """仓库没空位：先用其他房间；都用完且仓库仍满时停止任务。"""
+    app = _app()
+    app._warehouse_capacity = (280, 280)
+    app._card_stocks = {'a': 0, 'b': 3, 'c': 3}
+    assert app._card_decision() == (True, app.STATUS_CONTINUE)
+    app._card_stocks = {'a': 0, 'b': 0, 'c': 0}
+    ok, status = app._card_decision()
+    assert not ok and '仓库已满' in status
+
+
+def test_cards_out_routes_to_buy_or_end() -> None:
+    """都没卡时：能买就转自动购买，额度用完或没开自动买卡就结束任务。"""
     app = _app()
     app._card_stocks = {'a': 0, 'b': 0, 'c': 0}
     app._init_network()
@@ -134,53 +172,51 @@ def test_cards_out_decision_buys_only_unbought_rooms() -> None:
     result = app.finish_cards_out()
     assert result.status == app.STATUS_BUY_CARDS
     assert app._get_next_node(result).cn == '自动购买房卡'
-    app._buy_attempted = {'a', 'b', 'c'}
+    app._cards_bought = 10
     assert app.finish_cards_out().status == app.STATUS_CARDS_OUT
     app = _app(auto_buy=False)
     app._card_stocks = {'a': 0, 'b': 0, 'c': 0}
     assert app.finish_cards_out().status == app.STATUS_CARDS_OUT
 
 
-def test_auto_buy_splits_capacity_and_resets_stock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """一次进商店按优先级买；买到的房间解除刷卡停用、库存改为未知，下次入场前重新核对。"""
+def test_auto_buy_records_purchase_and_checks_next_stock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """一次进商店按优先级补卡；买到的房间解除刷卡停用、库存改为未知；下次读数没增加就停止任务。"""
     app = _app()
     app._card_stocks = {'a': 0, 'b': 0, 'c': 0}
     app._swipe_disabled = {'a'}
     app._stock_known = True
     app._warehouse_capacity = (273, 280)
     buy = Mock()
-    buy.return_value.bought = [('房间甲', 5), ('房间乙', 2)]
+    buy.return_value.bought = [('房间甲', 3), ('房间乙', 3), ('房间丙', 1)]
     buy.return_value.execute.return_value = OperationResult(True, '已成功购买房卡')
     monkeypatch.setattr(bagel_app, 'BagelBuyKeycard', buy)
     monkeypatch.setattr(app, 'screenshot', Mock())
     result = app.auto_buy_cards()
     assert result.is_success
-    buy.assert_called_once_with(app.ctx, [('房间甲', 5), ('房间乙', 2)])
-    assert app._buy_attempted == {'a', 'b'}
+    buy.assert_called_once_with(app.ctx, [('房间甲', 3), ('房间乙', 3), ('房间丙', 1)])
+    assert app._cards_bought == 7
+    assert app._buy_pending == {'a': 0, 'b': 0, 'c': 0}
     assert app._swipe_disabled == set()
-    assert app._card_stocks == {'a': None, 'b': None, 'c': 0}
+    assert app._card_stocks == {'a': None, 'b': None, 'c': None}
     assert not app._stock_known
-    assert app._available_rooms() == ['a', 'b']
+    assert app._rooms_to_buy() == []
+    app._apply_stock(KeycardStock({'a': 3, 'b': 0, 'c': 1}, (280, 280)))
+    assert app._buy_pending == {}
+    assert app._buy_unconfirmed == ['b']
+    ok, status = app._card_decision()
+    assert not ok and '房间乙' in status
 
 
-def test_auto_buy_full_warehouse_stops() -> None:
-    """仓库已满时不进商店，停止任务。"""
-    app = _app()
-    app._card_stocks = {'a': 0, 'b': 0, 'c': 0}
-    app._warehouse_capacity = (280, 280)
-    result = app.auto_buy_cards()
-    assert result.is_fail and '仓库已满' in result.status
-
-
-@pytest.mark.parametrize(('others', 'status', 'next_node'), [
-    ({'b': 3, 'c': 0}, '继续入场', '零携带入场'),
-    ({'b': 0, 'c': 0}, '仓库没有可用的已选房间门禁卡', '门禁卡用完结束'),
+@pytest.mark.parametrize(('auto_buy', 'others', 'status', 'next_node'), [
+    (False, {'b': 3, 'c': 0}, '继续入场', '零携带入场'),
+    (False, {'b': 0, 'c': 0}, '仓库没有可用的已选房间门禁卡', '门禁卡用完结束'),
+    (True, {'b': 3, 'c': 3}, '需要自动购买房卡', '自动购买房卡'),
 ])
 def test_keycard_missing_disables_only_that_room(
-    monkeypatch: pytest.MonkeyPatch, others: dict[str, int], status: str, next_node: str,
+    monkeypatch: pytest.MonkeyPatch, auto_buy: bool, others: dict[str, int], status: str, next_node: str,
 ) -> None:
-    """刷卡处没卡：退出、入仓、返回后只停用本局房间；还有可用房间就继续，否则转门禁卡用完。不计连续失败。"""
-    app = _app()
+    """刷卡处没卡：退出、入仓、返回后只停用本局房间；能买就去买，否则有可用房间就继续，都没有转门禁卡用完。不计连续失败。"""
+    app = _app(auto_buy=auto_buy)
     app._card_stocks = {'a': 4, **others}
     app._round_room = 'a'
     app._stats.start_round(1)

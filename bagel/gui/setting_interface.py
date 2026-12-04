@@ -60,8 +60,10 @@ from ..defs import (
     DIFFICULTY_HAZARD,
     DIFFICULTY_NORMAL,
     DIFFICULTY_RECOMMENDED_VALUES,
+    KEYCARD_BUY_LIMIT_MAX,
     KEYCARD_DIFFICULTY,
     KEYCARD_KEEP_TYPES,
+    KEYCARD_TOPUP,
     LOW_PRIORITY_BLUEPRINT,
     LOW_PRIORITY_TYPES,
     MODE_DEFAULT_MAPS,
@@ -73,6 +75,7 @@ from ..defs import (
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
 from .setting_widgets import (
     AutoSaleSwitch,
+    CardsOutSelector,
     ChoiceSegment,
     CollapseHeader,
     CountSpinBox,
@@ -533,7 +536,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         return [success_card, self.sale_card]
 
     def _make_keycard_cards(self, parent: QWidget) -> list[QWidget]:
-        """开房卡：房间、仓库保留张数、没卡时自动购买。只在开房卡模式显示。"""
+        """开房卡：房间、每个房间保留张数、可用卡用完后结束或自动购买。只在开房卡模式显示。"""
         room_card = _row_card(FluentIcon.HOME, '房间', '按顺序优先，每局开 1 个', parent, [])
         self.room_list_card: SimpleCardWidget = SimpleCardWidget(parent)
         self.room_list_card.setBorderRadius(6)
@@ -544,34 +547,34 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.room_list.changed.connect(self._on_rooms_changed)
         room_layout.addWidget(self.room_list)
         self.keycard_reserve: CountSpinBox = CountSpinBox(0, 999, parent)
-        self.keycard_reserve.setAccessibleName('保留张数')
+        self.keycard_reserve.setAccessibleName('每个房间保留')
         self.keycard_reserve.valueChanged.connect(lambda _value: self._refresh_status())
         reserve_card = _row_card(
-            FluentIcon.LIBRARY, '仓库保留', '剩这么多张时买卡或结束；0 为用完为止',
+            FluentIcon.LIBRARY, '每个房间保留', '这些卡留着不用；0 为用完为止',
             parent, [self.keycard_reserve, BodyLabel('张', parent)],
         )
-        self.buy_keycard_count: CountSpinBox = CountSpinBox(1, 30, parent)
-        self.buy_keycard_count.setAccessibleName('自动购买房卡数量')
-        self.buy_count_unit: BodyLabel = BodyLabel('张', parent)
-        self.auto_buy_keycard: SettingSwitch = SettingSwitch('没卡时自动购买', parent)
+        self.auto_buy_keycard: CardsOutSelector = CardsOutSelector(parent)
         self.auto_buy_keycard.state_changed.connect(self._refresh_buy_keycard_options)
         self.buy_card: SettingCardBase = _row_card(
-            FluentIcon.SHOPPING_CART, '没卡时自动购买', '', parent,
-            [self.buy_keycard_count, self.buy_count_unit, self.auto_buy_keycard],
+            FluentIcon.SHOPPING_CART, '可用卡用完后', '', parent, [self.auto_buy_keycard],
         )
-        self.keycard_cards: list[QWidget] = [room_card, self.room_list_card, reserve_card, self.buy_card]
+        self.buy_keycard_limit: CountSpinBox = CountSpinBox(1, KEYCARD_BUY_LIMIT_MAX, parent)
+        self.buy_keycard_limit.setAccessibleName('本次最多买')
+        self.buy_limit_card: SettingCardBase = _row_card(
+            FluentIcon.SHOPPING_CART, '本次最多买', '', parent,
+            [self.buy_keycard_limit, BodyLabel('张', parent)], _ROW_INDENT,
+        )
+        self.keycard_cards: list[QWidget] = [
+            room_card, self.room_list_card, reserve_card, self.buy_card, self.buy_limit_card,
+        ]
         """只在开房卡模式显示的行。"""
         return self.keycard_cards
 
     def _refresh_buy_keycard_options(self) -> None:
-        """开启自动购买时才显示购买数量，说明随开关变。"""
-        enabled = self.auto_buy_keycard.isChecked()
-        self.buy_keycard_count.setVisible(enabled)
-        self.buy_count_unit.setVisible(enabled)
-        self.buy_card.setContent(
-            '降到保留张数时去门卡专柜买，每次最多 30 张'
-            if enabled else '关闭时卡用完就结束任务'
-        )
+        """开房卡且选了自动购买时才显示「本次最多买」，说明随选项变。"""
+        buy = self.auto_buy_keycard.is_buy()
+        self.buy_limit_card.setVisible(buy and self.config is not None and self.config.is_keycard)
+        self.buy_card.setContent(f'每次补到 {KEYCARD_TOPUP} 张可用' if buy else '不再去这个房间，全部用完时结束')
 
     def _refresh_target(self) -> None:
         """按配置刷新模式、地图、难度的选中与置灰，开房卡行的显示，以及启动检查。"""
@@ -1228,7 +1231,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             (self.low_priority_selector, 'low_priority_mode'),
             (self.keycard_reserve, 'keycard_reserve'),
             (self.auto_buy_keycard, 'auto_buy_keycard'),
-            (self.buy_keycard_count, 'buy_keycard_count'),
+            (self.buy_keycard_limit, 'buy_keycard_limit'),
         ):
             control.setEnabled(False)
             control.init_with_adapter(get_prop_adapter(self.config, field))
