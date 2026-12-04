@@ -20,6 +20,8 @@ from .defs import (
     DIFFICULTY_HARD,
     DIFFICULTY_HAZARD,
     DIFFICULTY_NORMAL,
+    KEYCARD_BUY_LIMIT_DEFAULT,
+    KEYCARD_BUY_LIMIT_MAX,
     KEYCARD_DIFFICULTY,
     KEYCARD_KEEP_TYPES,
     LOW_PRIORITY_BLUEPRINT,
@@ -120,21 +122,37 @@ class BagelConfig(ApplicationConfig):
         return None
 
     @property
-    def keycard_room(self) -> str:
-        """开房卡模式的目标房间标识，对应 ``keycard_rooms.yml`` 的 ``id``；未选为空串。"""
-        value = self.get('keycard_room', '')
-        return value if type(value) is str else ''
+    def keycard_rooms(self) -> list[str]:
+        """开房卡模式的目标房间标识，对应 ``keycard_rooms.yml`` 的 ``id``；顺序不影响运行。
 
-    @keycard_room.setter
-    def keycard_room(self, value: str) -> None:
-        """保存目标房间；是否已登记由启动检查对照房间清单确认。"""
-        if type(value) is not str:
-            raise ValueError('keycard_room 必须是文本')
-        self.update('keycard_room', value)
+        没有 ``keycard_rooms`` 时沿用旧的单房间 ``keycard_room``。非文本、空串和重复项跳过；未选为空列表。
+        """
+        value = self.get('keycard_rooms', None)
+        if value is None:
+            old = self.get('keycard_room', '')
+            return [old] if type(old) is str and old else []
+        if type(value) is not list:
+            return []
+        rooms: list[str] = []
+        for item in value:
+            if type(item) is str and item and item not in rooms:
+                rooms.append(item)
+        return rooms
+
+    @keycard_rooms.setter
+    def keycard_rooms(self, value: list[str]) -> None:
+        """保存目标房间，并删除旧的单房间字段；是否已登记由启动检查对照房间清单确认。"""
+        if type(value) is not list or any(type(item) is not str or not item for item in value):
+            raise ValueError('keycard_rooms 必须是房间标识列表')
+        if len(set(value)) != len(value):
+            raise ValueError('keycard_rooms 不能重复')
+        if isinstance(self.data, dict):
+            self.data.pop('keycard_room', None)
+        self.update('keycard_rooms', list(value))
 
     @property
     def keycard_reserve(self) -> int:
-        """开房卡保留张数：卡包里本房间的卡不多于这个数时，开了自动买卡就去买，否则结束任务；0 表示用到没卡为止。"""
+        """开房卡每个房间保留的张数：这些卡留着不用，卡包里本房间的卡不多于这个数就不再去；0 表示用到没卡为止。"""
         value = self.get('keycard_reserve', 0)
         return value if type(value) is int and 0 <= value <= 999 else 0
 
@@ -147,7 +165,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def auto_buy_keycard(self) -> bool:
-        """开房卡模式：仓库没有可用的门禁卡时是否自动在商店购买房卡。"""
+        """开房卡模式：某个房间的可用卡（多于保留张数的部分）用完时是否自动去商店买；关闭时用完就不再去该房间。"""
         value = self.get('auto_buy_keycard', False)
         return value if type(value) is bool else False
 
@@ -159,17 +177,17 @@ class BagelConfig(ApplicationConfig):
         self.update('auto_buy_keycard', value)
 
     @property
-    def buy_keycard_count(self) -> int:
-        """自动购买房卡时的购买数量，上限 30 张；默认 3。"""
-        value = self.get('buy_keycard_count', 3)
-        return value if type(value) is int and 1 <= value <= 30 else 3
+    def buy_keycard_limit(self) -> int:
+        """自动买卡时本次任务最多买的总张数；买够后不再买。旧配置的 ``buy_keycard_count`` 含义不同，不沿用。"""
+        value = self.get('buy_keycard_limit', KEYCARD_BUY_LIMIT_DEFAULT)
+        return value if type(value) is int and 1 <= value <= KEYCARD_BUY_LIMIT_MAX else KEYCARD_BUY_LIMIT_DEFAULT
 
-    @buy_keycard_count.setter
-    def buy_keycard_count(self, value: int) -> None:
-        """保存自动购买房卡数量。"""
-        if type(value) is not int or not 1 <= value <= 30:
-            raise ValueError('buy_keycard_count 必须是 1 至 30 的整数')
-        self.update('buy_keycard_count', value)
+    @buy_keycard_limit.setter
+    def buy_keycard_limit(self, value: int) -> None:
+        """保存本次最多买的张数。"""
+        if type(value) is not int or not 1 <= value <= KEYCARD_BUY_LIMIT_MAX:
+            raise ValueError(f'buy_keycard_limit 必须是 1 至 {KEYCARD_BUY_LIMIT_MAX} 的整数')
+        self.update('buy_keycard_limit', value)
 
     @property
     def run_difficulty(self) -> str:
@@ -413,16 +431,24 @@ class BagelConfig(ApplicationConfig):
         problem = self.stored_mode_map_problem()
         if problem is not None:
             raise ValueError(f'{problem}；打开设置页会改回默认值，确认后再运行')
-        if self.is_keycard and not self.keycard_room:
-            raise ValueError('开房卡模式还没有选择房间')
+        if self.is_keycard:
+            stored = self.get('keycard_rooms', None)
+            if stored is not None and (
+                type(stored) is not list or any(type(item) is not str or not item for item in stored)
+            ):
+                raise ValueError('keycard_rooms 必须是房间标识列表')
+            if stored is not None and len(set(stored)) != len(stored):
+                raise ValueError('keycard_rooms 不能重复')
+            if not self.keycard_rooms:
+                raise ValueError('开房卡模式还没有选择房间')
         reserve = self.get('keycard_reserve', 0)
         if type(reserve) is not int or not 0 <= reserve <= 999:
             raise ValueError('keycard_reserve 必须是 0 至 999 的整数')
         if type(self.auto_buy_keycard) is not bool:
             raise ValueError('auto_buy_keycard 必须是布尔值')
-        buy_count = self.get('buy_keycard_count', 3)
-        if type(buy_count) is not int or not 1 <= buy_count <= 30:
-            raise ValueError('buy_keycard_count 必须是 1 至 30 的整数')
+        buy_limit = self.get('buy_keycard_limit', KEYCARD_BUY_LIMIT_DEFAULT)
+        if type(buy_limit) is not int or not 1 <= buy_limit <= KEYCARD_BUY_LIMIT_MAX:
+            raise ValueError(f'buy_keycard_limit 必须是 1 至 {KEYCARD_BUY_LIMIT_MAX} 的整数')
         if self.difficulty not in DIFFICULTIES:
             raise ValueError(f'difficulty 只能是 {"、".join(DIFFICULTIES)}')
         interval = self.sell_interval

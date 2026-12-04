@@ -1,4 +1,4 @@
-"""贝果设置页的计数输入、方案切换、品质阶梯、范围标签，以及选择卡、折叠头、胶囊和提示条。"""
+"""贝果设置页的计数输入、方案切换、品质阶梯、范围标签、房间勾选列表，以及选择卡、折叠头、胶囊和提示条。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
+    QColor,
     QFont,
     QPainter,
     QPaintEvent,
@@ -29,6 +30,7 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
+    CheckBox,
     FlowLayout,
     FluentIcon,
     FluentIconBase,
@@ -251,6 +253,43 @@ class SchemeSelector(SegmentedWidget, AdapterInitMixin):
         if self.adapter is not None:
             self.adapter.set_value(value)
         self.state_changed.emit(True)
+
+
+class CardsOutSelector(SegmentedWidget, AdapterInitMixin):
+    """开房卡「可用卡用完后」：结束任务或自动购买，绑定布尔配置 ``auto_buy_keycard``。"""
+
+    END: str = 'end'
+    BUY: str = 'buy'
+
+    state_changed = Signal()
+
+    def __init__(self, parent: QWidget) -> None:
+        """两项分段按钮，默认结束任务。"""
+        SegmentedWidget.__init__(self, parent)
+        AdapterInitMixin.__init__(self)
+        self.addItem(self.END, '结束任务')
+        self.addItem(self.BUY, '自动购买')
+        self.setCurrentItem(self.END)
+        self.setFixedWidth(180)
+        self.setAccessibleName('可用卡用完后')
+        self.currentItemChanged.connect(self._save_value)
+
+    def is_buy(self) -> bool:
+        """当前是否选了自动购买。"""
+        return self.currentRouteKey() == self.BUY
+
+    def _set_value_from_adapter(self, value: bool) -> None:
+        """载入配置，不发送保存信号。"""
+        with QtCore.QSignalBlocker(self):
+            self.setCurrentItem(self.BUY if value else self.END)
+        self.setEnabled(True)
+        self.state_changed.emit()
+
+    def _save_value(self, key: str) -> None:
+        """保存为布尔值，再刷新可见区域。"""
+        if self.adapter is not None:
+            self.adapter.set_value(key == self.BUY)
+        self.state_changed.emit()
 
 
 class QualityLadder(QWidget):
@@ -584,3 +623,82 @@ class CollapseHeader(CardWidget):
     def _on_clicked(self) -> None:
         self.set_expanded(not self._expanded)
         self.toggled.emit(self._expanded)
+
+
+class RoomCheckList(QWidget):
+    """开房卡房间列表：所选地图的房间逐行勾选，不分先后，行右侧写可去的出生点。至少保留 1 个。"""
+
+    changed = Signal(list)
+    """勾选变化后发出，参数为按房间清单顺序的已选房间标识。"""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._rooms: list[tuple[str, str]] = []
+        self._boxes: dict[str, CheckBox] = {}
+        self._spawns: dict[str, str] = {}
+        """房间标识 → 可去的出生点说明；没有的房间不显示。"""
+        self._layout: QVBoxLayout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(2)
+
+    def set_rooms(
+        self, rooms: list[tuple[str, str]], selected: list[str], spawns: dict[str, str] | None = None,
+    ) -> None:
+        """换一组房间和勾选，不发出信号。
+
+        Args:
+            rooms: 可选房间 ``(标识, 显示名称)``，按房间清单顺序。
+            selected: 已选房间标识；不在 ``rooms`` 里的忽略。
+            spawns: 各房间可去的出生点说明，显示在行右侧。
+        """
+        self._rooms = list(rooms)
+        self._spawns = dict(spawns or {})
+        while self._layout.count():
+            item = self._layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._boxes = {}
+        for room_id, name in self._rooms:
+            self._layout.addWidget(self._make_row(room_id, name, room_id in selected))
+        self._sync_enabled()
+
+    def selected(self) -> list[str]:
+        """按房间清单顺序的已选房间。"""
+        return [room_id for room_id, _name in self._rooms if self._boxes[room_id].isChecked()]
+
+    def set_checked(self, room_id: str, checked: bool) -> None:
+        """勾选或取消一个房间，和用户点击一样发出信号；只剩 1 个时不能取消。"""
+        box = self._boxes.get(room_id)
+        if box is not None and box.isEnabled():
+            box.setChecked(checked)
+
+    def _make_row(self, room_id: str, name: str, checked: bool) -> QWidget:
+        """一行：勾选框（带房间名）、可去的出生点。"""
+        row = QWidget(self)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 2, 0, 2)
+        layout.setSpacing(10)
+        box = CheckBox(name, row)
+        box.setChecked(checked)
+        box.setAccessibleName(f'开房卡房间{name}')
+        box.stateChanged.connect(lambda _state: self._on_toggled())
+        self._boxes[room_id] = box
+        layout.addWidget(box)
+        layout.addStretch(1)
+        spawns = self._spawns.get(room_id)
+        if spawns:
+            hint = CaptionLabel(spawns, row)
+            hint.setTextColor(QColor(0, 0, 0, 140), QColor(255, 255, 255, 140))
+            layout.addWidget(hint)
+        return row
+
+    def _sync_enabled(self) -> None:
+        """只剩 1 个已选房间时，它的勾选框不能取消。"""
+        selected = self.selected()
+        for room_id, box in self._boxes.items():
+            box.setEnabled(len(selected) != 1 or room_id not in selected)
+
+    def _on_toggled(self) -> None:
+        self._sync_enabled()
+        self.changed.emit(self.selected())

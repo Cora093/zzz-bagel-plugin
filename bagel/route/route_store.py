@@ -48,6 +48,8 @@ from .route_model import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from zzz_od.context.zzz_context import ZContext
 
 SPAWN_FILE: tuple[str, ...] = ('assets', 'game_data', 'bagel', 'spawn_points.yml')
@@ -300,6 +302,25 @@ class BagelRouteCatalog:
             raise BagelRouteConfigError('开房卡路线引用失效')
         return join_keycard_route(entry, room_route)
 
+    def pick_keycard_route(self, spawn_id: str, room_ids: Sequence[str]) -> tuple[str, BagelRoute] | None:
+        """按 ``room_ids`` 的顺序给出生点选第一个开启了入口段的房间，拼出它的完整路线。
+
+        Args:
+            spawn_id: 本局识别到的出生点。
+            room_ids: 可去的房间，按选择顺序排列（正式运行为可用卡多的在前）。
+
+        Returns:
+            ``(房间标识, 拼好的路线)``；所有房间都没有该出生点的入口段时返回 None。
+
+        Raises:
+            BagelRouteConfigError: 任一参与比较的房间未登记、房间段未开启或段无效。
+        """
+        for room_id in room_ids:
+            route = self.keycard_route(room_id, spawn_id)
+            if route is not None:
+                return room_id, route
+        return None
+
 
 class BagelRouteStore:
     """路线文件与开启选择的读写入口。"""
@@ -467,6 +488,14 @@ class BagelRouteStore:
             BagelRouteConfigError: 配置损坏，或开启的段无效。
         """
         return self.load_catalog().keycard_route(room_id, spawn_id)
+
+    def pick_keycard_route(self, spawn_id: str, room_ids: Sequence[str]) -> tuple[str, BagelRoute] | None:
+        """读出某个出生点按 ``room_ids`` 顺序能去的第一个房间及其开房卡路线，规则见 ``BagelRouteCatalog.pick_keycard_route``。
+
+        Raises:
+            BagelRouteConfigError: 配置损坏，或开启的段无效。
+        """
+        return self.load_catalog().pick_keycard_route(spawn_id, room_ids)
 
     def trial_route(self, ref: BagelRouteRef) -> BagelRoute:
         """读出试跑用的路线。

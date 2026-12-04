@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from math import atan2, cos, degrees, hypot, radians, sin
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -518,7 +518,7 @@ class BagelRouteWalker(BagelOperation):
 
     def __init__(
         self, ctx: ZContext, blueprint_priority: bool = True,
-        route_ref: BagelRouteRef | None = None, keycard_room: str | None = None,
+        route_ref: BagelRouteRef | None = None, keycard_rooms: Sequence[str] | None = None,
         turn_memory: TurnRatioMemory | None = None,
         organize_backpack: bool = False,
         map_layers: list[MapLocator] | None = None,
@@ -533,8 +533,8 @@ class BagelRouteWalker(BagelOperation):
             route_ref: 试跑时指定的路线，关闭的路线也可以试跑；None 表示正式运行，
                 识别出生点后执行该出生点当前开启的路线。试跑开房卡入口段时接上
                 该房间开启的房间段；试跑房间段时以房间入口代替出生点锚定起点。
-            keycard_room: 正式运行开房卡模式时的目标房间；识别出生点后执行该出生点
-                去这个房间的「入口段 + 房间段」。None 表示跑刀。试跑时忽略。
+            keycard_rooms: 正式运行开房卡模式时本局可去的房间，可用卡多的在前；识别出生点后
+                选第一个开启了该出生点入口段的房间，执行「入口段 + 房间段」。None 表示跑刀。试跑时忽略。
             turn_memory: 同一次应用运行内的跨局转向校准记忆；本局从它的值起步，
                 局末由 remember_turn_ratio 记回。None 表示从 1.0 起步、局末不记。
             organize_backpack: 是否允许在容器的搜查面板内就地整理背包；
@@ -551,8 +551,12 @@ class BagelRouteWalker(BagelOperation):
         # 而它的回调闭包引用执行器自身，执行器结束后要等完整垃圾回收才能释放。
         super().__init__(ctx, op_name='贝果-路线执行', timeout_seconds=-1, need_check_game_win=False)
         self.store: BagelRouteStore = BagelRouteStore(self.ctx)
-        self.keycard_room: str | None = keycard_room if route_ref is None else None
-        """正式运行开房卡模式的目标房间；跑刀与试跑为 None。"""
+        self.keycard_rooms: tuple[str, ...] | None = (
+            tuple(keycard_rooms) if keycard_rooms is not None and route_ref is None else None
+        )
+        """正式运行开房卡模式本局可去的房间，可用卡多的在前；跑刀与试跑为 None。"""
+        self.keycard_room_id: str | None = None
+        """开房卡模式本局选中的房间；还没选或没有可去的房间时为 None。"""
         try:
             self.spawns: list[BagelSpawnPoint] = self.store.load_spawns()
             self.trial_route: BagelRoute | None = (
@@ -984,15 +988,18 @@ class BagelRouteWalker(BagelOperation):
                     self.STATUS_SPAWN_FAILED,
                     data=f'角色在{spawn.name}，路线「{route.name}」绑定的是{bound}',
                 )
-        elif self.keycard_room is not None:
+        elif self.keycard_rooms is not None:
             try:
-                route = self.store.keycard_route(self.keycard_room, spawn.spawn_id)
+                picked = self.store.pick_keycard_route(spawn.spawn_id, self.keycard_rooms)
             except BagelRouteConfigError as error:
-                log.error('贝果开房卡房间 %s 的路线配置无效：%s', self.keycard_room, error)
+                log.error('贝果开房卡房间 %s 的路线配置无效：%s', '、'.join(self.keycard_rooms), error)
                 return self.round_fail(self.STATUS_CONFIG_INVALID, data=str(error))
-            if route is None:
-                log.info('贝果出生点识别：%s 没有开启去房间 %s 的入口段', spawn.name, self.keycard_room)
+            if picked is None:
+                log.info('贝果出生点识别：%s 没有开启去可用房间 %s 的入口段',
+                         spawn.name, '、'.join(self.keycard_rooms) or '（无）')
                 return self.round_fail(self.STATUS_ANCHOR_MISS)
+            self.keycard_room_id, route = picked
+            log.info('贝果开房卡：%s 选中房间 %s', spawn.name, self.keycard_room_id)
         else:
             try:
                 route = self.store.active_route(spawn.spawn_id)
