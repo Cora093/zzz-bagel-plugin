@@ -481,13 +481,16 @@ def test_data_chassis_interacts_as_mechanical_safe(scene: Scene, monkeypatch: py
     scene.worker.release_interact.assert_called_once_with()
 
 
-def test_data_chassis_has_no_low_yield_skip(scene: Scene) -> None:
-    """数据机箱不沿用机械保险箱的低出货上限，开关打开也不跳过。"""
+def test_data_chassis_low_yield_skip(scene: Scene) -> None:
+    """数据机箱在低出货跳过开启时上限为 3，开关关闭时不跳过。"""
     walker = scene.walker
     scene.target('data_chassis')
     walker.cursor = 0
-    walker.skip_low_yield = True
+    walker.skip_low_yield = False
     assert walker._low_yield_max() is None
+    assert walker._low_yield_first_item() is None
+    walker.skip_low_yield = True
+    assert walker._low_yield_max() == 3
     assert walker._low_yield_first_item() is None
 
 

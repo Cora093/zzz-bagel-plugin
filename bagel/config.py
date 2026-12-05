@@ -310,7 +310,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def skip_low_yield(self) -> bool:
-        """是否跳过低出货容器：机械保险箱不超过 3 格、公文包不超过 1 格；缺项关闭。"""
+        """是否跳过低出货容器：机械保险箱和数据机箱不超过 3 格、公文包不超过 1 格；缺项关闭。"""
         return self.get('skip_low_yield', STRATEGY_DEFAULTS['skip_low_yield'])
 
     @skip_low_yield.setter
