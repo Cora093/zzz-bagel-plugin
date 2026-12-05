@@ -113,7 +113,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         '低出货跳过',
         (
-            ('默认关闭', '打开后，机械保险箱出货不超过 3 格、公文包出货不超过 1 格或 2 格且第 1 格为紫色材料时，直接关闭面板，不搬运也不全部拾取。'),
+            ('默认关闭', '打开后，机械保险箱和数据机箱出货不超过 3 格、公文包出货不超过 1 格或 2 格且第 1 格为紫色材料时，直接关闭面板，不搬运也不全部拾取。'),
             ('按路线标注判断', '公文包要在路线编辑器里把点标成「公文包」才生效；标成普通箱子的不跳过。'),
             ('照常搜查的情况', '格数还没数清就开始搬运，或在路线末尾现场开的容器，都照常搜完。'),
         ),
@@ -253,7 +253,7 @@ def log_start(config: BagelConfig, room_names: list[str] | None = None) -> None:
             '；'.join(f'{name} {"、".join(low_priority[name])}' for name in LOW_PRIORITY_TYPES if name in low_priority),
         )
     if config.skip_low_yield:
-        log.info('低出货跳过：开启。机械保险箱不超过 3 格、公文包不超过 1 格或 2 格且第 1 格为紫色材料时直接关闭。')
+        log.info('低出货跳过：开启。机械保险箱和数据机箱不超过 3 格、公文包不超过 1 格或 2 格且第 1 格为紫色材料时直接关闭。')
     if config.auto_clean_warehouse:
         log.info(
             '出售间隔：%s 次非空入仓；正常达到成功上限时补卖。计数不跨任务。',
