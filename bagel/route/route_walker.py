@@ -260,6 +260,16 @@ LOCATE_FAIL_SECONDS: float = 10.0
 才开始搜索全部层，全层搜索本身也慢。
 """
 
+LOCATE_NUDGE_SECONDS: float = 2.0
+"""导航中连续定位失败满这个时长，转一次镜头；之后每隔这么久再转一次。
+
+丢定位后角色停步，画面不变，小地图半透明背景透出的场景也不变，干等恢复不了。
+转镜头不移动角色，只换掉背景，让下一帧有机会重新匹配上。
+"""
+
+LOCATE_NUDGE_OFFSETS: tuple[float, ...] = (45.0, -45.0, 90.0, -90.0)
+"""每次转镜头相对首次丢定位时朝向的偏移（度），依次轮换。"""
+
 STUCK_SECONDS: float = 3.0
 STUCK_DISTANCE: float = 2.0
 """按住前进时判卡位：窗口内位移不足此值即视为走不动。"""
@@ -714,6 +724,10 @@ class BagelRouteWalker(BagelOperation):
         self.locate_misses: int = 0
         self.locate_miss_since: float | None = None
         """连续定位失败的起始时刻，恢复定位后清空。"""
+        self.locate_nudges: int = 0
+        """本次连续定位失败中已转镜头的次数。"""
+        self.locate_nudge_base: float | None = None
+        """本次连续定位失败中首次转镜头前的朝向（度），转镜头偏移以它为准。"""
         self.hud_checked_at: float = float('-inf')
         """上次检查暂停菜单的时刻（单调时钟），用于定位成功时的节流。"""
         self.angle_miss_since: float | None = None
@@ -2310,14 +2324,20 @@ class BagelRouteWalker(BagelOperation):
                 return self.round_retry('起步定位失败，重试', wait=0.3)
             if self.locate_miss_since is None:
                 self.locate_miss_since = self._route_time()
-            if self._route_time() - self.locate_miss_since < LOCATE_FAIL_SECONDS:
+                self._reset_locate_nudge()
+            missed = self._route_time() - self.locate_miss_since
+            if missed < LOCATE_FAIL_SECONDS:
                 self.locate_misses += 1
+                nudge = self._nudge_camera(missed)
+                if nudge is not None:
+                    return nudge
                 return self.round_wait('定位丢失，停下等待', wait=0.1)
             return self.round_recoverable_fail(
                 f'连续 {LOCATE_FAIL_SECONDS:.0f}s 定位失败，停止移动',
             )
         self.locate_misses = 0
         self.locate_miss_since = None
+        self._reset_locate_nudge()
         self.last_position = position
         distance = hypot(point.x - position[0], point.y - position[1])
         passed = self._pass_on_layer_change(point, position, distance)
@@ -2381,6 +2401,36 @@ class BagelRouteWalker(BagelOperation):
             return self._short_step()
         self.small_step_since = None
         return self._slow_step(point, position, short_press=self.electronic_small_steps)
+
+    def _nudge_camera(self, missed: float) -> OperationRoundResult | None:
+        """连续定位失败时按节奏转一次镜头，换掉小地图背景；不到时机或读不到朝向返回 None。
+
+        角色不移动，只换朝向。恢复定位后导航会照常把朝向转回目标点。
+
+        Args:
+            missed: 本次连续定位失败已持续的秒数。
+        """
+        if missed < LOCATE_NUDGE_SECONDS * (self.locate_nudges + 1):
+            return None
+        angle = self.player_angle()
+        if angle is None:
+            return None
+        if self.locate_nudge_base is None:
+            self.locate_nudge_base = angle
+        offset = LOCATE_NUDGE_OFFSETS[self.locate_nudges % len(LOCATE_NUDGE_OFFSETS)]
+        target = (self.locate_nudge_base + offset) % 360
+        self.locate_nudges += 1
+        self._submit_turn(target, angle)
+        log.info(
+            '贝果定位丢失 %.1fs，第 %s 次转镜头 %+.0f 度换背景（朝向 %.0f → %.0f）',
+            missed, self.locate_nudges, offset, angle, target,
+        )
+        return self.round_wait(f'定位丢失，转镜头 {offset:+.0f}度', wait=0.1)
+
+    def _reset_locate_nudge(self) -> None:
+        """清空转镜头计数和基准朝向。"""
+        self.locate_nudges = 0
+        self.locate_nudge_base = None
 
     def _pass_on_layer_change(
         self, point: BagelRoutePoint, position: tuple[float, float], distance: float,

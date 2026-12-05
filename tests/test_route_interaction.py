@@ -339,6 +339,52 @@ def test_pause_menu_found_on_locate_fail_round(scene: Scene, monkeypatch: pytest
     find.assert_called_once()
 
 
+def test_locate_loss_nudges_camera_then_fails(scene: Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+    """连续丢定位每满 2 秒转一次镜头，偏移按 +45、-45 轮换；满 10 秒照旧判失败。"""
+    walker = scene.walker
+    scene.target(BEACON)
+    walker.last_position = (50.0, 0.0)
+    monkeypatch.setattr(walker, '_check_hud', Mock(return_value=None))
+    monkeypatch.setattr(walker, 'is_bagel_result', Mock(return_value=False))
+    monkeypatch.setattr(walker, 'locate', Mock(return_value=None))
+    monkeypatch.setattr(walker, 'player_angle', Mock(return_value=100.0))
+    statuses = []
+    for stamp in (100.0, 101.0, 102.0, 102.5, 104.0, 110.0):
+        scene.show(stamp, None)
+        statuses.append(walker._move_toward().status)
+    assert statuses == [
+        '定位丢失，停下等待', '定位丢失，停下等待', '定位丢失，转镜头 +45度',
+        '定位丢失，停下等待', '定位丢失，转镜头 -45度', '连续 10s 定位失败，停止移动',
+    ]
+    targets = [args.args[0] for args in scene.worker.submit_turn.call_args_list]
+    assert targets == [145.0, 55.0]
+
+
+def test_locate_recovery_resets_camera_nudge(scene: Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+    """恢复定位后，转镜头计数清零，下次丢失重新从 +45 度、满 2 秒开始。"""
+    walker = scene.walker
+    scene.target(BEACON)
+    walker.last_position = (50.0, 0.0)
+    monkeypatch.setattr(walker, '_check_hud', Mock(return_value=None))
+    monkeypatch.setattr(walker, 'is_bagel_result', Mock(return_value=False))
+    monkeypatch.setattr(walker, 'player_angle', Mock(return_value=10.0))
+    locate = Mock(return_value=None)
+    monkeypatch.setattr(walker, 'locate', locate)
+    scene.show(100.0, None)
+    walker._move_toward()
+    scene.show(102.0, None)
+    assert walker._move_toward().status == '定位丢失，转镜头 +45度'
+    locate.return_value = (50.0, 0.0)
+    scene.show(102.5, None)
+    walker._move_toward()
+    assert (walker.locate_nudges, walker.locate_nudge_base) == (0, None)
+    locate.return_value = None
+    scene.show(103.0, None)
+    assert walker._move_toward().status == '定位丢失，停下等待'
+    scene.show(105.0, None)
+    assert walker._move_toward().status == '定位丢失，转镜头 +45度'
+
+
 def test_short_step_waits_for_frame_after_rest(scene: Scene) -> None:
     """碎步只在松键加停顿之后拍的截图上迈步，主线轮次再快也不提前。"""
     walker = scene.walker

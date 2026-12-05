@@ -9,8 +9,10 @@ import pytest
 from PIL import Image
 
 from bagel.vision.map_locator import (
+    ACCEPT_SCORE,
     CENTER_SOLID_MARGIN,
     MIN_WINDOW_ENERGY,
+    NEAR_RADIUS,
     MapLocator,
     MultiMapLocator,
     _valid_windows,
@@ -52,6 +54,23 @@ def test_blackwater_spawn_minimaps() -> None:
         assert hit is not None, name
         assert hit[0].name == f'黑水基地/{layer}', name
         assert np.linalg.norm(np.subtract(hit[2], center)) <= 2, name
+
+
+@pytest.mark.parametrize(('name', 'center'), [
+    ('blackwater_sewer_exit_bright_1', (337, 246)),
+    ('blackwater_sewer_exit_bright_2', (335, 244)),
+    ('blackwater_sewer_exit_bright_3', (336, 246)),
+])
+def test_blackwater_bright_background_keeps_tracking(name: str, center: tuple[int, int]) -> None:
+    """下水道出梯后镜头对着浅色钢墙，半透明背景透出大片灰色；去掉粗块后仍应在当前层追踪上。"""
+    directory = Path(__file__).resolve().parents[1] / 'docs/materials/minimap_locate'
+    with Image.open(directory / f'{name}.webp') as image:
+        minimap = np.asarray(image.convert('RGB'))
+    layer = next(item for item in load_map_locators(map_id='黑水基地') if item.name == '黑水基地/Layer01_3')
+    hit = layer.locate(minimap, center, NEAR_RADIUS)
+    assert hit is not None
+    assert hit[0] >= ACCEPT_SCORE, hit
+    assert np.linalg.norm(np.subtract(hit[1], center)) <= 3, hit
 
 
 def _spawn_anchors(prefix: str, difficulty: str | None = None) -> list[tuple[str, tuple[int, int], int]]:
