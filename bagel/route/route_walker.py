@@ -112,10 +112,17 @@ ELEVATOR_OPTION_TAP_SECONDS: float = 1.0
 """电梯选项还没出现时，点一次屏幕中间推进对话的间隔（用户给定每秒一次）。"""
 
 ELEVATOR_ENTRY_TIMEOUT: float = 10.0
-"""从电梯门口往前走多久还没进电梯就判失败（秒）。
+"""进入电梯点 SPRINT_DISTANCE 范围后，多久还没进电梯就判失败（秒）。
 
 只限制「门口走向电梯」这一段，此时还在场景里，失败后能正常退出。
 进电梯之后的三段一律不设超时：卡在里面连游戏都退不出来。
+从进入 30px 范围起计时：电梯点离上一个点远时，前面冲刺的时间不算在内。
+"""
+
+ELEVATOR_APPROACH_TIMEOUT: float = 30.0
+"""从开始走向电梯起，多久还没进电梯就判失败（秒）。
+
+兜底卡在远处、始终进不了 30px 范围的情况。冲刺约 17px/秒，30 秒约 500px。
 """
 
 ELEVATOR_EXIT_CONFIRM_FRAMES: int = 2
@@ -743,6 +750,8 @@ class BagelRouteWalker(BagelOperation):
         """电梯当前阶段：进门 / 选楼层 / 出电梯；不在电梯里时为 None。"""
         self.elevator_since: float | None = None
         """当前电梯阶段的起始时刻，用于计时。"""
+        self.elevator_near_since: float | None = None
+        """进门阶段首次进入电梯点 SPRINT_DISTANCE 范围的时刻，用于门口超时。"""
         self.elevator_last_tap: float = 0.0
         self.elevator_exit_streak: int = 0
         """出梯阶段连续确认已离开电梯的截图数。"""
@@ -1155,7 +1164,7 @@ class BagelRouteWalker(BagelOperation):
             # 首次进入本节点必须从「进门」阶段开始。之前漏了这一步，
             # phase 一直是 None，直接落到出梯阶段，「朝电梯走」整个没执行过。
             self.elevator_phase = ELEVATOR_PHASE_ENTER
-            self.elevator_since = None
+            self._reset_elevator_enter()
         phase = self.elevator_phase
         if phase == ELEVATOR_PHASE_ENTER:
             return self._elevator_enter(point)
@@ -1171,10 +1180,13 @@ class BagelRouteWalker(BagelOperation):
         电梯点没有「到达」这回事：小地图会整块消失，坐标和朝向都读不到，
         3px 这种判据在电梯口根本不成立。所以这里只朝点走，一旦
         `player_angle()` 读不到就当已进电梯（用户定义）。
+
+        离电梯点超过 SPRINT_DISTANCE 时冲刺，规则同途径点导航；进入范围后改走路。
+        门口超时从进入范围起算，另有从开始走向电梯起算的总上限。
         """
         if self.player_angle() is None:
             self._release_forward()
-            self.elevator_since = None
+            self._reset_elevator_enter()
             if point.elevator_option:
                 self.elevator_phase = ELEVATOR_PHASE_WAIT_OPTION
                 self.elevator_last_tap = 0.0
@@ -1182,29 +1194,51 @@ class BagelRouteWalker(BagelOperation):
             self.elevator_phase = ELEVATOR_PHASE_EXIT
             self.elevator_exit_streak = 0
             return self.round_wait('小地图已消失，这电梯没有楼层选项', wait=0.2)
+        now = self._route_time()
         if self.elevator_since is None:
-            self.elevator_since = self._route_time()
-        if self._route_time() - self.elevator_since >= ELEVATOR_ENTRY_TIMEOUT:
+            self.elevator_since = now
+        position = self.locate()
+        distance = None if position is None else hypot(point.x - position[0], point.y - position[1])
+        if distance is not None and distance <= SPRINT_DISTANCE and self.elevator_near_since is None:
+            self.elevator_near_since = now
+        timeout = self._elevator_enter_timeout(now)
+        if timeout is not None:
             self._release_forward()
             self.elevator_phase = None
-            self.elevator_since = None
-            return self.round_recoverable_fail('电梯门口走了 10 秒还没进入电梯')
-        position = self.locate()
-        if position is not None:
+            self._reset_elevator_enter()
+            return self.round_recoverable_fail(timeout)
+        if position is not None and distance is not None:
             angle = self.player_angle()
             if angle is not None:
                 target_angle = self._target_angle(position, point)
                 angle_diff = cal_utils.angle_delta(angle % 360, target_angle)
                 self._submit_turn(target_angle, angle, deadband=TURN_DEADBAND_FAST)
                 if abs(angle_diff) > WALK_TURN_ANGLE:
-                    # 方向偏太多先停下等转，不然会走到旁边去。
+                    # 方向偏太多先停下等转，不然会走到旁边去。松前进同时退出冲刺。
                     self._release_forward()
                     return self.round_wait(f'朝电梯转向 {angle_diff:.0f}度', wait=0.05)
                 self.input_worker.hold_forward()
+                self._set_sprint(distance)
+                if self.sprinting:
+                    # 轮间隔要短于点闪避间隔，否则冲刺会断。
+                    return self.round_wait('走向电梯（冲刺）', wait=0.05)
                 return self.round_wait('走向电梯', wait=0.15)
         # 定位暂时丢失但朝向还在（贴墙等）：先不松前进，等下一帧。
         self.input_worker.hold_forward()
         return self.round_wait('走向电梯，定位暂缺', wait=0.15)
+
+    def _elevator_enter_timeout(self, now: float) -> str | None:
+        """进门阶段是否超时；超时返回失败原因，否则返回 None。"""
+        if self.elevator_near_since is not None and now - self.elevator_near_since >= ELEVATOR_ENTRY_TIMEOUT:
+            return f'电梯门口走了 {ELEVATOR_ENTRY_TIMEOUT:.0f} 秒还没进入电梯'
+        if self.elevator_since is not None and now - self.elevator_since >= ELEVATOR_APPROACH_TIMEOUT:
+            return f'走向电梯 {ELEVATOR_APPROACH_TIMEOUT:.0f} 秒还没进入电梯'
+        return None
+
+    def _reset_elevator_enter(self) -> None:
+        """清进门阶段的两个计时起点。"""
+        self.elevator_since = None
+        self.elevator_near_since = None
 
     def _elevator_wait_option(self, point: BagelRoutePoint) -> OperationRoundResult:
         """一直点屏幕中间推进对话，直到楼层选项出现。不设超时。"""
@@ -3076,7 +3110,7 @@ class BagelRouteWalker(BagelOperation):
         self.retreat_since = None
         self.retreats = 0
         self.elevator_phase = None
-        self.elevator_since = None
+        self._reset_elevator_enter()
 
     def _step_forward(self, duration: float) -> bool:
         """请求一次前进短按，返回输入线程是否接受。
