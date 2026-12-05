@@ -20,6 +20,8 @@
 | 贝果计划-主页面 | [hub_main.webp](hub_main.webp) | 3.4 主页面，加载完成；左上「新人指南」，右上「赛季委托」，右侧商店，左下仓储枢纽总价值，右下「前往空洞」 | [贝果计划-主页面](../../entry.md#贝果计划-主页面) |
 | 贝果-选图 | [map_janus_high_risk.webp](map_janus_high_risk.webp) | 3.4 选图页，已选雅努斯幻境和「高危」页签，推荐装备价值 258000，右下「前往备战」；左栏城郊幻境、雅努斯幻境和两张 LOCKED 卡片 | [选图与难度](../../entry.md#选图与难度) |
 | 贝果-选图 | [map_outskirts_high_risk.webp](map_outskirts_high_risk.webp) | 3.4 选图页，已选城郊幻境和「高危」页签，推荐装备价值 258000；难度页签多出最左侧「简易」 | [选图与难度](../../entry.md#选图与难度) |
+| 贝果-选图 | [map_blackwater_hard.webp](map_blackwater_hard.webp) | 3.4 实机 MCP 截图（q90 有损），黑水基地选中「困难」，推荐装备价值 72100 | [选图与难度](../../entry.md#选图与难度) |
+| 贝果-选图 | [map_blackwater_high_risk.webp](map_blackwater_high_risk.webp) | 3.4 实机 MCP 截图（q90 有损），黑水基地选中「高危」，推荐装备价值 258000 | [选图与难度](../../entry.md#选图与难度) |
 | 贝果-备战 | [prepare_carried.webp](prepare_carried.webp) | 清空前：代理人武备 63000、装备 138000、道具 63000；背包 0/50，安全箱 0/5 | [备战卸装](../../entry.md#备战卸装) |
 | 贝果-备战 | [prepare_item_detail.webp](prepare_item_detail.webp) | 道具详情；右侧有放入背包、放入安全箱、放入仓储枢纽、拆分、出售、前往获取 | [备战卸装](../../entry.md#备战卸装) |
 | 贝果-备战 | [prepare_cleared.webp](prepare_cleared.webp) | 清空后：三项价值都是 0，背包 0/20，安全箱 0/5；左侧为背包、活动背包、安全箱视图，没有操作提示 | [入场与携带核验](../../entry.md#入场与携带核验) |
@@ -53,7 +55,7 @@
 这些画面本次运行没有经过，目前没有参考帧：
 
 - 主页面达塔前与达塔对话
-- 选图「常规」「困难」页签
+- 选图「常规」页签，以及雅努斯和城郊的「困难」页签
 - 非零投资的投资页
 - 局内电梯选项
 - 满箱对换失败

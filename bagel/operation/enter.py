@@ -33,7 +33,7 @@ from .check_keycard import BagelCheckKeycard, KeycardStock
 from .clear_loadout import LOADOUT_CENTERS, BagelClearLoadout
 from .exit import BagelExit
 from .go_back import BagelReturn
-from .open_compendium import BagelOpenCompendium
+from .open_compendium import BagelOpenCompendium, count_compendium_tabs
 from .operation import BagelOperation, execute_foreign_operation
 from .settle import BagelSettleWarehouse
 from .store_carried import read_carried_backpack
@@ -72,7 +72,7 @@ class BagelEnter(BagelOperation):
         """正式应用首次入场允许清空并重建快捷手册入口；独立工具默认复用现有贝果页。
 
         Args:
-            map_name: 进入的地图，雅努斯幻境或城郊幻境。
+            map_name: 进入的跑刀或开房卡地图。
             check_card_stock: 开房卡模式：入场前核对已选房间门禁卡的持有张数；不核对时只做零携带。
             card_rooms: 开房卡已选房间 ``(标识, 显示名称)``，按房间清单顺序。
             card_reserve: 保留张数；持有张数不多于它就按没有可用的卡处理。全部房间都没有可用的卡时不入场。
@@ -93,7 +93,7 @@ class BagelEnter(BagelOperation):
         self.difficulty: str = difficulty
         self.map_name: str = map_name
         self.target_recommended_value: str = DIFFICULTY_RECOMMENDED_VALUES.get(difficulty, RECOMMENDED_VALUE)
-        """目标难度的推荐价值；两张地图共用同一张表。"""
+        """目标难度的推荐价值；三张地图共用同一张表。"""
         self.need_investment: bool = (self.difficulty == DIFFICULTY_HAZARD)
         self.recovery_auto_clean: bool = recovery_auto_clean
         self.recovery_filter_groups: tuple[tuple[str, ...], ...] = (
@@ -155,6 +155,16 @@ class BagelEnter(BagelOperation):
         super().handle_pause()
         self._resume_check = True
         self.zero_checked = False
+
+    def _at_compendium(self) -> bool:
+        """无颜色过滤识别快捷手册页签，兼容亮黄页签环境。"""
+        area = self.ctx.screen_loader.get_area('快捷手册', 'TAB列表')
+        if area is None:
+            return False
+        matches = self.ctx.ocr_service.get_ocr_result_list(
+            image=self.last_screenshot, rect=area.rect,
+        )
+        return count_compendium_tabs(matches) >= 2
 
     def _ordinary_warehouse(self) -> str | None:
         """普通仓库是其他应用的局部画面，按标题限定识别。"""
@@ -275,15 +285,20 @@ class BagelEnter(BagelOperation):
             if at_map or at_main:
                 return self.round_success()
         at_dialog = all(self._has(name, '贝果计划-主页面') for name in ('对话人', '出发对话'))
-        # 首次启动要重新传送，停在贝果页面时不再点「前往空洞」，由传送前的通用返回退出。
+        # 首次启动要重新传送；停在贝果页面时先自行点返回退出，避免通用返回把右上角图标误判为小地图。
         if at_prepare or at_map or at_main:
-            return self.round_success('需要快捷手册入口')
+            result = self.round_by_click_area('菜单', '返回')
+            if not result.is_success:
+                return result
+            return self.round_wait('退出贝果页面以准备快捷手册入口', wait=0.8)
         if self._has('标题', '贝果计划-主页面') and not self._has('投资风险提示', '贝果-入场确认'):
             # 主页面标题已出、「前往空洞」还没出来，是加载中，不能当成不支持的画面。
             return self.round_wait('等待主页面加载完整', wait=0.5)
         current = self.check_and_update_current_screen(self.last_screenshot)
         if current is None:
             current = self._ordinary_warehouse()
+        if current is None and self._at_compendium():
+            current = '快捷手册'
         # 现有贝果页面无法确定入场前位置，因此首次启动必须重新传送。
         allowed = at_dialog or current in {
             '大世界-普通', '大世界-勘域',

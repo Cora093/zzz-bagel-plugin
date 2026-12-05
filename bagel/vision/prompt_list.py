@@ -57,10 +57,14 @@ def _highlight_from_edges(edges: MatLike) -> int | None:
 
 
 def _container_kind(text: str) -> str:
-    """容器图标相同，电子与机械保险箱允许名称缺一个字。"""
+    """容器图标相同，长按容器和电子保险箱允许名称缺一个字。"""
     if not text or any(word in text for word in ('药粉', '拾取')):
         return 'unknown'
-    for kind, title in (('electronic_safe', '电子保险箱'), ('mechanical_safe', '机械保险箱')):
+    for kind, title in (
+        ('electronic_safe', '电子保险箱'),
+        ('mechanical_safe', '机械保险箱'),
+        ('mechanical_safe', '数据机箱'),
+    ):
         if str_utils.find_by_lcs(gt(title, 'game'), text, 0.7):
             return kind
     return 'door' if gt('门', 'game') in text else 'box'

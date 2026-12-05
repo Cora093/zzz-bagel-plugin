@@ -99,9 +99,7 @@ class BagelApp(ZApplication):
         self.rounds_since_sell: int = 0
         self.defeat_rounds: int = 0
         self.consecutive_failures: int = 0
-        """全局连续失败局数；任一局成功后清零。"""
-        self.route_failures: dict[str, int] = {}
-        """各路线的连续失败局数，键为路线引用；只有该路线成功才清零。"""
+        """连续失败局数，不分路线和出生点；任一局成功后清零。"""
         self.failure_retry_pending: bool = False
         self.failure_reason: str | None = None
         self.failure_history: list[dict[str, object]] = []
@@ -171,7 +169,6 @@ class BagelApp(ZApplication):
                 if self.run_record is not None:
                     self.run_record.update('retry_summary', {
                         'consecutive_failures': self.consecutive_failures,
-                        'route_failures': self.route_failures,
                         'limit': self.config.max_consecutive_failures,
                         'failures': self.failure_history,
                         'success_rounds': self.success_rounds,
@@ -330,7 +327,6 @@ class BagelApp(ZApplication):
         self.rounds_since_sell = 0
         self.defeat_rounds = 0
         self.consecutive_failures = 0
-        self.route_failures = {}
         self.failure_retry_pending = False
         self.failure_reason = None
         self.failure_history = []
@@ -371,32 +367,9 @@ class BagelApp(ZApplication):
         self._round_pickup_presses = 0
         self._round_needs_organize = False
 
-    def _count_round_failure(self) -> None:
-        """失败局计入全局连续失败；已执行路线时同时计入该路线。"""
-        self.consecutive_failures += 1
-        if self._round_route is not None:
-            key = str(self._round_route.ref)
-            self.route_failures[key] = self.route_failures.get(key, 0) + 1
-
-    def _clear_round_failures(self) -> None:
-        """成功局清零全局计数和本局路线的计数；其他路线的计数保留。"""
-        self.consecutive_failures = 0
-        if self._round_route is not None:
-            self.route_failures.pop(str(self._round_route.ref), None)
-
-    def _round_route_failures(self) -> int:
-        """本局路线的连续失败局数；本局没跑路线时为 0。"""
-        if self._round_route is None:
-            return 0
-        return self.route_failures.get(str(self._round_route.ref), 0)
-
     def _failure_progress(self) -> str:
-        """连续失败进度的日志文本；本局跑了路线时带上该路线的计数。"""
-        limit = self.config.max_consecutive_failures
-        progress = f'连续失败 {self.consecutive_failures}/{limit}'
-        if self._round_route is not None:
-            progress += f'，路线「{self._round_route.name}」连续失败 {self._round_route_failures()}/{limit}'
-        return progress
+        """连续失败进度的日志文本。"""
+        return f'连续失败 {self.consecutive_failures}/{self.config.max_consecutive_failures}'
 
     def _record_round_income(self, read_hud: bool) -> None:
         """把本局调查收益和带出物品记入统计；只写统计，出错不影响流程。
@@ -790,6 +763,7 @@ class BagelApp(ZApplication):
                 map_layers=self._map_layers,
                 low_priority=self.config.active_low_priority_items,
                 skip_low_yield=self.config.skip_low_yield,
+                difficulty=self.config.run_difficulty,
             )
         except ValueError as error:
             return self.round_fail(f'路线执行器初始化失败：{error}')
@@ -919,7 +893,7 @@ class BagelApp(ZApplication):
         result = self._settle_warehouse(finishing=finishing)
         if result.success:
             self.success_rounds += 1
-            self._clear_round_failures()
+            self.consecutive_failures = 0
             self._stats.set_outcome(stats.OUTCOME_SUCCESS)
             if self._round_room is not None and self._round_card_swiped:
                 self._room_successes[self._round_room] = self._room_successes.get(self._round_room, 0) + 1
@@ -995,7 +969,7 @@ class BagelApp(ZApplication):
             else previous.status if previous is not None else '局内失败'
         )
         release_flow_inputs(self.ctx)
-        self._count_round_failure()
+        self.consecutive_failures += 1
         self._stats.set_outcome(stats.OUTCOME_FAILED)
         self._record_round_income(read_hud=False)
         path = screenshot.save_screenshot(self.ctx, self.last_screenshot, 'BagelApp')
@@ -1004,7 +978,6 @@ class BagelApp(ZApplication):
             'screenshot': str(path) if path is not None else '',
             'consecutive_failures': self.consecutive_failures,
             'route': str(self._round_route.ref) if self._round_route is not None else None,
-            'route_failures': self._round_route_failures(),
         })
         log.error('本局失败：%s。程序正在退出并处理仓库结算。本局不计成功。%s。',
                   self.failure_reason, self._failure_progress())
@@ -1039,19 +1012,15 @@ class BagelApp(ZApplication):
         return self._finish_failed_round(result, '入仓或清理')
 
     def _defeat_limit_subject(self) -> str | None:
-        """全局或本局路线的连续失败达到上限时返回说明，否则返回 None。"""
-        limit = self.config.max_consecutive_failures
-        route = self._round_route
-        if self.consecutive_failures >= limit:
+        """连续失败达到上限时返回说明，否则返回 None。不分路线和出生点。"""
+        if self.consecutive_failures >= self.config.max_consecutive_failures:
             return f'连续失败 {self.consecutive_failures} 局'
-        if route is not None and self._round_route_failures() >= limit:
-            return f'路线「{route.name}」连续失败 {self._round_route_failures()} 局'
         return None
 
     @node_from(from_name='失败局结算仓库')
     @operation_node(name='判断连续失败次数', screenshot_before_round=False)
     def decide_defeat_rounds(self) -> OperationRoundResult:
-        """结算后决定是否再开：全局或本局路线的连续失败达到上限就停止。"""
+        """结算后决定是否再开：连续失败达到上限就停止。"""
         limit = self.config.max_consecutive_failures
         subject = self._defeat_limit_subject()
         if subject is None:

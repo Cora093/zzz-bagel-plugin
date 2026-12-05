@@ -40,6 +40,21 @@ def test_strategy_defaults_match_missing_keys(empty_work_dir: Path) -> None:
         assert getattr(config, key) == value, key
 
 
+def test_blackwater_switch_from_normal(empty_work_dir: Path) -> None:
+    """切到黑水后不能运行常规，切回原图仍能读取之前的难度。"""
+    from bagel.config import BagelConfig
+
+    config = BagelConfig(0, 'test_group')
+    config.difficulty = '常规'
+    config.map_name = '黑水基地'
+    assert config.map_difficulties == ('困难', '高危')
+    assert config.run_difficulty == '高危'
+    with pytest.raises(ValueError):
+        config.difficulty = '常规'
+    config.map_name = '城郊幻境'
+    assert config.run_difficulty == '常规'
+
+
 def test_low_priority_mode_follows_legacy_blacklist(empty_work_dir: Path) -> None:
     """旧配置没有方案键：已存非空低优先级名单的按自定义，空的按默认；默认方案用默认名单。"""
     from bagel.config import BagelConfig

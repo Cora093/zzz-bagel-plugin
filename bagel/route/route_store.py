@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 from one_dragon.utils.log_utils import log
 
-from ..defs import PLUGIN_DIR, get_plugin_data_dir
+from ..defs import DIFFICULTIES, PLUGIN_DIR, get_plugin_data_dir
 from .route_model import (
     SEGMENT_ENTRY,
     SEGMENT_ROOM,
@@ -357,6 +357,7 @@ class BagelRouteStore:
                     y=float(item['y']),
                     radius=float(item['radius']),
                     initial_route=item.get('initial_route') or None,
+                    difficulties=tuple(str(value) for value in item.get('difficulties') or ()),
                 )
                 for item in data['spawn_points']
             ]
@@ -365,6 +366,9 @@ class BagelRouteStore:
         ids = [item.spawn_id for item in spawns]
         if len(set(ids)) != len(ids):
             raise BagelRouteConfigError('出生点清单中有重复标识')
+        unknown = sorted({value for item in spawns for value in item.difficulties} - set(DIFFICULTIES))
+        if unknown:
+            raise BagelRouteConfigError(f'出生点清单中有未知难度：{"、".join(unknown)}')
         return spawns
 
     def load_rooms(self) -> list[BagelKeycardRoom]:
@@ -431,7 +435,7 @@ class BagelRouteStore:
         self._ensure_settings(spawns, rooms)
         routes, errors = self.load_routes()
         active, keycard = self._read_settings()
-        # 已登记但没有记录的出生点按关闭处理；新发布的默认路线不抢占用户选择。
+        # 没有默认路线可开的未记录出生点按关闭处理；已有记录（含关闭）不会被新发布的默认路线改写。
         for spawn in spawns:
             active.setdefault(spawn.spawn_id, None)
         catalog = BagelRouteCatalog(spawns, routes, active, errors, rooms, keycard)
@@ -741,23 +745,34 @@ class BagelRouteStore:
     # ---------- 初始化 ----------
 
     def _ensure_settings(self, spawns: list[BagelSpawnPoint], rooms: list[BagelKeycardRoom]) -> None:
-        """首次使用时初始化；升级时为尚未配置的房间开启默认段。
+        """首次使用时初始化；升级时为尚未配置的出生点开启默认路线，为尚未配置的房间开启默认段。
 
-        已有房间记录保留，包括明确关闭的选择。损坏配置由读取时报错，不重新初始化。
+        已有出生点和房间记录保留，包括明确关闭的选择。损坏配置由读取时报错，不重新初始化。
         """
         if self.settings_path.exists():
             active, keycard = self._read_settings()
+            missing_spawns = [spawn for spawn in spawns if spawn.spawn_id not in active]
             missing_rooms = [room for room in rooms if room.room_id not in keycard]
-            if not missing_rooms:
+            if not missing_spawns and not missing_rooms:
                 return
-            defaults = self._initial_keycard_selection(spawns, missing_rooms)
-            if defaults:
-                keycard.update(defaults)
+            spawn_defaults = {
+                spawn_id: ref
+                for spawn_id, ref in self._initial_selection(missing_spawns).items()
+                if ref is not None
+            } if missing_spawns else {}
+            room_defaults = self._initial_keycard_selection(spawns, missing_rooms) if missing_rooms else {}
+            if spawn_defaults or room_defaults:
+                active.update(spawn_defaults)
+                keycard.update(room_defaults)
                 self._write_settings(active, keycard)
-                log.info('贝果路线：为 %d 个未配置的房间开启默认段', len(defaults))
+                log.info(
+                    '贝果路线：为 %d 个未配置的出生点开启默认路线，为 %d 个未配置的房间开启默认段',
+                    len(spawn_defaults), len(room_defaults),
+                )
             return
         keycard = self._initial_keycard_selection(spawns, rooms)
         self._write_settings(self._initial_selection(spawns), keycard)
+        log.info('贝果路线：首次使用，按出生点清单初始化开启选择')
 
     def _initial_keycard_selection(
         self, spawns: list[BagelSpawnPoint], rooms: list[BagelKeycardRoom],
@@ -792,7 +807,7 @@ class BagelRouteStore:
         return selections
 
     def _initial_selection(self, spawns: list[BagelSpawnPoint]) -> dict[str, BagelRouteRef | None]:
-        """首次安装的开启选择：只引用存在的默认路线。"""
+        """按出生点清单的 `initial_route` 生成开启选择：只引用存在且绑定该出生点的默认路线。"""
         routes, _errors = self.load_routes()
         defaults = {route.route_id: route for route in routes if route.source == SOURCE_DEFAULT}
         active: dict[str, BagelRouteRef | None] = {}
@@ -802,7 +817,6 @@ class BagelRouteStore:
                 active[spawn.spawn_id] = route.ref
             else:
                 active[spawn.spawn_id] = None
-        log.info('贝果路线：首次使用，按出生点清单初始化开启选择')
         return active
 
     # ---------- 内部 ----------

@@ -211,6 +211,7 @@
     {
       "map_id": "黑水基地",
       "name": "Layer01_1",
+      "floor": "能源层",
       "image": "layers/blackwater/Layer01_1.png",
       "origin": [
         93,
@@ -220,6 +221,7 @@
     {
       "map_id": "黑水基地",
       "name": "Layer01_2",
+      "floor": "能源层",
       "image": "layers/blackwater/Layer01_2.png",
       "origin": [
         278,
@@ -229,6 +231,7 @@
     {
       "map_id": "黑水基地",
       "name": "Layer01_3",
+      "floor": "能源层",
       "image": "layers/blackwater/Layer01_3.png",
       "origin": [
         93,
@@ -238,6 +241,7 @@
     {
       "map_id": "黑水基地",
       "name": "Layer01_4",
+      "floor": "能源层",
       "image": "layers/blackwater/Layer01_4.png",
       "origin": [
         93,
@@ -247,6 +251,7 @@
     {
       "map_id": "黑水基地",
       "name": "Layer02_1",
+      "floor": "实验层",
       "image": "layers/blackwater/Layer02_1.png",
       "origin": [
         0,
@@ -256,6 +261,7 @@
     {
       "map_id": "黑水基地",
       "name": "Layer02_2",
+      "floor": "实验层",
       "image": "layers/blackwater/Layer02_2.png",
       "origin": [
         58,
@@ -265,6 +271,7 @@
     {
       "map_id": "黑水基地",
       "name": "Layer02_3",
+      "floor": "实验层",
       "image": "layers/blackwater/Layer02_3.png",
       "origin": [
         130,
@@ -274,6 +281,7 @@
     {
       "map_id": "黑水基地",
       "name": "Layer03_1",
+      "floor": "阿塔庄园",
       "image": "layers/blackwater/Layer03_1.png",
       "origin": [
         176,
@@ -283,6 +291,7 @@
     {
       "map_id": "黑水基地",
       "name": "Layer03_2",
+      "floor": "阿塔庄园",
       "image": "layers/blackwater/Layer03_2.png",
       "origin": [
         86,

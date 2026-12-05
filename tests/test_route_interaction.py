@@ -84,7 +84,7 @@ def scene(monkeypatch: pytest.MonkeyPatch) -> Scene:
     walker.last_screenshot = np.zeros((1, 1, 3), np.uint8)
     monkeypatch.setattr(route_walker, 'time', result)
     monkeypatch.setattr(container, 'time', result)
-    monkeypatch.setattr(walker, '_has', lambda area: area in result.panels)
+    monkeypatch.setattr(walker, '_has', lambda area, *_: area in result.panels)
     return result
 
 
@@ -92,6 +92,7 @@ def test_pause_preserves_spawn_and_point_deadlines(scene: Scene, monkeypatch: py
     """暂停期间不扣路线预算，重复暂停通知也只扣一次，恢复后仍按原时限结束。"""
     walker = scene.walker
     monkeypatch.setattr(walker, 'locate', lambda: None)
+    monkeypatch.setattr(walker, 'spawn_candidates', lambda: [])
     scene.target(BEACON)
     walker._enter_point(0, 0)
     assert not walker.anchor().is_fail
@@ -338,6 +339,52 @@ def test_pause_menu_found_on_locate_fail_round(scene: Scene, monkeypatch: pytest
     find.assert_called_once()
 
 
+def test_locate_loss_nudges_camera_then_fails(scene: Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+    """连续丢定位每满 2 秒转一次镜头，偏移按 +45、-45 轮换；满 10 秒照旧判失败。"""
+    walker = scene.walker
+    scene.target(BEACON)
+    walker.last_position = (50.0, 0.0)
+    monkeypatch.setattr(walker, '_check_hud', Mock(return_value=None))
+    monkeypatch.setattr(walker, 'is_bagel_result', Mock(return_value=False))
+    monkeypatch.setattr(walker, 'locate', Mock(return_value=None))
+    monkeypatch.setattr(walker, 'player_angle', Mock(return_value=100.0))
+    statuses = []
+    for stamp in (100.0, 101.0, 102.0, 102.5, 104.0, 110.0):
+        scene.show(stamp, None)
+        statuses.append(walker._move_toward().status)
+    assert statuses == [
+        '定位丢失，停下等待', '定位丢失，停下等待', '定位丢失，转镜头 +45度',
+        '定位丢失，停下等待', '定位丢失，转镜头 -45度', '连续 10s 定位失败，停止移动',
+    ]
+    targets = [args.args[0] for args in scene.worker.submit_turn.call_args_list]
+    assert targets == [145.0, 55.0]
+
+
+def test_locate_recovery_resets_camera_nudge(scene: Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+    """恢复定位后，转镜头计数清零，下次丢失重新从 +45 度、满 2 秒开始。"""
+    walker = scene.walker
+    scene.target(BEACON)
+    walker.last_position = (50.0, 0.0)
+    monkeypatch.setattr(walker, '_check_hud', Mock(return_value=None))
+    monkeypatch.setattr(walker, 'is_bagel_result', Mock(return_value=False))
+    monkeypatch.setattr(walker, 'player_angle', Mock(return_value=10.0))
+    locate = Mock(return_value=None)
+    monkeypatch.setattr(walker, 'locate', locate)
+    scene.show(100.0, None)
+    walker._move_toward()
+    scene.show(102.0, None)
+    assert walker._move_toward().status == '定位丢失，转镜头 +45度'
+    locate.return_value = (50.0, 0.0)
+    scene.show(102.5, None)
+    walker._move_toward()
+    assert (walker.locate_nudges, walker.locate_nudge_base) == (0, None)
+    locate.return_value = None
+    scene.show(103.0, None)
+    assert walker._move_toward().status == '定位丢失，停下等待'
+    scene.show(105.0, None)
+    assert walker._move_toward().status == '定位丢失，转镜头 +45度'
+
+
 def test_short_step_waits_for_frame_after_rest(scene: Scene) -> None:
     """碎步只在松键加停顿之后拍的截图上迈步，主线轮次再快也不提前。"""
     walker = scene.walker
@@ -411,6 +458,37 @@ def test_low_yield_skip_by_point_kind(scene: Scene, monkeypatch: pytest.MonkeyPa
     walker.cursor = 2
     assert walker.collect().status == '已入箱'
     assert received == [(3, None), (1, (2, 'A', '材料'))]
+
+
+def test_data_chassis_interacts_as_mechanical_safe(scene: Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+    """数据机箱点找机械保险箱提示并长按，长按中提示消失同样回碎步移动重新靠近。"""
+    walker = scene.walker
+    monkeypatch.setattr(walker, '_interact_key_rows', lambda: ())
+    scene.target('data_chassis')
+    walker._enter_point(0, 0)
+    scene.show(100, MECHANICAL, DOOR)
+    assert walker._nearby_kind() == 'mechanical_safe'
+    walker.current_kind = 'mechanical_safe'
+    scene.show(100.1, MECHANICAL)
+    walker.interact()
+    scene.show(100.2, MECHANICAL)
+    walker.interact()
+    scene.worker.hold_interact.assert_called_once_with()
+    scene.show(100.3, None)
+    assert walker.interact().status == '长按F等待面板'
+    scene.show(100.9, None)
+    assert walker.interact().status == '机械保险箱提示消失'
+    scene.worker.release_interact.assert_called_once_with()
+
+
+def test_data_chassis_has_no_low_yield_skip(scene: Scene) -> None:
+    """数据机箱不沿用机械保险箱的低出货上限，开关打开也不跳过。"""
+    walker = scene.walker
+    scene.target('data_chassis')
+    walker.cursor = 0
+    walker.skip_low_yield = True
+    assert walker._low_yield_max() is None
+    assert walker._low_yield_first_item() is None
 
 
 def test_low_yield_briefcase_two_slots_first_purple_material(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -989,6 +1067,45 @@ def test_route_end_prompt_lost_keeps_old_timeout(scene: Scene) -> None:
         assert walker.interact_nearby().status == '等待选中行稳定'
 
 
+TOPS_LAYER = '黑水基地/Layer01_2'
+NORTH_LAYER = '黑水基地/Layer01_1'
+
+
+@pytest.mark.parametrize(('layer', 'position', 'passed'), [
+    (NORTH_LAYER, (338.0, 232.0), True),
+    (TOPS_LAYER, (338.0, 366.0), False),
+    (NORTH_LAYER, (338.0, 330.0), False),
+], ids=['换到下一层', '仍在本层', '换层但离本点更近'])
+def test_beacon_passed_when_located_on_next_layer(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+    layer: str, position: tuple[float, float], passed: bool,
+) -> None:
+    """黑水 TOPS 北口：差 0.2px 没到点就换层时，按已经过推进，不转身走回上一层。"""
+    walker = scene.walker
+    walker.routes = [BagelRoute('test', '测试路线', 'spawn', points=[
+        BagelRoutePoint(339, 363, TOPS_LAYER, BEACON),
+        BagelRoutePoint(339, 224, NORTH_LAYER, BEACON),
+        BagelRoutePoint(339, 198, NORTH_LAYER, BEACON),
+    ])]
+    walker._enter_point(0, 0)
+
+    def locate() -> tuple[float, float]:
+        walker.position_layer = layer
+        return position
+
+    monkeypatch.setattr(walker, 'locate', locate)
+    monkeypatch.setattr(walker, '_check_hud', Mock(return_value=None))
+    monkeypatch.setattr(walker, '_pickup_fast_round', Mock(return_value=None))
+    monkeypatch.setattr(walker, '_recover_pickup_panel', Mock(return_value=None))
+    monkeypatch.setattr(walker, '_cruise', Mock(return_value=Mock(status='巡航')))
+    monkeypatch.setattr(walker, '_slow_step', Mock(return_value=Mock(status='慢步')))
+    monkeypatch.setattr(walker, '_try_pickup', Mock())
+    scene.show(100, None)
+    status = walker._move_toward().status
+    assert (status == '已到点') is passed
+    assert walker.cursor == (1 if passed else 0)
+
+
 def test_elevator_exit_needs_minimap_on_next_layer_for_two_frames(
     scene: Scene, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1022,3 +1139,93 @@ def test_elevator_exit_needs_minimap_on_next_layer_for_two_frames(
     assert statuses[:5] == ['出电梯 0.0s'] * 5
     assert statuses[5] == '已离开电梯'
     assert walker.elevator_phase is None
+
+
+@pytest.mark.parametrize('phase', [
+    route_walker.ELEVATOR_PHASE_ENTER,
+    route_walker.ELEVATOR_PHASE_WAIT_OPTION,
+    route_walker.ELEVATOR_PHASE_CLICK_OPTION,
+    route_walker.ELEVATOR_PHASE_EXIT,
+])
+def test_elevator_defeat_ends_route(scene: Scene, phase: str) -> None:
+    """电梯任一阶段出现 DEFEAT 即松键并以阵亡结束，不再等小地图或楼层选项。"""
+    walker = scene.walker
+    elevator = BagelRoutePoint(1077, 532, '测试层', ELEVATOR, elevator_option='负二层')
+    walker.routes = [BagelRoute('test', '测试路线', 'spawn', points=[elevator])]
+    walker.elevator_phase = phase
+    scene.panels.add('失败')
+    result = walker.elevator()
+    assert result.result == OperationRoundResultEnum.FAIL
+    assert result.status == walker.STATUS_DEFEATED
+    assert walker.elevator_phase is None
+    scene.worker.stop_forward.assert_called()
+    scene.worker.hold_forward.assert_not_called()
+    scene.worker.hold_backward.assert_not_called()
+
+
+def _elevator_scene(scene: Scene, monkeypatch: pytest.MonkeyPatch, position: list) -> BagelRoutePoint:
+    """电梯点在原点正上方，角色朝向始终对准电梯；position 可在用例中改写。"""
+    walker = scene.walker
+    elevator = BagelRoutePoint(0.0, 0.0, '测试层', ELEVATOR)
+    walker.routes = [BagelRoute('test', '测试路线', 'spawn', points=[elevator])]
+    monkeypatch.setattr(walker, 'locate', lambda: tuple(position[0]))
+    monkeypatch.setattr(walker, 'player_angle', lambda: walker._target_angle(tuple(position[0]), elevator))
+    scene.worker.forward_held_seconds.return_value = 1.0
+    return elevator
+
+
+def test_elevator_enter_sprints_beyond_sprint_distance(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """离电梯点超过 30px 时冲刺并点闪避，进入 30px 内松键退出冲刺、改走路。"""
+    walker = scene.walker
+    position = [(0.0, 140.0)]
+    _elevator_scene(scene, monkeypatch, position)
+    assert walker.elevator().status == '走向电梯（冲刺）'
+    assert walker.sprinting
+    scene.worker.dodge.assert_called_once()
+
+    position[0] = (0.0, 25.0)
+    scene.now += 1.0
+    assert walker.elevator().status == '走向电梯'
+    assert not walker.sprinting
+    scene.worker.stop_forward.assert_called()
+
+
+def test_elevator_enter_timeout_counts_from_sprint_distance(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """远处走了 20 秒不判超时；进入 30px 后再走满 10 秒才判门口超时。"""
+    walker = scene.walker
+    position = [(0.0, 140.0)]
+    _elevator_scene(scene, monkeypatch, position)
+    walker.elevator()
+    scene.now += 20.0
+    assert walker.elevator().status == '走向电梯（冲刺）'
+
+    position[0] = (0.0, 20.0)
+    walker.elevator()
+    scene.now += 9.9
+    assert walker.elevator().status == '走向电梯'
+    scene.now += 0.1
+    result = walker.elevator()
+    assert result.result == OperationRoundResultEnum.FAIL
+    assert result.status == '电梯门口走了 10 秒还没进入电梯'
+    assert walker.elevator_phase is None
+    assert walker.elevator_near_since is None
+
+
+def test_elevator_enter_total_timeout_when_stuck_far(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """始终进不了 30px 范围时，从开始走向电梯满 30 秒判失败。"""
+    walker = scene.walker
+    position = [(0.0, 140.0)]
+    _elevator_scene(scene, monkeypatch, position)
+    walker.elevator()
+    scene.now += 29.9
+    assert walker.elevator().status == '走向电梯（冲刺）'
+    scene.now += 0.1
+    result = walker.elevator()
+    assert result.result == OperationRoundResultEnum.FAIL
+    assert result.status == '走向电梯 30 秒还没进入电梯'
