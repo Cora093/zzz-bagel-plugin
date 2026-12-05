@@ -137,7 +137,11 @@ def test_resources_survive_work_dir_change(empty_work_dir: Path) -> None:
     store_module = importlib.import_module('bagel.route.route_store')
     store = store_module.BagelRouteStore(_StubContext())
     assert store.spawn_path.is_relative_to(PLUGIN_DIR.resolve())
-    assert store.load_spawns()
+    spawns = store.load_spawns()
+    assert spawns
+    hard = [spawn.spawn_id for spawn in spawns if spawn.map_id == '黑水基地' and spawn.appears_in('困难')]
+    assert hard == ['blackwater_maintenance_tops', 'blackwater_maintenance_sewer', 'blackwater_maintenance_d23']
+    assert all(spawn.appears_in(None) for spawn in spawns)
 
     locator = importlib.import_module('bagel.vision.map_locator')
     assert locator.load_map_locators()
@@ -163,6 +167,17 @@ def test_load_only_requested_map(tmp_path: Path) -> None:
     assert (layer.name, layer.origin) == ('城郊幻境/B', (3, 7))
     with pytest.raises(ValueError, match='未知地图'):
         load_map_locators(tmp_path, map_id='未知地图')
+
+
+def test_blackwater_layers_have_floors() -> None:
+    """黑水基地的分层都写了楼层，编辑器按楼层分开显示；层名前缀就是楼层。另两张图不分楼层。"""
+    data = json.loads((PLUGIN_DIR / 'assets' / 'game_data' / 'map_locator' / 'layers.json').read_text(encoding='utf-8'))
+    floors = {'Layer01': '能源层', 'Layer02': '实验层', 'Layer03': '阿塔庄园'}
+    for layer in data['layers']:
+        if layer['map_id'] == '黑水基地':
+            assert layer.get('floor') == floors[layer['name'][:7]], layer['name']
+        else:
+            assert 'floor' not in layer, layer['name']
 
 
 def test_default_routes_inside_plugin(empty_work_dir: Path) -> None:

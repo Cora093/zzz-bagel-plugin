@@ -91,6 +91,17 @@ class BagelClearLoadout(BagelTransferOperation):
         generation = self.pause_generation
         if not self.at_prepare():
             self._stable_image = None
+            if self.pending and self.unload_generation == generation:
+                notice = read_area(self.ctx, self.last_screenshot, '贝果-入场确认', '提示')
+                if all(word in notice for word in ('助战物资', '调整道具', '确认关闭')):
+                    if generation != self.pause_generation or not self.ctx.run_context.is_context_running:
+                        return self.round_wait('等待恢复后核对助战物资提示', wait=0.5)
+                    result = self.round_by_find_and_click_area(self.last_screenshot, '贝果-入场确认', '确认')
+                    if result.is_success:
+                        # 关闭预使用会同时清空多个借用槽；重新读取整套战备，不记为转存。
+                        self.pending = False
+                        self.read_misses = 0
+                        return self.round_wait('已关闭助战物资预使用，重新核对战备', wait=0.5)
             return self._wait_unload('未识别备战主画面', unknown=True)
         if not prepare_detail_state(self.ctx, self.last_screenshot):
             return None

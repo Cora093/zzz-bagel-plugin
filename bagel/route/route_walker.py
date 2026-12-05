@@ -74,7 +74,6 @@ from .input_worker import (
 from .round_perf import RepeatMerger, RoundPerf
 from .route_model import (
     BEACON,
-    BOX_CATEGORIES,
     CONTAINER_KINDS,
     ELEVATOR,
     ELEVATOR_EXIT_BACKWARD,
@@ -85,6 +84,7 @@ from .route_model import (
     BagelRouteRef,
     BagelSpawnPoint,
     check_route_start,
+    interaction_kind,
     map_id_of,
 )
 from .route_recorder import is_foreground
@@ -538,6 +538,7 @@ class BagelRouteWalker(BagelOperation):
         map_layers: list[MapLocator] | None = None,
         low_priority: Mapping[str, Collection[str]] | None = None,
         skip_low_yield: bool = False,
+        difficulty: str | None = None,
     ) -> None:
         """加载出生点清单并准备定位。
 
@@ -557,6 +558,8 @@ class BagelRouteWalker(BagelOperation):
                 每层约 6 MiB，23 层合计约 135 MiB，逐局加载会让内存随局数上涨。
             low_priority: 低优先级物品（类型 -> 选中的品质），开箱入箱与整理背包共用。
             skip_low_yield: 是否按 `LOW_YIELD_SKIP_MAX` 跳过低出货容器；路线试跑默认关闭。
+            difficulty: 本局难度；出生点识别只比较该难度会出现的出生点。
+                None 表示难度未知（路线试跑），比较全部出生点。
 
         Raises:
             ValueError: 出生点清单无法读取，或指定路线不存在、损坏、绑定的出生点未登记。
@@ -585,6 +588,8 @@ class BagelRouteWalker(BagelOperation):
             spawn.spawn_id == self.trial_route.spawn_id for spawn in self.spawns
         ):
             raise ValueError(f'路线绑定的出生点未登记：{self.trial_route.spawn_id}')
+        self.difficulty: str | None = difficulty
+        """本局难度；None 表示未知（路线试跑）。"""
         self.routes: list[BagelRoute] = []
         """本局执行的路线快照；识别出生点后才确定，只含一条。"""
         self.spawn: BagelSpawnPoint | None = None
@@ -703,6 +708,8 @@ class BagelRouteWalker(BagelOperation):
         self.card_swiped: bool = False
         """本局是否已经刷开房卡门；刷开后门禁卡已用掉，结算时据此决定卡的去留。"""
         self.position: tuple[float, float] | None = None
+        self.position_layer: str | None = None
+        """最近一次定位命中的完整分层名；未定位时为 None。"""
         self.last_map_id: str | None = None
         self.locate_misses: int = 0
         self.locate_miss_since: float | None = None
@@ -923,6 +930,44 @@ class BagelRouteWalker(BagelOperation):
             return None
         locator, _score, center = result
         self.last_map_id = locator.map_id
+        self.position_layer = locator.name
+        self.position = (float(center[0]), float(center[1]))
+        return self.position
+
+    def spawn_candidates(self) -> list[BagelSpawnPoint]:
+        """出生点识别参与比较的出生点：本局难度会出现的那些；试跑只比较路线所在地图。"""
+        trial_map = next(
+            (spawn.map_id for spawn in self.spawns
+             if self.trial_route is not None and spawn.spawn_id == self.trial_route.spawn_id),
+            None,
+        )
+        return [
+            spawn for spawn in self.spawns
+            if spawn.appears_in(self.difficulty) and (trial_map is None or spawn.map_id == trial_map)
+        ]
+
+    def locate_at_spawns(self, candidates: list[BagelSpawnPoint]) -> tuple[float, float] | None:
+        """只在候选出生点的识别半径内定位同一帧小地图，取最高分，并更新所在地图。
+
+        出生点是固定的几处：在它们之间比较，比全层搜索可靠。房间段试跑的房间入口用接缝半径。黑水基地各分块墙线相似，
+        全层搜索曾把仓储区右上角的出生画面定到别的分块。未加载的地图会被跳过。
+
+        Returns:
+            命中时的全局坐标；没有候选出生点，或没有出生点附近达到门槛时返回 None。
+        """
+        anchors = [
+            (spawn.layer, (round(spawn.x), round(spawn.y)), max(1, round(spawn.radius)))
+            for spawn in candidates
+        ]
+        if not anchors:
+            return None
+        with self.perf.measure('定位'):
+            result = self.locator.locate_at(self.minimap(), anchors)
+        if result is None:
+            return None
+        locator, _score, center = result
+        self.last_map_id = locator.map_id
+        self.position_layer = locator.name
         self.position = (float(center[0]), float(center[1]))
         return self.position
 
@@ -941,9 +986,10 @@ class BagelRouteWalker(BagelOperation):
     def anchor(self) -> OperationRoundResult:
         """识别出生点并确定本局路线，期间不移动角色。
 
-        每轮使用新截图定位一次。连续 ``SPAWN_CONFIRM_FRAMES`` 次得出相同结论才采用；
-        定位缺失或命中多个出生点时等下一帧，超过 ``SPAWN_OBSERVE_SECONDS`` 仍无结论则失败，
-        不按路线顺序任取一条。
+        每轮使用新截图，只在本局难度会出现的出生点的识别半径内比较，
+        取最高分。所有出生点附近都达不到门槛时，才用全层搜索判断角色是否在已登记出生点外。
+        连续 ``SPAWN_CONFIRM_FRAMES`` 次得出相同结论才采用；定位缺失或命中多个出生点时
+        等下一帧，超过 ``SPAWN_OBSERVE_SECONDS`` 仍无结论则失败，不按路线顺序任取一条。
         """
         now = self._route_time()
         if self.spawn_started_at is None:
@@ -952,12 +998,16 @@ class BagelRouteWalker(BagelOperation):
             reason = '定位失败' if self.spawn_last_match is None else self.spawn_last_match.describe()
             log.warning('贝果出生点识别：%.0f 秒内没有稳定结论（%s）', SPAWN_OBSERVE_SECONDS, reason)
             return self.round_fail(self.STATUS_SPAWN_FAILED, data=reason)
-        position = self.locate()
+        candidates = self.spawn_candidates()
+        position = self.locate_at_spawns(candidates)
+        if position is None:
+            # 兜底：出生点附近都不像时，用全层结果判断是否站在未登记的位置。
+            position = self.locate()
         if position is None:
             self.spawn_last_match = None
             self.spawn_streak = 0
             return self.round_wait('定位失败，等下一帧', wait=0.2)
-        match = match_spawn(self.spawns, self.last_map_id or '', position)
+        match = match_spawn(candidates, self.last_map_id or '', position)
         self.spawn_streak = self.spawn_streak + 1 if match.same_as(self.spawn_last_match) else 1
         self.spawn_last_match = match
         if match.kind == SPAWN_AMBIGUOUS or self.spawn_streak < SPAWN_CONFIRM_FRAMES:
@@ -1092,10 +1142,8 @@ class BagelRouteWalker(BagelOperation):
         point = self._current_point()
         if point is None:
             kinds = ('box', 'door', 'mechanical_safe', 'electronic_safe')
-        elif point.kind in BOX_CATEGORIES:
-            kinds = ('box',)
         else:
-            kinds = ('card_reader' if point.kind == KEYCARD_DOOR else point.kind,)
+            kinds = ('card_reader' if point.kind == KEYCARD_DOOR else interaction_kind(point.kind),)
         return next((row.kind for row in self._prompts().rows if row.kind in kinds), None)
 
     @node_from(from_name='现场交互判断', status='现场有交互物')
@@ -1423,7 +1471,7 @@ class BagelRouteWalker(BagelOperation):
             转回碎步移动的结果；F 键仍在、还没确认消失或次数用完时返回 None。
         """
         point = self._current_point()
-        if point is None or point.kind != 'mechanical_safe':
+        if point is None or interaction_kind(point.kind) != 'mechanical_safe':
             return None
         if self.mechanical_lost_count >= MECHANICAL_PROMPT_LOST_LIMIT:
             return None
@@ -2272,6 +2320,9 @@ class BagelRouteWalker(BagelOperation):
         self.locate_miss_since = None
         self.last_position = position
         distance = hypot(point.x - position[0], point.y - position[1])
+        passed = self._pass_on_layer_change(point, position, distance)
+        if passed is not None:
+            return passed
         if (
             point.kind == 'electronic_safe'
             and map_id_of(point.layer) == MAP_JANUS
@@ -2330,6 +2381,43 @@ class BagelRouteWalker(BagelOperation):
             return self._short_step()
         self.small_step_since = None
         return self._slow_step(point, position, short_press=self.electronic_small_steps)
+
+    def _pass_on_layer_change(
+        self, point: BagelRoutePoint, position: tuple[float, float], distance: float,
+    ) -> OperationRoundResult | None:
+        """途径点还没判到点，定位已换到下一点所在的层时，把本点当作已经过。
+
+        不经电梯的换层处（如黑水 TOPS 出生区北口）角色一跨过去就换层，换层前常差零点几像素
+        没到 3px 判据。不推进的话，执行器会转身走回上一层的点，再次丢定位后可能锁错位置。
+        只在本点是途径点、定位层与本点不同、与下一点相同，且离下一点比离本点近时推进。
+
+        Args:
+            point: 当前游标处的点。
+            position: 本轮定位的全局坐标。
+            distance: 到本点的距离。
+
+        Returns:
+            推进时返回「已到点」，否则返回 None。
+        """
+        layer = self.position_layer
+        if point.kind != BEACON or layer is None or layer == point.layer:
+            return None
+        points = self.routes[self.route_index].points
+        if self.cursor + 1 >= len(points):
+            return None
+        following = points[self.cursor + 1]
+        if following.layer != layer:
+            return None
+        following_distance = hypot(following.x - position[0], following.y - position[1])
+        if following_distance >= distance:
+            return None
+        self._release_forward()
+        log.info(
+            '贝果到点：第 %s 点未到 %.0fpx 判据，定位已换到下一点所在层 %s（离本点 %.1fpx，离下一点 %.1fpx，位置 %s），按已经过推进',
+            self.cursor + 1, ARRIVE_RADIUS, layer, distance, following_distance, position,
+        )
+        self._enter_point(self.route_index, self.cursor + 1)
+        return self.round_success('已到点')
 
     def _pickup_fast_round(self, point: BagelRoutePoint) -> OperationRoundResult | None:
         """拾取物在选中行时只走快轮：截图、找高亮、读选中行、判稳后点按 F。

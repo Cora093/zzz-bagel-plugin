@@ -66,6 +66,7 @@ from ..defs import (
     KEYCARD_TOPUP,
     LOW_PRIORITY_BLUEPRINT,
     LOW_PRIORITY_TYPES,
+    MAP_BLACKWATER,
     MODE_DEFAULT_MAPS,
     MODE_DIFFICULTIES,
     MODE_KEYCARD,
@@ -582,9 +583,8 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             return
         mode = self.config.mode
         is_keycard = self.config.is_keycard
-        mode_item = BagelMode.KEYCARD if is_keycard else BagelMode.RUN
         maps = self._allowed_maps()
-        difficulties = MODE_DIFFICULTIES[mode]
+        difficulties = MODE_DIFFICULTIES[mode] if is_keycard else self.config.map_difficulties
         all_maps = tuple(item.value.value for item in BagelMap)
         keycard_maps = tuple(name for name in all_maps if name in {room.map_id for room in self._rooms})
         for key, card in self.mode_cards.items():
@@ -604,7 +604,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             self.map_card.setContent('只能选登记了房间的地图')
         else:
             self.map_card.setContent('')
-        self.difficulty_segment.set_allowed(difficulties, f'{mode_item.value.ui_text}固定{"、".join(difficulties)}')
+        self.difficulty_segment.set_allowed(difficulties, f'{self.config.map_name}可选{"、".join(difficulties)}')
         self.difficulty_segment.setVisible(not is_keycard)
         self.difficulty_fixed.setVisible(is_keycard)
         difficulty = self.config.run_difficulty
@@ -625,7 +625,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             items.extend(self._keycard_check())
         else:
             items.append(self._run_route_check())
-            if self.config.difficulty != DIFFICULTY_HAZARD:
+            if self.config.map_name != MAP_BLACKWATER and self.config.difficulty != DIFFICULTY_HAZARD:
                 items.append((
                     'warn',
                     NON_HAZARD_ROUTE_HINT,
@@ -698,7 +698,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             self._rooms = []
 
     def _allowed_maps(self) -> tuple[str, ...]:
-        """当前模式能选的地图：跑刀两张图都能选，开房卡只能选登记了房间的地图。
+        """当前模式能选的地图：跑刀可选全部地图，开房卡只能选登记了房间的地图。
 
         一个房间都读不到时，开房卡只放开默认地图，启动检查会报出具体原因。
         """
@@ -783,7 +783,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             return
         self.config.difficulty = difficulty
         self._refresh_target()
-        if difficulty in (DIFFICULTY_HARD, DIFFICULTY_NORMAL):
+        if self.config.map_name != MAP_BLACKWATER and difficulty in (DIFFICULTY_HARD, DIFFICULTY_NORMAL):
             dialog = NonHazardNoticeDialog(self.window())
             dialog.exec()
             dialog.deleteLater()

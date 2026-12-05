@@ -763,6 +763,7 @@ class BagelApp(ZApplication):
                 map_layers=self._map_layers,
                 low_priority=self.config.active_low_priority_items,
                 skip_low_yield=self.config.skip_low_yield,
+                difficulty=self.config.run_difficulty,
             )
         except ValueError as error:
             return self.round_fail(f'路线执行器初始化失败：{error}')

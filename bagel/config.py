@@ -27,6 +27,7 @@ from .defs import (
     LOW_PRIORITY_BLUEPRINT,
     LOW_PRIORITY_QUALITIES,
     LOW_PRIORITY_TYPES,
+    MAP_BLACKWATER,
     MAP_JANUS,
     MAP_OUTSKIRTS,
     MAPS,
@@ -91,7 +92,7 @@ class BagelConfig(ApplicationConfig):
     def map_name(self) -> str:
         """进入的地图。缺项或不认识时按模式取默认地图，旧配置的跑刀仍是雅努斯幻境。
 
-        跑刀两张图都能选；开房卡要与所选房间同一张图，由启动检查对照房间清单确认。
+        跑刀可选全部地图；开房卡要与所选房间同一张图，由启动检查对照房间清单确认。
         """
         value = self.get('map', None)
         if value not in MAPS:
@@ -195,18 +196,25 @@ class BagelConfig(ApplicationConfig):
         return KEYCARD_DIFFICULTY if self.is_keycard else self.difficulty
 
     @property
+    def map_difficulties(self) -> tuple[str, ...]:
+        """当前地图支持的跑刀难度。"""
+        if self.map_name == MAP_BLACKWATER:
+            return (DIFFICULTY_HARD, DIFFICULTY_HAZARD)
+        return DIFFICULTIES
+
+    @property
     def difficulty(self) -> str:
         """跑刀的挑战难度：高危、困难、常规；默认高危。开房卡模式不读这一项。"""
         value = self.get('difficulty', DEFAULT_DIFFICULTY)
-        if value not in DIFFICULTIES:
+        if value not in self.map_difficulties:
             return DEFAULT_DIFFICULTY
         return value
 
     @difficulty.setter
     def difficulty(self, value: str) -> None:
         """保存挑战难度。"""
-        if value not in DIFFICULTIES:
-            raise ValueError(f'difficulty 只能是 {"、".join(DIFFICULTIES)}')
+        if value not in self.map_difficulties:
+            raise ValueError(f'{self.map_name}难度只能是 {"、".join(self.map_difficulties)}')
         self.update('difficulty', value)
 
     @property
@@ -499,6 +507,7 @@ class BagelMap(Enum):
 
     JANUS = ConfigItem('雅努斯幻境', MAP_JANUS)
     OUTSKIRTS = ConfigItem('城郊幻境', MAP_OUTSKIRTS)
+    BLACKWATER = ConfigItem('黑水基地', MAP_BLACKWATER)
 
 
 class BagelDifficulty(Enum):

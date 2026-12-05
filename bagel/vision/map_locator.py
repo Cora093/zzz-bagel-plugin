@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 import cv2
@@ -17,7 +18,7 @@ import numpy as np
 from cv2.typing import MatLike
 from PIL import Image
 
-from ..defs import PLUGIN_DIR
+from ..defs import MAP_BLACKWATER, PLUGIN_DIR
 
 MINIMAP_INNER_RADIUS = 88
 """小地图圆形有效区半径。圆外只可能是 UI 装饰，不参与匹配。"""
@@ -49,6 +50,13 @@ LONG_MISS_SECONDS = 1.0
 MIN_WINDOW_ENERGY = 1e-4
 """底图窗口方差下限。零方差窗口会返回有限的 1.0 假高分。"""
 
+CENTER_SOLID_MARGIN = 12
+"""搜索圆心相对底图不透明区允许的最大外扩像素。
+
+角色只能在地图可站立区域或贴边电梯轿厢内（实测黑水最深轿厢距实心底图 11px），
+不允许把搜索圆心落到四周补边或层外大片透明空白处，避免小房间与空白边缘撞出假高分。
+"""
+
 
 def high_pass(gray: MatLike, kernel: int = TEXTURE_HP_KERNEL) -> MatLike:
     """灰度减高斯模糊，提取纹理。
@@ -77,6 +85,21 @@ def minimap_texture(rgb: MatLike) -> tuple[MatLike, MatLike]:
     valid = np.zeros((height, width), np.float32)
     cv2.circle(valid, (width // 2, height // 2), MINIMAP_INNER_RADIUS, 1.0, -1)
     return high_pass(gray) * valid, valid
+
+
+def _blackwater_texture(rgb: MatLike, valid: MatLike) -> MatLike:
+    """提取黑水小地图的灰色横墙和竖墙，避免把导航黄点、彩色房间和背景当成墙。"""
+    low = rgb.min(axis=2).astype(np.float32)
+    high = rgb.max(axis=2).astype(np.float32)
+    # 实机墙线约为 RGB(103,107,114)。视频压缩会把墙线与背景混合，亮度范围留渐变。
+    gray = np.clip(1 - (high - low) / 40, 0, 1)
+    walls = gray * np.clip((low - 36) / 48, 0, 1) * np.clip((175 - high) / 50, 0, 1)
+    horizontal = cv2.morphologyEx(walls, cv2.MORPH_OPEN, np.ones((1, 9), np.uint8))
+    vertical = cv2.morphologyEx(walls, cv2.MORPH_OPEN, np.ones((9, 1), np.uint8))
+    valid = valid.copy()  # 只在本函数里挖掉角色箭头，不改调用方的掩码。
+    height, width = valid.shape
+    cv2.circle(valid, (width // 2, height // 2), 12, 0, -1)
+    return high_pass(100 * np.maximum(horizontal, vertical)) * valid
 
 
 def base_texture(rgba: MatLike) -> MatLike:
@@ -142,11 +165,23 @@ class MapLocator:
         self.width: int = int(rgba.shape[1])
         self.height: int = int(rgba.shape[0])
         self._pad: int = TEXTURE_PAD
-        self._texture: MatLike = np.pad(
-            base_texture(rgba), ((self._pad, self._pad), (self._pad, self._pad)),
-        )
+        if self.map_id == MAP_BLACKWATER:
+            # #154 的 PNG 用 111 表示墙线，32 和 48 是底图绘制的斜纹，游戏画面没有这些斜纹。
+            walls = (rgba[:, :, 0] >= 100) & (rgba[:, :, 3] > 128)
+            texture = high_pass(walls.astype(np.float32) * 100)
+        else:
+            texture = base_texture(rgba)
+        self._texture: MatLike = np.pad(texture, self._pad)
+        solid = np.pad((rgba[:, :, 3] > 128).astype(np.uint8), self._pad)
         del rgba
-        self._valid: MatLike = _valid_windows(self._texture, MINIMAP_SIZE, MINIMAP_SIZE)
+        diameter = 2 * CENTER_SOLID_MARGIN + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (diameter, diameter))
+        self._allowed_center: MatLike = cv2.dilate(solid, kernel) > 0
+        valid = _valid_windows(self._texture, MINIMAP_SIZE, MINIMAP_SIZE)
+        half = MINIMAP_SIZE // 2
+        self._valid: MatLike = valid & self._allowed_center[
+            half:half + valid.shape[0], half:half + valid.shape[1],
+        ]
 
     def intersects(self, center: tuple[int, int], radius: int) -> bool:
         """判断圆形视窗是否与本层画布相交，坐标均为地图全局坐标。
@@ -179,7 +214,9 @@ class MapLocator:
         Returns:
             (评分, 全局坐标圆心)，无法匹配时返回 None。
         """
-        texture, _ = minimap_texture(minimap_rgb)
+        texture, valid = minimap_texture(minimap_rgb)
+        if self.map_id == MAP_BLACKWATER:
+            texture = _blackwater_texture(minimap_rgb, valid)
         return self.search_with_texture(texture, last_center, radius)
 
     def search_with_texture(
@@ -218,6 +255,8 @@ class MapLocator:
             valid = self._valid[y1:y2 - height + 1, x1:x2 - width + 1]
         else:
             valid = _valid_windows(region, height, width)
+            cy, cx = y1 + height // 2, x1 + width // 2
+            valid = valid & self._allowed_center[cy:cy + valid.shape[0], cx:cx + valid.shape[1]]
         if not valid.any():
             return None
         response = cv2.matchTemplate(region, texture, cv2.TM_CCOEFF_NORMED)
@@ -252,6 +291,7 @@ class MultiMapLocator:
         if not locators:
             raise ValueError('至少要有一张底版')
         self.locators: list[MapLocator] = locators
+        self._has_blackwater: bool = any(layer.map_id == MAP_BLACKWATER for layer in locators)
         self.near_radius: int = near_radius
         self._current: int | None = None
         self._last_center: tuple[int, int] | None = None
@@ -298,13 +338,17 @@ class MultiMapLocator:
         Returns:
             (命中的层, 评分, 全局坐标圆心)，无法定位时返回 None。
         """
-        texture, _ = minimap_texture(minimap_rgb)
+        texture, valid = minimap_texture(minimap_rgb)
         if float(np.abs(texture).sum()) < MINIMAP_MIN_TEXTURE:
             return None
+        textures = {False: texture}
+        if self._has_blackwater and self._map_id in (None, MAP_BLACKWATER):
+            textures[True] = _blackwater_texture(minimap_rgb, valid)
         current = self._current
         reference = self._last_center
         if current is not None and reference is not None:
-            hit = self.locators[current].search_with_texture(texture, reference, self.near_radius)
+            layer = self.locators[current]
+            hit = layer.search_with_texture(textures[layer.map_id == MAP_BLACKWATER], reference, self.near_radius)
             if hit is not None and hit[0] >= ACCEPT_SCORE:
                 return self._accept(current, hit)
             if time.monotonic() - self._last_hit_time < LONG_MISS_SECONDS:
@@ -314,27 +358,69 @@ class MultiMapLocator:
                     and locator.map_id == self.locators[current].map_id
                     and locator.intersects(reference, MINIMAP_INNER_RADIUS + self.near_radius)
                 ]
-                best = self._search(indices, texture, reference, self.near_radius)
+                best = self._search(indices, textures, reference, self.near_radius)
                 return None if best is None else self._accept(best[0], (best[1], best[2]))
 
         indices = [
             index for index, locator in enumerate(self.locators)
             if self._map_id is None or locator.map_id == self._map_id
         ]
-        best = self._search(indices, texture, None, None)
+        best = self._search(indices, textures, None, None)
+        return None if best is None else self._accept(best[0], (best[1], best[2]))
+
+    def locate_at(
+        self,
+        minimap_rgb: MatLike,
+        anchors: Sequence[tuple[str, tuple[int, int], int]],
+    ) -> tuple[MapLocator, float, tuple[int, int]] | None:
+        """只在给定分块的给定位置附近搜索，取最高分，命中后从该分块继续追踪。
+
+        出生点识别用它：出生点只会在登记位置附近，在这些位置之间比较比全层搜索可靠。
+        黑水基地各分块的墙线相似，全层搜索的最高分可能落到别的分块。
+        未加载的分块和锁定地图以外的分块会被跳过。
+
+        Args:
+            minimap_rgb: 小地图 RGB 图。
+            anchors: (完整分层名, 全局坐标, 搜索半径) 列表。
+
+        Returns:
+            (命中的层, 评分, 全局坐标圆心)；没有候选达到 ``ACCEPT_SCORE`` 时返回 None。
+        """
+        texture, valid = minimap_texture(minimap_rgb)
+        if float(np.abs(texture).sum()) < MINIMAP_MIN_TEXTURE:
+            return None
+        indices = {locator.name: index for index, locator in enumerate(self.locators)}
+        textures: dict[bool, MatLike] = {False: texture}
+        best: tuple[int, float, tuple[int, int]] | None = None
+        for name, center, radius in anchors:
+            index = indices.get(name)
+            if index is None:
+                continue
+            layer = self.locators[index]
+            if self._map_id is not None and layer.map_id != self._map_id:
+                continue
+            blackwater = layer.map_id == MAP_BLACKWATER
+            if blackwater and True not in textures:
+                textures[True] = _blackwater_texture(minimap_rgb, valid)
+            hit = layer.search_with_texture(textures[blackwater], center, radius)
+            if hit is None or hit[0] < ACCEPT_SCORE:
+                continue
+            if best is None or hit[0] > best[1]:
+                best = (index, hit[0], hit[1])
         return None if best is None else self._accept(best[0], (best[1], best[2]))
 
     def _search(
         self,
         indices: list[int],
-        texture: MatLike,
+        textures: dict[bool, MatLike],
         reference: tuple[int, int] | None,
         radius: int | None,
     ) -> tuple[int, float, tuple[int, int]] | None:
         """比较本帧有效候选，不用历史最高分阻挡换层。"""
         best: tuple[int, float, tuple[int, int]] | None = None
         for index in indices:
-            hit = self.locators[index].search_with_texture(texture, reference, radius)
+            layer = self.locators[index]
+            hit = layer.search_with_texture(textures[layer.map_id == MAP_BLACKWATER], reference, radius)
             threshold = ACCEPT_SCORE if index == self._current else CROSS_MAP_SCORE
             if hit is None or hit[0] < threshold:
                 continue
