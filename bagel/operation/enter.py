@@ -179,6 +179,8 @@ class BagelEnter(BagelOperation):
         if (self.is_bagel_result() or self._has('提示', '贝果-退出确认')
                 or self._settle_notice() is not None):
             return self._exit_starting_game()
+        if self._has('玩法引导标题', '贝果-局内'):
+            return self._close_entry_guide()
         if self._has('大地图图例'):
             result = self.round_by_click_area('贝果-局内', '大地图返回')
             if not result.is_success:
@@ -479,6 +481,9 @@ class BagelEnter(BagelOperation):
         if (not self.need_investment or self.investment_confirmed) and self.is_bagel_result():
             # 入场加载期间已经死亡也属于本局，让正式任务的出生检查进入失败结算。
             return self.round_success(f'已进入{self.map_name}{self.difficulty}')
+        # 入场后可能弹出「玩法引导」盖住局内大地图；先识别并点击右上角关闭按钮，再继续后续流程。
+        if self._has('玩法引导标题', '贝果-局内'):
+            return self._close_entry_guide()
         # 开局会自动弹出局内大地图；识别后主动关闭，不空等约 30 秒自动关掉。
         if self._has('大地图图例', '贝果-局内'):
             return self._close_entry_map()
@@ -560,6 +565,15 @@ class BagelEnter(BagelOperation):
                 return self.round_wait('补点前往空洞', wait=1)
         return self.round_wait('等待贝果加载完成', wait=1)
 
+    def _close_entry_guide(self) -> OperationRoundResult:
+        """关闭已识别的开局玩法引导弹窗，下一轮重新核对局内画面。"""
+        result = self.round_by_find_and_click_area(
+            self.last_screenshot, '贝果-局内', '玩法引导关闭', retry_wait=0.5,
+        )
+        if result.is_success:
+            return self.round_wait('关闭开局玩法引导', wait=0.5)
+        return result
+
     def _close_entry_map(self) -> OperationRoundResult:
         """关闭已识别的开局地图，下一轮重新核对局内画面。"""
         result = self.round_by_click_area('贝果-局内', '大地图返回', retry_wait=1)
@@ -575,6 +589,8 @@ class BagelEnter(BagelOperation):
             return self.round_fail('确认入场并等待加载超时，携带或投资核验无效')
         if self.is_bagel_result():
             return self.round_success(f'已进入{self.map_name}{self.difficulty}')
+        if self._has('玩法引导标题', '贝果-局内'):
+            return self._close_entry_guide()
         if self._has('大地图图例', '贝果-局内'):
             return self._close_entry_map()
         if self._has('按键-普通攻击', '战斗画面'):
