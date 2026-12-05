@@ -3,8 +3,8 @@
  "route_id": "仓储区右上角-默认",
  "name": "仓储区右上角-默认",
  "spawn_id": "blackwater_warehouse_ne",
- "started_at": "2026-12-03T08:47:36-08:00",
- "ended_at": "2026-12-03T08:59:45-08:00",
+ "started_at": "2026-12-04T19:29:34-08:00",
+ "ended_at": "2026-12-04T19:31:24-08:00",
  "points": [
   {
    "x": 348,
@@ -31,28 +31,22 @@
    "kind": "beacon"
   },
   {
-   "x": 129,
+   "x": 131,
    "y": 528,
    "layer": "黑水基地/Layer01_1",
    "kind": "beacon"
   },
   {
-   "x": 141,
-   "y": 411,
-   "layer": "黑水基地/Layer01_1",
-   "kind": "beacon"
-  },
-  {
-   "x": 142,
-   "y": 389,
+   "x": 143,
+   "y": 383,
    "layer": "黑水基地/Layer01_1",
    "kind": "elevator",
    "elevator_option": "",
    "elevator_exit": "forward"
   },
   {
-   "x": 145,
-   "y": 233,
+   "x": 141,
+   "y": 230,
    "layer": "黑水基地/Layer01_3",
    "kind": "beacon"
   },

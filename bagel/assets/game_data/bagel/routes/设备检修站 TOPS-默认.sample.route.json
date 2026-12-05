@@ -49,14 +49,14 @@
    "kind": "beacon"
   },
   {
-   "x": 241,
-   "y": 211,
+   "x": 242,
+   "y": 197,
    "layer": "黑水基地/Layer01_1",
    "kind": "beacon"
   },
   {
-   "x": 250,
-   "y": 326,
+   "x": 246,
+   "y": 316,
    "layer": "黑水基地/Layer01_1",
    "kind": "beacon"
   },
@@ -67,20 +67,20 @@
    "kind": "beacon"
   },
   {
-   "x": 322,
-   "y": 376,
+   "x": 260,
+   "y": 380,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "weapon_box"
+  },
+  {
+   "x": 337,
+   "y": 378,
    "layer": "黑水基地/Layer01_1",
    "kind": "beacon"
   },
   {
-   "x": 334,
-   "y": 386,
-   "layer": "黑水基地/Layer01_1",
-   "kind": "beacon"
-  },
-  {
-   "x": 331,
-   "y": 406,
+   "x": 335,
+   "y": 397,
    "layer": "黑水基地/Layer01_1",
    "kind": "elevator",
    "elevator_option": "",
@@ -101,6 +101,12 @@
   {
    "x": 166,
    "y": 292,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 166,
+   "y": 282,
    "layer": "黑水基地/Layer01_3",
    "kind": "beacon"
   },

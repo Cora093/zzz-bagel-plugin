@@ -25,22 +25,16 @@
    "kind": "beacon"
   },
   {
-   "x": 141,
-   "y": 411,
-   "layer": "黑水基地/Layer01_1",
-   "kind": "beacon"
-  },
-  {
-   "x": 142,
-   "y": 389,
+   "x": 143,
+   "y": 383,
    "layer": "黑水基地/Layer01_1",
    "kind": "elevator",
    "elevator_option": "",
    "elevator_exit": "forward"
   },
   {
-   "x": 145,
-   "y": 233,
+   "x": 141,
+   "y": 230,
    "layer": "黑水基地/Layer01_3",
    "kind": "beacon"
   },
