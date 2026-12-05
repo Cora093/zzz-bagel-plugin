@@ -235,7 +235,7 @@ class BagelBuyKeycard(BagelOperation):
 
         # 若在大世界，通过快捷手册进入
         if self.round_by_find_area(self.last_screenshot, '大世界-普通', '快捷手册').is_success:
-            log.info('贝果购买房卡：在大世界画面，打开快捷手册进入主页面')
+            log.info('贝果买卡：在大世界画面，打开快捷手册进入主页面')
             res = BagelOpenCompendium(self.ctx).execute()
             self.screenshot()
             if not res.success:
@@ -315,13 +315,13 @@ class BagelBuyKeycard(BagelOperation):
         rect = self._match_card_rect()
         if rect is not None:
             click_point = Point(rect.center.x, rect.center.y + 40)
-            log.info('在商店中找到房卡「%s」，文字区域 %s，点击位置 %s', self.room_name, rect, click_point)
+            log.info('在商店中找到门禁卡「%s」，文字区域 %s，点击位置 %s', self.room_name, rect, click_point)
             self.ctx.controller.click(click_point)
             return self.round_success('已点击房卡', wait=0.8)
 
         if self._scroll_count < 4:
             self._scroll_count += 1
-            log.info('当前未见房卡「%s」，向下滑动商品列表 500 像素 (第 %s 次)', self.room_name, self._scroll_count)
+            log.info('当前未见门禁卡「%s」，向下滑动商品列表 500 像素 (第 %s 次)', self.room_name, self._scroll_count)
             # 以 300 像素/s 的速度向上拖拽 500 像素使列表下滑
             self.ctx.controller.drag_to(
                 start=Point(1100, 750),
@@ -330,7 +330,7 @@ class BagelBuyKeycard(BagelOperation):
             )
             return self.round_wait('向下滑动商品列表', wait=0.5)
 
-        return self.round_fail(f'在商店门卡专柜中未找到房卡「{self.room_name}」')
+        return self.round_fail(f'在商店门卡专柜中未找到门禁卡「{self.room_name}」')
 
     @node_from(from_name='查找并选择房卡', status='已点击房卡')
     @operation_node(name='兑换确认弹窗', timeout_seconds=20)
@@ -347,14 +347,14 @@ class BagelBuyKeycard(BagelOperation):
             if interrupted is not None:
                 return interrupted
             if current is None:
-                return self.round_fail('恢复买卡时无法确认目标房卡与兑换数量，请核对弹窗')
+                return self.round_fail('恢复买卡时无法确认目标门禁卡与兑换数量，请核对弹窗')
             if current > self.count:
                 return self.round_fail(f'恢复买卡时已有 {current} 张，超过目标 {self.count} 张，请核对弹窗')
             log.info('恢复买卡：已核对「%s」当前 %s 张，目标 %s 张', self.room_name, current, self.count)
         elif not self._dialog_open():
             self._dialog_checks += 1
             if self._dialog_checks > 5:
-                return self.round_fail('未能呼出房卡兑换确认弹窗')
+                return self.round_fail('未能呼出门禁卡兑换确认弹窗')
             return self.round_wait('等待兑换确认弹窗', wait=0.5)
 
         log.info('已呼出「%s」兑换确认弹窗，准备购买 %s 张', self.room_name, self.count)
@@ -395,7 +395,7 @@ class BagelBuyKeycard(BagelOperation):
             return self.round_fail('人工结束')
         if self._exchange_paused.is_set() or not self.ctx.run_context.is_context_running:
             self._exchange_paused.set()
-            return self.round_wait('等待恢复后重新核对房卡和兑换数量')
+            return self.round_wait('等待恢复后重新核对门禁卡和兑换数量')
         return None
 
     def _read_exchange_count(self) -> int | None:
@@ -424,7 +424,7 @@ class BagelBuyKeycard(BagelOperation):
         # 处理可能出现的「获得」提示弹窗
         if any('获得' in text for text in self._ocr_texts(GAIN_TITLE_RECT)):
             self._gain_seen = True
-            log.info('关闭房卡获得提示弹窗')
+            log.info('关闭门禁卡获得提示弹窗')
             self.ctx.controller.click(Point(960, 950))
             return self.round_wait('等待获得弹窗关闭', wait=0.6)
 
@@ -434,7 +434,7 @@ class BagelBuyKeycard(BagelOperation):
             if self._finish_checks > 3:
                 log.error('兑换确认弹窗未能关闭，可能齿轮硬币不足或达到上限')
                 self.ctx.controller.click(CLOSE_DIALOG_POS)
-                return self.round_fail('房卡兑换未完成，可能齿轮硬币不足')
+                return self.round_fail('门禁卡兑换未完成，可能齿轮硬币不足')
             return self.round_wait('等待兑换确认弹窗关闭', wait=0.6)
 
         if len(self.bought) <= self._order_index:
@@ -445,7 +445,7 @@ class BagelBuyKeycard(BagelOperation):
             self._gain_seen = False
             self._clear_frames = 0
             self.bought.append((self.room_name, self.count))
-            log.info('已购买「%s」房卡 %s 张', self.room_name, self.count)
+            log.info('已购买「%s」门禁卡 %s 张', self.room_name, self.count)
             if self._order_index + 1 < len(self.orders):
                 self._order_index += 1
                 self._dialog_checks = 0
@@ -462,8 +462,8 @@ class BagelBuyKeycard(BagelOperation):
         # 检查是否已回到主页面
         if self._at_main_page():
             summary = '、'.join(f'{name} {count} 张' for name, count in self.bought)
-            log.info('已购买房卡并返回主页面：%s', summary)
-            return self.round_success(f'已成功购买房卡：{summary}')
+            log.info('已购买门禁卡并返回主页面：%s', summary)
+            return self.round_success(f'已成功购买门禁卡：{summary}')
 
         # 兜底返回
         self.round_by_click_area('菜单', '返回')

@@ -227,7 +227,7 @@ class BagelClearLoadout(BagelTransferOperation):
             self._stable_image = None
             return self._wait_unload('无法完整核对背包和安全箱', unknown=True)
         if backpack[0] != 0 or safe[0] != 0:
-            return self.transfer_fail('卸装时背包或安全箱出现物资')
+            return self.transfer_fail('卸装时背包或安全箱里出现物品')
         if not all(empty_capacity(text) for text in texts.values()):
             self._stable_image = None
             return self._wait_unload('容器零占用读数不明确', unknown=True)

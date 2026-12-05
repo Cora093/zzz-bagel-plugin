@@ -66,7 +66,7 @@ from ..defs import (
     KEYCARD_TOPUP,
     LOW_PRIORITY_BLUEPRINT,
     LOW_PRIORITY_TYPES,
-    MAP_BLACKWATER,
+    MAP_JANUS,
     MODE_DEFAULT_MAPS,
     MODE_DIFFICULTIES,
     MODE_KEYCARD,
@@ -121,8 +121,8 @@ def _toggled(qualities: tuple[str, ...], quality: str) -> tuple[str, ...]:
     return tuple(name for name in CLEAN_QUALITIES if name in chosen)
 
 
-NON_HAZARD_ROUTE_HINT: str = '困难和常规要换路线：在路线编辑器里只开「录像店-非高危」和「白鸽工地站-非高危」。'
-"""非高危换路线提醒：弹窗和启动检查共用。"""
+NON_HAZARD_ROUTE_HINT: str = '雅努斯幻境打困难和常规要换路线。在路线编辑器里只开「录像店-非高危」和「白鸽工地站-非高危」。'
+"""雅努斯幻境非高危换路线提醒：弹窗和启动检查共用。其他地图没有非高危默认路线，不提醒。"""
 
 
 class _UsageDialog(MessageBoxBase):
@@ -133,7 +133,7 @@ class _UsageDialog(MessageBoxBase):
         super().__init__(parent)
         self.widget.setFixedWidth(680)
         self.viewLayout.addWidget(SubtitleLabel('使用说明', self))
-        intro = BodyLabel('先完成「开始前」的 4 项检查。其他规则可按需展开。', self)
+        intro = BodyLabel(f'先完成「开始前」的 {len(usage.HELP_SECTIONS[0][1])} 项准备，其他各节按需展开。', self)
         intro.setWordWrap(True)
         self.viewLayout.addWidget(intro)
         terms = CaptionLabel(
@@ -188,7 +188,7 @@ class NonHazardNoticeDialog(MessageBoxBase):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.widget.setFixedWidth(520)
-        self.viewLayout.addWidget(SubtitleLabel('困难和常规需要换路线', self))
+        self.viewLayout.addWidget(SubtitleLabel('困难和常规要换路线', self))
         content = BodyLabel(
             NON_HAZARD_ROUTE_HINT,
             self,
@@ -538,7 +538,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
 
     def _make_keycard_cards(self, parent: QWidget) -> list[QWidget]:
         """开房卡：房间、每个房间保留张数、可用卡用完后结束或自动购买。只在开房卡模式显示。"""
-        room_card = _row_card(FluentIcon.HOME, '房卡列表', '每局开 1 个，剩卡多的先开', parent, [])
+        room_card = _row_card(FluentIcon.HOME, '房间', '每局开 1 个，剩卡多的先开', parent, [])
         self.room_list_card: SimpleCardWidget = SimpleCardWidget(parent)
         self.room_list_card.setBorderRadius(6)
         room_layout = QVBoxLayout(self.room_list_card)
@@ -597,11 +597,11 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.map_segment.set_value(self.config.map_name)
         self.difficulty_segment.set_value(self.config.run_difficulty)
         disabled = [item.value.value for item in BagelMap if item.value.value not in maps]
-        map_reason = f'{"、".join(disabled)}还没有登记开房卡房间' if disabled else ''
+        map_reason = f'{"、".join(disabled)}还没有开房卡房间' if disabled else ''
         self.map_segment.set_allowed(maps, map_reason)
         self.keycard_title.setVisible(is_keycard)
         if is_keycard:
-            self.map_card.setContent('只能选登记了房间的地图')
+            self.map_card.setContent('只能选有开房卡房间的地图')
         else:
             self.map_card.setContent('')
         self.difficulty_segment.set_allowed(difficulties, f'{self.config.map_name}可选{"、".join(difficulties)}')
@@ -625,7 +625,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             items.extend(self._keycard_check())
         else:
             items.append(self._run_route_check())
-            if self.config.map_name != MAP_BLACKWATER and self.config.difficulty != DIFFICULTY_HAZARD:
+            if self.config.map_name == MAP_JANUS and self.config.difficulty != DIFFICULTY_HAZARD:
                 items.append((
                     'warn',
                     NON_HAZARD_ROUTE_HINT,
@@ -783,7 +783,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             return
         self.config.difficulty = difficulty
         self._refresh_target()
-        if self.config.map_name != MAP_BLACKWATER and difficulty in (DIFFICULTY_HARD, DIFFICULTY_NORMAL):
+        if self.config.map_name == MAP_JANUS and difficulty in (DIFFICULTY_HARD, DIFFICULTY_NORMAL):
             dialog = NonHazardNoticeDialog(self.window())
             dialog.exec()
             dialog.deleteLater()
@@ -799,12 +799,12 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.skip_low_yield.state_changed.connect(self._refresh_summaries)
         group.addSettingCards([
             _row_card(
-                FluentIcon.DOCUMENT, '蓝图优先', '蓝图最高优先级保留', group, [self.blueprint_priority],
+                FluentIcon.DOCUMENT, '蓝图优先', '安全箱优先放蓝图', group, [self.blueprint_priority],
                 _ROW_INDENT,
             ),
             _row_card(
                 FluentIcon.FILTER, '低出货跳过',
-                '识别到未出货时直接跳过容器：例如机械保险箱/数据机箱 3 格，公文包 1 格',
+                '出货格数少的容器不搜：机械保险箱和数据机箱 3 格以内，公文包 1 格',
                 group, [self.skip_low_yield], _ROW_INDENT,
             ),
             *self._make_low_priority(group),

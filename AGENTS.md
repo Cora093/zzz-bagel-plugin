@@ -24,7 +24,7 @@
 │   └── assets/ screen_info/ web/
 ├── docs/                  # 开发文档与画面素材（docs/materials/），不进 zip
 ├── tests/
-└── README.md / CHANGELOG.md / LICENSE
+└── README.md / CONTRIBUTING.md / CHANGELOG.md / LICENSE
 ```
 
 ## 开发文档
@@ -32,6 +32,8 @@
 改动或排查游戏流程（入场、导航、转向、开箱、入箱、结算、出售、统计、路线）前，先按 [docs/README.md](docs/README.md) 的索引读对应阶段文档；改了行为就同步改该文档。
 
 新增或替换画面素材前，先读 [docs/materials/README.md](docs/materials/README.md) 的素材规范。
+
+改给玩家看的文字（README、使用说明、设置页、启动摘要、停止建议）前，先读 [使用说明与运行提示](docs/overview.md#使用说明与运行提示)。
 
 ## 边界
 

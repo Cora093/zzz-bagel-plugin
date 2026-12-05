@@ -492,14 +492,14 @@ class BagelConfig(ApplicationConfig):
             and self.clean_mode == CLEAN_MODE_CUSTOM
             and (not steps or any(not step.types or not step.qualities for step in steps))
         ):
-            raise ValueError('自定义清理每一步都要同时选择类型和品质')
+            raise ValueError('自定义出售每一步都要同时选择类型和品质')
 
 
 class BagelMode(Enum):
     """运行模式。"""
 
-    RUN = ConfigItem('跑刀', MODE_RUN, '零携带、零投资入场')
-    KEYCARD = ConfigItem('开房卡', MODE_KEYCARD, '刷卡包里的门禁卡，零携带入场')
+    RUN = ConfigItem('跑刀', MODE_RUN, '按路线开箱，把物品带出来卖钱')
+    KEYCARD = ConfigItem('开房卡', MODE_KEYCARD, '用仓库里的门禁卡开房间，适合补图鉴')
 
 
 class BagelMap(Enum):

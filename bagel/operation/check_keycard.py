@@ -184,7 +184,7 @@ class BagelCheckKeycard(BagelOperation):
             self.capacity = parse_capacity_pair(header)
             return self.round_success()
         if self._filter_clicks >= FILTER_CHECKS:
-            log.warning('贝果房卡库存：点了 %s 次全部筛选，标题仍是「%s」，仓库容量未知', self._filter_clicks, header)
+            log.warning('贝果门禁卡库存：点了 %s 次全部筛选，标题仍是「%s」，仓库容量未知', self._filter_clicks, header)
             return self.round_success()
         self._filter_clicks += 1
         self.ctx.controller.click(FILTER_ALL_POS, press_time=0.05)
@@ -257,7 +257,7 @@ class BagelCheckKeycard(BagelOperation):
         for room_id, name in unread:
             if room_id not in self.counts:
                 self.counts[room_id] = None
-                log.warning('贝果房卡库存：认出「%s」但读不清持有张数，记为未知', name)
+                log.warning('贝果门禁卡库存：认出「%s」但读不清持有张数，记为未知', name)
         return None
 
     def _pending_rooms(self) -> list[tuple[str, str]]:
@@ -288,7 +288,7 @@ class BagelCheckKeycard(BagelOperation):
         if self._cell >= CELL_COUNT:
             for room_id, name in self._pending_rooms():
                 self.counts[room_id] = None
-                log.warning('贝果房卡库存：卡包「%s」页里没找到「%s」，记为未知', self.map_name, name)
+                log.warning('贝果门禁卡库存：卡包「%s」页里没找到「%s」，记为未知', self.map_name, name)
             return self._conclude(self._stock_outcome())
         if selected_pack_cell(self.last_screenshot) != self._cell:
             if self._cell_clicks >= CELL_CLICK_MAX:
@@ -311,7 +311,7 @@ class BagelCheckKeycard(BagelOperation):
         self._count_reads += 1
         if self._count_reads >= COUNT_READ_MAX:
             self.counts[room[0]] = None
-            log.warning('贝果房卡库存：认出「%s」但读不清持有张数，记为未知', room[1])
+            log.warning('贝果门禁卡库存：认出「%s」但读不清持有张数，记为未知', room[1])
             return self._next_cell('读不清张数，看下一格')
         return self.round_wait('重读持有张数', wait=0.3)
 
@@ -321,7 +321,7 @@ class BagelCheckKeycard(BagelOperation):
         if count is None:
             return False
         self.counts[room_id] = count
-        log.info('贝果房卡库存：「%s」持有 %s 张，保留 %s 张，仓库 %s（第 %s 格，%s）',
+        log.info('贝果门禁卡库存：「%s」持有 %s 张，保留 %s 张，仓库 %s（第 %s 格，%s）',
                  name, count, self.reserve, self.capacity, cell + 1, source)
         return True
 
@@ -333,7 +333,7 @@ class BagelCheckKeycard(BagelOperation):
             return self._fail(f'卡包「{self.map_name}」页里没读到「{names}」的持有张数')
         if any(count is None for count in counts.values()):
             path = save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
-            log.warning('贝果房卡库存：有房间张数未知，按可用处理，到刷卡处再确认；现场截图 %s', path)
+            log.warning('贝果门禁卡库存：有房间张数未知，按可用处理，到刷卡处再确认；现场截图 %s', path)
         stock = KeycardStock(counts=counts, capacity=self.capacity)
         available = [
             room_id for room_id, count in counts.items()
@@ -348,7 +348,7 @@ class BagelCheckKeycard(BagelOperation):
     def _fail(self, reason: str) -> OperationRoundResult:
         """读取失败：存下现场截图，记下失败结果，等关卡包后返回。"""
         path = save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
-        log.warning('贝果房卡库存读取失败：%s；现场截图 %s', reason, path)
+        log.warning('贝果门禁卡库存读取失败：%s；现场截图 %s', reason, path)
         return self.round_fail(reason)
 
     def _conclude(self, outcome: OperationRoundResult) -> OperationRoundResult:

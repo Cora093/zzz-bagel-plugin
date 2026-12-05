@@ -231,7 +231,7 @@ class BagelEnter(BagelOperation):
         if not self._has('放入仓库', '贝果-仓库'):
             return self.round_success()
         if not self.allow_clear_loadout:
-            return self.round_fail('本次入场不允许清空仓库遗留物资')
+            return self.round_fail('本次入场不允许转存遗留的携带物')
         if (read_carried_backpack(self.ctx, self.last_screenshot) is None
                 or parse_capacity_pair(read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量')) is None):
             return self.round_retry('无法核对启动仓库数量', wait=0.5)

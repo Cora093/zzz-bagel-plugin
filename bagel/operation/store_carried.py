@@ -132,7 +132,7 @@ class BagelStoreCarried(BagelTransferOperation):
             return self.round_success('仓库已满', data={'safe_count': counts[1], 'backpack_count': counts[0]})
         if counts[0] <= before[0] and counts[1] <= before[1] and counts[:2] != before[:2]:
             self.moved += before[0] + before[1] - counts[0] - counts[1]
-            return self.transfer_fail(f'仅部分入仓 {before[:2]} -> {counts[:2]}，停止核对剩余物资')
+            return self.transfer_fail(f'仅部分入仓 {before[:2]} -> {counts[:2]}，停止核对剩余物品')
         if counts[:2] != before[:2]:
             return self.transfer_fail(f'携带物数量变化异常 {before[:2]} -> {counts[:2]}')
         return self.wait_transfer('入仓操作后物品未完整转出，等待核对')
