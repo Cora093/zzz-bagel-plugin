@@ -169,6 +169,17 @@ def test_load_only_requested_map(tmp_path: Path) -> None:
         load_map_locators(tmp_path, map_id='未知地图')
 
 
+def test_blackwater_layers_have_floors() -> None:
+    """黑水基地的分层都写了楼层，编辑器按楼层分开显示；层名前缀就是楼层。另两张图不分楼层。"""
+    data = json.loads((PLUGIN_DIR / 'assets' / 'game_data' / 'map_locator' / 'layers.json').read_text(encoding='utf-8'))
+    floors = {'Layer01': '能源层', 'Layer02': '实验层', 'Layer03': '阿塔庄园'}
+    for layer in data['layers']:
+        if layer['map_id'] == '黑水基地':
+            assert layer.get('floor') == floors[layer['name'][:7]], layer['name']
+        else:
+            assert 'floor' not in layer, layer['name']
+
+
 def test_default_routes_inside_plugin(empty_work_dir: Path) -> None:
     """默认路线随插件分发：空工作目录下也能按出生点清单初始化出开启选择。
 
