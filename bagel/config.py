@@ -223,7 +223,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def max_consecutive_failures(self) -> int:
-        """全局或同一路线连续失败达到多少局时停止；成功后清零。"""
+        """连续失败达到多少局时停止，不分路线和出生点；成功后清零。"""
         return self.get('max_consecutive_failures', STRATEGY_DEFAULTS['max_consecutive_failures'])
 
     @max_consecutive_failures.setter
