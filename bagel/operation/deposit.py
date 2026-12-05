@@ -12,6 +12,7 @@ from .operation import BagelOperation
 from .wait_warehouse import BagelWaitWarehouse
 
 if TYPE_CHECKING:
+    from cv2.typing import MatLike
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
 
@@ -37,6 +38,8 @@ class BagelDeposit(BagelOperation):
         self._full_waits: int = 0
         self.return_on_remaining: bool = return_on_remaining
         self.click_when_empty: bool = click_when_empty
+        self.ready_screenshot: MatLike | None = None
+        """点放入仓库前最后一次确认到结算仓库的整屏截图，安全箱里的物品还在；只用于每局通知。"""
 
     def handle_init(self) -> None:
         """清空入仓前基线。"""
@@ -44,6 +47,7 @@ class BagelDeposit(BagelOperation):
         self.safe_before = 0
         self.warehouse_before = None
         self._full_waits = 0
+        self.ready_screenshot = None
 
     def _warehouse_ready(self) -> bool:
         """必须同时看到放入仓库与返回研究站。"""
@@ -90,6 +94,7 @@ class BagelDeposit(BagelOperation):
         safe_count = self._safe_count()
         if safe_count is None:
             return self.round_fail('安全箱格子状态不明，停止并保留现场')
+        self.ready_screenshot = self.last_screenshot
         self.safe_before = safe_count
         self.warehouse_before = self._warehouse_count()
         if self.warehouse_before is None:

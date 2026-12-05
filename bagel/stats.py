@@ -336,16 +336,20 @@ class BagelRunStats:
         if not self.finished_rounds:
             return None
         lines = [] if stop_reason is None else [f'已停止：{stop_reason}']
-        lines.append(
-            f'成功 {self.outcome_counts.get(OUTCOME_SUCCESS, 0)} 局 · '
-            f'失败 {self.outcome_counts.get(OUTCOME_FAILED, 0)} 局 · '
-            f'用时 {format_duration(self._elapsed())}'
-        )
-        lines.append(self._income_text())
+        lines.extend(self.progress_lines())
         if (keycard := self._keycard_text()) is not None:
             lines.append(keycard)
         lines.append(f'红色物品：{format_red(self.red_totals)}')
         return '\n'.join(lines)
+
+    def progress_lines(self) -> list[str]:
+        """本次任务到目前为止的成功、失败局数、用时和调查收益合计，摘要和每局通知共用。"""
+        return [
+            f'成功 {self.outcome_counts.get(OUTCOME_SUCCESS, 0)} 局 · '
+            f'失败 {self.outcome_counts.get(OUTCOME_FAILED, 0)} 局 · '
+            f'用时 {format_duration(self._elapsed())}',
+            self._income_text(),
+        ]
 
     def record_sale(self, coins: int | None) -> None:
         """记录一次出售所得；读不到时只计次数。"""

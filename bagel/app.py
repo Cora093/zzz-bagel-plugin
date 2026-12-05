@@ -4,14 +4,13 @@ import gc
 import time
 from typing import TYPE_CHECKING
 
-from one_dragon.base.config.notify_config import NotifyDetailMode
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 from zzz_od.application.zzz_application import ZApplication
 
-from . import const, screenshot, stats, usage
+from . import const, notify, screenshot, stats, usage
 from .defs import KEYCARD_TOPUP
 from .operation.buy_keycard import BagelBuyKeycard, plan_keycard_orders
 from .operation.check_keycard import BagelCheckKeycard, KeycardStock
@@ -50,6 +49,7 @@ from .vision.map_locator import MapLocator, load_map_locators
 from .vision.slots import safe_occupied_indices
 
 if TYPE_CHECKING:
+    from cv2.typing import MatLike
     from one_dragon.base.operation.operation_base import OperationResult
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
@@ -167,6 +167,8 @@ class BagelApp(ZApplication):
         self._round_safe_capacity: int | None = None
         self._round_failure: tuple[str, str] | None = None
         """失败局的（失败状态, 原因原文）。"""
+        self._round_settle_screenshot: MatLike | None = None
+        """本局结算时入仓前的整屏截图，每局通知附带；没结算到入仓时为 None。"""
         self._warehouse_capacity: tuple[int, int] | None = None
         """开房卡模式：最近一次核对库存读到的仓库 (占用, 容量)，读不到为 None；自动买卡按它定张数。"""
 
@@ -235,20 +237,29 @@ class BagelApp(ZApplication):
         except Exception:
             log.error('推送贝果收益摘要失败', exc_info=True)
 
-    def _record_route(self, finished: BagelRound | None) -> None:
+    def _close_round(self) -> None:
+        """收尾当前局：输出本局统计，写路线数据记录，再按通知设置发每局通知。"""
+        finished = self._stats.finish_round()
+        record = self._record_route(finished)
+        self._notify_round(finished, record)
+
+    def _record_route(self, finished: BagelRound | None) -> BagelRouteRecord | None:
         """把收尾的这一局写入路线数据记录；未完成的局不写。只写记录，出错不影响流程。
 
         Args:
             finished: ``BagelRunStats.finish_round`` 返回的这一局。
+
+        Returns:
+            写入的记录；未完成的局或生成记录出错时为 None。
         """
         if finished is None or finished.outcome == stats.OUTCOME_UNFINISHED:
-            return
+            return None
         try:
             route = self._round_route
             failed = finished.outcome == stats.OUTCOME_FAILED
             failure = self._round_failure if failed else None
             stop = self._round_stop if failed else None
-            self._route_recorder.append(BagelRouteRecord(
+            record = BagelRouteRecord(
                 ended_at=now_iso(),
                 instance=self.ctx.current_instance_idx,
                 plugin_version=route_stats.plugin_version(),
@@ -274,10 +285,46 @@ class BagelApp(ZApplication):
                 fail_kind=stop[1] if stop is not None else None,
                 red=stats.red_counts(finished.items),
                 containers=self._round_containers,
-            ))
+            )
+            self._route_recorder.append(record)
             self._route_rounds += 1
+            return record
         except Exception:
             log.error('记录贝果路线数据失败', exc_info=True)
+            return None
+
+    def _notify_round(self, finished: BagelRound | None, record: BagelRouteRecord | None) -> None:
+        """按一条龙「通知设置」里贝果的「节点」发每局通知，附入仓前的结算仓库截图；出错只记日志。
+
+        只发成功局和失败局；用户手动停止、通知总开关关闭或应用不需要通知时不发。
+        """
+        if finished is None or not notify.is_notified_outcome(finished.outcome):
+            return
+        try:
+            if self.ctx.run_context.is_context_stop:
+                return
+            if not self.ctx.notify_config.enable_notify or not self.ctx.run_context.is_app_need_notify(self.app_id):
+                return
+            pooled, send_now = notify.round_plan(
+                self.ctx.notify_config.get_app_detail_mode(self.app_id),
+                finished.outcome == stats.OUTCOME_FAILED,
+                self.ctx.notify_config.merge_error_immediate_notify,
+            )
+            if not pooled and not send_now:
+                return
+            content = notify.round_text(
+                finished, record,
+                self._round_spawn.name if self._round_spawn is not None else None,
+                self._stats.progress_lines(),
+                self.consecutive_failures, self.config.max_consecutive_failures,
+            )
+            image = self._round_settle_screenshot
+            if pooled:
+                self.ctx.run_context.notify_pool.add(content=content, image=image)
+            if send_now:
+                self.ctx.push_service.push_async(title=self.ctx.notify_config.title, content=content, image=image)
+        except Exception:
+            log.error('发送贝果每局通知失败', exc_info=True)
 
     def _report_routes(self) -> None:
         """任务结束输出路线数据汇总表；本次任务没写入记录时不输出，重复调用只输出一次。"""
@@ -301,20 +348,21 @@ class BagelApp(ZApplication):
                      self._room_swipes.get(room_id, 0), self._room_successes.get(room_id, 0))
 
     def _push_summary(self, result: OperationResult) -> None:
-        """任务结束推送收益摘要，按本应用的节点通知设置发送；用户手动停止不推送。
+        """任务结束推送收益摘要，按本应用的「应用」通知设置发送；用户手动停止不推送。
 
-        正常结束和异常停止都可能发生在任一节点，不能只靠单个节点的 ``@node_notify``，
-        所以在这里按节点通知的同一套规则发送：关闭不发，仅失败时只在异常停止时发，
-        合并时放进通知池，由框架在应用结束时一起发出。
+        摘要是应用结束时的通知，所以归「应用」下拉框管：关闭不发；「节点」为合并时放进通知池，
+        由框架在应用结束时和结束通知一起发出，否则立即发。正常结束和异常停止都可能发生在任一节点，
+        所以在 ``after_operation_done`` 里统一发送。
         """
         if self.ctx.run_context.is_context_stop:
             return
         if not self.ctx.notify_config.enable_notify or not self.ctx.run_context.is_app_need_notify(self.app_id):
             return
-        mode = self.ctx.notify_config.get_app_detail_mode(self.app_id)
-        if mode == NotifyDetailMode.OFF.value.value:
-            return
-        if mode == NotifyDetailMode.ERROR_ONLY.value.value and result.success:
+        plan = notify.summary_plan(
+            self.ctx.notify_config.get_app_lifecycle_mode(self.app_id),
+            self.ctx.notify_config.get_app_detail_mode(self.app_id),
+        )
+        if plan == notify.SUMMARY_OFF:
             return
         # 失败原因常带「；」后的细节，推送只取第一段。
         stop_reason = None if result.success else str(result.status).split('；')[0]
@@ -323,7 +371,7 @@ class BagelApp(ZApplication):
             return
         title = f'{gt("任务")}「{gt(const.APP_NAME)}」{gt("收益统计")}'
         content = f'{title}\n{summary}'
-        if mode == NotifyDetailMode.MERGE.value.value:
+        if plan == notify.SUMMARY_POOL:
             self.ctx.run_context.notify_pool.add(content=content)
         else:
             self.ctx.push_service.push_async(title=self.ctx.notify_config.title, content=content)
@@ -396,6 +444,7 @@ class BagelApp(ZApplication):
         self._round_containers = []
         self._round_safe_capacity = None
         self._round_failure = None
+        self._round_settle_screenshot = None
 
     def _failure_progress(self) -> str:
         """连续失败进度的日志文本。"""
@@ -772,7 +821,7 @@ class BagelApp(ZApplication):
     def return_entry(self) -> OperationRoundResult:
         """返回主页面后开下一局；大世界落点由入场操作重建入口。"""
         result = BagelReturn(self.ctx).execute()
-        self._record_route(self._stats.finish_round())
+        self._close_round()
         return (
             self._finish_failed_round(result, '返回入口') if self.failure_retry_pending
             else self.round_by_op_result(result)
@@ -871,7 +920,7 @@ class BagelApp(ZApplication):
         if not stored.success:
             return self.round_fail(f'{self.STATUS_KEYCARD_MISSING}；入仓失败：{stored.status}', data=stored.data)
         returned = BagelReturn(self.ctx).execute()
-        self._record_route(self._stats.finish_round())
+        self._close_round()
         if not returned.success:
             return self.round_fail(
                 f'{self.STATUS_KEYCARD_MISSING}（{detail}），已退出并把安全箱入仓；返回入口失败：{returned.status}',
@@ -952,11 +1001,14 @@ class BagelApp(ZApplication):
         log.info('贝果出售计划：自动清理=%s，累计入仓=%s/%s，本局非空入仓后到期=%s，正常结束补卖=%s',
                  self.config.auto_clean_warehouse, self.rounds_since_sell,
                  self.config.sell_interval, due, finishing)
-        result = BagelSettleWarehouse(
+        op = BagelSettleWarehouse(
             self.ctx, self.config.auto_clean_warehouse,
             filter_groups=self.config.clean_filter_groups(),
             sell_due=due or finishing,
-        ).execute()
+        )
+        result = op.execute()
+        if op.pre_deposit_screenshot is not None:
+            self._round_settle_screenshot = op.pre_deposit_screenshot
         if result.success:
             if isinstance(result.data, dict) and result.data.get('sale_completed'):
                 self.rounds_since_sell = 0
@@ -970,7 +1022,7 @@ class BagelApp(ZApplication):
     def return_after_success(self) -> OperationRoundResult:
         """最后一局也返回，并记录实际到达的页面。"""
         result = BagelReturn(self.ctx).execute()
-        self._record_route(self._stats.finish_round())
+        self._close_round()
         self.last_return_status = result.status if result.success else None
         return self.round_by_op_result(result)
 
@@ -1078,7 +1130,7 @@ class BagelApp(ZApplication):
                     # 与成功局一致：先从结算仓库返回入口，买卡从主页面或大世界出发。
                     # 返回入口会处理撤离奖励提示和落点等待，买卡操作不处理这些。
                     returned = BagelReturn(self.ctx).execute()
-                    self._record_route(self._stats.finish_round())
+                    self._close_round()
                     if not returned.success:
                         return self._finish_failed_round(returned, '返回入口')
                     return self.round_success(self.STATUS_BUY_CARDS)

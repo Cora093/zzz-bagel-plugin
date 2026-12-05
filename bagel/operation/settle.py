@@ -15,6 +15,7 @@ from .operation import BagelOperation
 from .store_carried import BagelStoreCarried
 
 if TYPE_CHECKING:
+    from cv2.typing import MatLike
     from one_dragon.base.operation.operation_base import OperationResult
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
@@ -43,6 +44,8 @@ class BagelSettleWarehouse(BagelOperation):
         self.retry_deposit: bool = False
         self.sale_coins: int | None = None
         """本次各步出售获得的齿轮硬币合计；任一步读不到即为 None，只用于统计日志。"""
+        self.pre_deposit_screenshot: MatLike | None = None
+        """首次入仓点放入仓库前的结算仓库整屏截图，只用于每局通知；启动转存不记。"""
 
     def handle_init(self) -> None:
         """同一操作再次运行也不能沿用上次出售结果。"""
@@ -51,6 +54,7 @@ class BagelSettleWarehouse(BagelOperation):
         self.sale_completed = False
         self.retry_deposit = False
         self.sale_coins = None
+        self.pre_deposit_screenshot = None
 
     def _deposit(self, retry: bool = False) -> OperationResult:
         """启动核对全部携带物，正常结算核对安全箱；共用出售和重试次数限制。"""
@@ -59,7 +63,11 @@ class BagelSettleWarehouse(BagelOperation):
             if result.success and result.status != BagelDeposit.STATUS_FULL:
                 result.status = BagelDeposit.STATUS_DONE if result.data.get('moved', 0) else BagelDeposit.STATUS_EMPTY
             return result
-        return BagelDeposit(self.ctx, return_on_remaining=True, click_when_empty=retry).execute()
+        op = BagelDeposit(self.ctx, return_on_remaining=True, click_when_empty=retry)
+        result = op.execute()
+        if self.pre_deposit_screenshot is None:
+            self.pre_deposit_screenshot = op.ready_screenshot
+        return result
 
     def _warehouse_ready(self) -> bool:
         """启动可在备战仓库；正式结算必须在退出后的仓库。"""
