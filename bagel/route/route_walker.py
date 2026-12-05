@@ -1156,10 +1156,18 @@ class BagelRouteWalker(BagelOperation):
 
         点上没有楼层文字（`elevator_option` 为空）的电梯没有第 2、3 段，
         进门后直接进出梯段。
+
+        各段不设超时，所以每轮先查 DEFEAT：电梯里小地图读不到，导航的阵亡检查
+        走不到这里；不查的话，阵亡后画面已到结算，出梯段仍会一直按住方向等小地图。
         """
         point = self._current_point()
         if point is None:
             return self.round_success('路线走完')
+        if self.is_bagel_result():
+            self._release_forward()
+            self.elevator_phase = None
+            self._reset_elevator_enter()
+            return self.round_fail(self.STATUS_DEFEATED)
         if self.elevator_phase is None:
             # 首次进入本节点必须从「进门」阶段开始。之前漏了这一步，
             # phase 一直是 None，直接落到出梯阶段，「朝电梯走」整个没执行过。

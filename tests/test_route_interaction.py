@@ -84,7 +84,7 @@ def scene(monkeypatch: pytest.MonkeyPatch) -> Scene:
     walker.last_screenshot = np.zeros((1, 1, 3), np.uint8)
     monkeypatch.setattr(route_walker, 'time', result)
     monkeypatch.setattr(container, 'time', result)
-    monkeypatch.setattr(walker, '_has', lambda area: area in result.panels)
+    monkeypatch.setattr(walker, '_has', lambda area, *_: area in result.panels)
     return result
 
 
@@ -1022,6 +1022,28 @@ def test_elevator_exit_needs_minimap_on_next_layer_for_two_frames(
     assert statuses[:5] == ['出电梯 0.0s'] * 5
     assert statuses[5] == '已离开电梯'
     assert walker.elevator_phase is None
+
+
+@pytest.mark.parametrize('phase', [
+    route_walker.ELEVATOR_PHASE_ENTER,
+    route_walker.ELEVATOR_PHASE_WAIT_OPTION,
+    route_walker.ELEVATOR_PHASE_CLICK_OPTION,
+    route_walker.ELEVATOR_PHASE_EXIT,
+])
+def test_elevator_defeat_ends_route(scene: Scene, phase: str) -> None:
+    """电梯任一阶段出现 DEFEAT 即松键并以阵亡结束，不再等小地图或楼层选项。"""
+    walker = scene.walker
+    elevator = BagelRoutePoint(1077, 532, '测试层', ELEVATOR, elevator_option='负二层')
+    walker.routes = [BagelRoute('test', '测试路线', 'spawn', points=[elevator])]
+    walker.elevator_phase = phase
+    scene.panels.add('失败')
+    result = walker.elevator()
+    assert result.result == OperationRoundResultEnum.FAIL
+    assert result.status == walker.STATUS_DEFEATED
+    assert walker.elevator_phase is None
+    scene.worker.stop_forward.assert_called()
+    scene.worker.hold_forward.assert_not_called()
+    scene.worker.hold_backward.assert_not_called()
 
 
 def _elevator_scene(scene: Scene, monkeypatch: pytest.MonkeyPatch, position: list) -> BagelRoutePoint:
