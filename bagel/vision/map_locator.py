@@ -50,6 +50,13 @@ LONG_MISS_SECONDS = 1.0
 MIN_WINDOW_ENERGY = 1e-4
 """底图窗口方差下限。零方差窗口会返回有限的 1.0 假高分。"""
 
+WALL_MAX_THICKNESS = 9
+"""黑水墙线候选的粗块判据（像素）：用这个尺寸做开运算，能保留下来的都是粗块，从候选里减掉。
+
+实机墙线 2–3px。小地图背景半透明，镜头对着浅色场景时，大片灰色背景会落进墙线颜色范围。
+取 5 或 7 时，仓储区右上角出生画面的全层分数会降到跨层门槛 0.22 附近；取 9 不影响出生点。
+"""
+
 CENTER_SOLID_MARGIN = 12
 """搜索圆心相对底图不透明区允许的最大外扩像素。
 
@@ -88,12 +95,18 @@ def minimap_texture(rgb: MatLike) -> tuple[MatLike, MatLike]:
 
 
 def _blackwater_texture(rgb: MatLike, valid: MatLike) -> MatLike:
-    """提取黑水小地图的灰色横墙和竖墙，避免把导航黄点、彩色房间和背景当成墙。"""
+    """提取黑水小地图的灰色横墙和竖墙，避免把导航黄点、彩色房间和背景当成墙。
+
+    颜色只能筛出「灰色、中等亮度」的候选；半透明背景透出浅色场景时，整片背景也符合。
+    墙线细、背景成片，所以先减掉开运算后仍保留的粗块（白顶帽），只留细线。
+    """
     low = rgb.min(axis=2).astype(np.float32)
     high = rgb.max(axis=2).astype(np.float32)
     # 实机墙线约为 RGB(103,107,114)。视频压缩会把墙线与背景混合，亮度范围留渐变。
     gray = np.clip(1 - (high - low) / 40, 0, 1)
     walls = gray * np.clip((low - 36) / 48, 0, 1) * np.clip((175 - high) / 50, 0, 1)
+    block = np.ones((WALL_MAX_THICKNESS, WALL_MAX_THICKNESS), np.uint8)
+    walls = cv2.morphologyEx(walls, cv2.MORPH_TOPHAT, block)
     horizontal = cv2.morphologyEx(walls, cv2.MORPH_OPEN, np.ones((1, 9), np.uint8))
     vertical = cv2.morphologyEx(walls, cv2.MORPH_OPEN, np.ones((9, 1), np.uint8))
     valid = valid.copy()  # 只在本函数里挖掉角色箭头，不改调用方的掩码。
