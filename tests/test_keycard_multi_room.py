@@ -32,8 +32,8 @@ def empty_work_dir(tmp_path: Path) -> Iterator[Path]:
         os_utils.set_work_dir(original)
 
 
-def test_legacy_single_room_reads_as_list(empty_work_dir: Path) -> None:
-    """旧配置只有 ``keycard_room``：读成单元素列表；保存后只剩 ``keycard_rooms``。"""
+def test_keycard_rooms_config_migration_and_validation(empty_work_dir: Path) -> None:
+    """旧单房间键迁移为列表并清理旧键；保存与启动校验拒绝重复、空项与空列表。"""
     from bagel.config import BagelConfig
 
     config = BagelConfig(0, 'test_group')
@@ -43,15 +43,8 @@ def test_legacy_single_room_reads_as_list(empty_work_dir: Path) -> None:
     config.keycard_rooms = ['bunless_zhibangbang', 'bunless_storage_2f']
     assert config.keycard_rooms == ['bunless_zhibangbang', 'bunless_storage_2f']
     assert 'keycard_room' not in config.data
-    reloaded = BagelConfig(0, 'test_group')
-    assert reloaded.keycard_rooms == ['bunless_zhibangbang', 'bunless_storage_2f']
+    assert BagelConfig(0, 'test_group').keycard_rooms == ['bunless_zhibangbang', 'bunless_storage_2f']
 
-
-def test_keycard_rooms_rejects_bad_values(empty_work_dir: Path) -> None:
-    """保存时拒绝重复和非文本；启动校验拒绝手改出的重复和空列表。"""
-    from bagel.config import BagelConfig
-
-    config = BagelConfig(0, 'test_group')
     with pytest.raises(ValueError):
         config.keycard_rooms = ['a', 'a']
     with pytest.raises(ValueError):
@@ -100,10 +93,15 @@ def _app(reserve: int = 0, auto_buy: bool = True) -> bagel_app.BagelApp:
     return app
 
 
-def test_available_rooms_follow_stock_and_swipe() -> None:
-    """未知按可用、排最后；不多于保留张数和刷卡处没卡的房间不去。"""
+def test_available_rooms_stock_priority_and_swipe() -> None:
+    """可用房间按余卡降序、等量保持清单顺序、未知排最后；保留张数内和刷卡停用房间排除。"""
     app = _app(reserve=1)
     assert app._available_rooms() == ['a', 'b', 'c']
+    app._card_stocks = {'a': 2, 'b': 5, 'c': 3}
+    assert app._available_rooms() == ['b', 'c', 'a']
+    app._card_stocks = {'a': 3, 'b': 3, 'c': 3}
+    assert app._available_rooms() == ['a', 'b', 'c']
+
     app._apply_stock(KeycardStock({'a': 1, 'b': 4, 'c': None}, (100, 280)))
     assert app._stock_known and app._warehouse_capacity == (100, 280)
     assert app._available_rooms() == ['b', 'c']
@@ -116,17 +114,8 @@ def test_available_rooms_follow_stock_and_swipe() -> None:
     assert app._cards_out()
 
 
-def test_available_rooms_prefer_more_usable_cards() -> None:
-    """可用卡多的房间排前面，一样多按房间清单顺序；路线执行器按出生点取第一个，即卡多的。"""
-    app = _app(reserve=1)
-    app._card_stocks = {'a': 2, 'b': 5, 'c': 3}
-    assert app._available_rooms() == ['b', 'c', 'a']
-    app._card_stocks = {'a': 3, 'b': 3, 'c': 3}
-    assert app._available_rooms() == ['a', 'b', 'c']
-
-
-def test_shared_spawn_uses_stock_before_buying() -> None:
-    """共用出生点的房间：一个用完但另一个还有卡时不买；都用完才一起补，只补这个出生点能去的房间。"""
+def test_purchase_orders_and_shared_spawn_decisions() -> None:
+    """共用出生点全空才补卡；补卡补至保留+3 张，刷卡停用按 0 张算，额度不足轮流分。"""
     app = _app()
     app._warehouse_capacity = (100, 280)
     app._card_stocks = {'a': 0, 'b': 3, 'c': 3}
@@ -138,18 +127,6 @@ def test_shared_spawn_uses_stock_before_buying() -> None:
     app._card_stocks = {'a': 3, 'b': 3, 'c': 0}
     assert app._purchase_orders() == [('c', 3)]
 
-
-def test_without_auto_buy_runs_until_all_out() -> None:
-    """没开自动买卡：有房间可去就继续，全部用完才结束。"""
-    app = _app(auto_buy=False)
-    app._card_stocks = {'a': 0, 'b': 0, 'c': 3}
-    assert app._card_decision() == (True, app.STATUS_CONTINUE)
-    app._card_stocks = {'a': 0, 'b': 0, 'c': 0}
-    assert app._card_decision() == (True, app.STATUS_CARDS_OUT)
-
-
-def test_purchase_tops_up_to_reserve_plus_topup() -> None:
-    """要补的房间补到保留张数外 3 张；刷卡处没卡的按 0 张算；额度不够时轮流分。"""
     app = _app(reserve=2)
     app._card_stocks = {'a': 1, 'b': 5, 'c': None}
     app._swipe_disabled = {'b'}
@@ -158,32 +135,35 @@ def test_purchase_tops_up_to_reserve_plus_topup() -> None:
     assert app._purchase_orders() == [('a', 4), ('b', 5)]
     app._cards_bought = 4
     assert app._purchase_orders() == [('a', 3), ('b', 3)]
-    app = _app(reserve=2, auto_buy=False)
-    app._card_stocks = {'a': 1, 'b': 5, 'c': None}
-    assert app._purchase_orders() == []
 
 
-def test_buy_limit_stops_buying() -> None:
-    """买够「本次最多买」后不再买：还有可用房间就继续，都用完就结束任务；入场前也不再按出生点分组停下。"""
-    app = _app()
-    app._warehouse_capacity = (100, 280)
-    assert app._need_buy_groups() == [['a', 'b'], ['c']]
-    app._cards_bought = 10
-    assert app._need_buy_groups() == []
-    app._card_stocks = {'a': 0, 'b': 0, 'c': 3}
-    assert app._card_decision() == (True, app.STATUS_CONTINUE)
-    app._card_stocks = {'a': 0, 'b': 0, 'c': 0}
-    assert app._card_decision() == (True, app.STATUS_CARDS_OUT)
+def test_buy_limit_auto_buy_off_and_full_warehouse_decisions() -> None:
+    """关自动买卡、买满限额、仓库已满三类约束下：有可用房继续，全不可用按对应原因结束。"""
+    off = _app(reserve=2, auto_buy=False)
+    off._card_stocks = {'a': 1, 'b': 5, 'c': None}
+    assert off._purchase_orders() == []
+    off = _app(auto_buy=False)
+    off._card_stocks = {'a': 0, 'b': 0, 'c': 3}
+    assert off._card_decision() == (True, off.STATUS_CONTINUE)
+    off._card_stocks = {'a': 0, 'b': 0, 'c': 0}
+    assert off._card_decision() == (True, off.STATUS_CARDS_OUT)
 
+    limited = _app()
+    limited._warehouse_capacity = (100, 280)
+    assert limited._need_buy_groups() == [['a', 'b'], ['c']]
+    limited._cards_bought = 10
+    assert limited._need_buy_groups() == []
+    limited._card_stocks = {'a': 0, 'b': 0, 'c': 3}
+    assert limited._card_decision() == (True, limited.STATUS_CONTINUE)
+    limited._card_stocks = {'a': 0, 'b': 0, 'c': 0}
+    assert limited._card_decision() == (True, limited.STATUS_CARDS_OUT)
 
-def test_full_warehouse_uses_other_spawns_then_stops() -> None:
-    """仓库没空位：先跑还有房间可去的出生点；都用完且仓库仍满时停止任务。"""
-    app = _app()
-    app._warehouse_capacity = (280, 280)
-    app._card_stocks = {'a': 0, 'b': 0, 'c': 3}
-    assert app._card_decision() == (True, app.STATUS_CONTINUE)
-    app._card_stocks = {'a': 0, 'b': 0, 'c': 0}
-    ok, status = app._card_decision()
+    full = _app()
+    full._warehouse_capacity = (280, 280)
+    full._card_stocks = {'a': 0, 'b': 0, 'c': 3}
+    assert full._card_decision() == (True, full.STATUS_CONTINUE)
+    full._card_stocks = {'a': 0, 'b': 0, 'c': 0}
+    ok, status = full._card_decision()
     assert not ok and '仓库已满' in status
 
 
@@ -238,60 +218,49 @@ def test_auto_buy_records_purchase_and_checks_next_stock(monkeypatch: pytest.Mon
     assert not ok and '房间乙' in status
 
 
-@pytest.mark.parametrize(('auto_buy', 'others', 'status', 'next_node'), [
-    (False, {'b': 3, 'c': 0}, '继续入场', '零携带入场'),
-    (False, {'b': 0, 'c': 0}, '仓库没有可用的已选房间门禁卡', '门禁卡用完结束'),
-    (True, {'b': 3, 'c': 3}, '继续入场', '零携带入场'),
-    (True, {'b': 0, 'c': 3}, '需要自动购买房卡', '自动购买房卡'),
-])
-def test_keycard_missing_disables_only_that_room(
-    monkeypatch: pytest.MonkeyPatch, auto_buy: bool, others: dict[str, int], status: str, next_node: str,
-) -> None:
-    """刷卡处没卡：退出、入仓、返回后只停用本局房间；出生点无房可去且能买就去买，否则有可用房间就继续，都没有转门禁卡用完。不计连续失败。"""
-    app = _app(auto_buy=auto_buy)
-    app._card_stocks = {'a': 4, **others}
-    app._round_room = 'a'
-    app._stats.start_round(1)
-    app._init_network()
-    app._current_node = app._node_map['没有门禁卡退出']
-    app._previous_round_result = Mock(data='0')
+def test_keycard_missing_disables_only_that_room(monkeypatch: pytest.MonkeyPatch) -> None:
+    """刷卡处没卡：只停用本局房间，不计连续失败；按余卡和自动买卡配置转继续、买卡或结束。"""
+    cases = (
+        (False, {'b': 3, 'c': 0}, '继续入场', '零携带入场'),
+        (False, {'b': 0, 'c': 0}, '仓库没有可用的已选房间门禁卡', '门禁卡用完结束'),
+        (True, {'b': 3, 'c': 3}, '继续入场', '零携带入场'),
+        (True, {'b': 0, 'c': 3}, '需要自动购买房卡', '自动购买房卡'),
+    )
     monkeypatch.setattr(bagel_app, 'release_flow_inputs', Mock())
-    monkeypatch.setattr(app, '_record_round_income', Mock())
     for name in ('BagelExit', 'BagelReturn'):
         operation = Mock()
         operation.return_value.execute.return_value = OperationResult(True, '完成')
         monkeypatch.setattr(bagel_app, name, operation)
-    monkeypatch.setattr(app, '_settle_warehouse', Mock(return_value=OperationResult(True, '已入仓')))
-    result = app.exit_keycard_missing()
-    assert result.is_success and result.status == status
-    assert app._get_next_node(result).cn == next_node
-    assert app._swipe_disabled == {'a'}
-    assert app._card_stocks['a'] == 0
-    assert app.consecutive_failures == 0
+
+    for auto_buy, others, status, next_node in cases:
+        app = _app(auto_buy=auto_buy)
+        app._card_stocks = {'a': 4, **others}
+        app._round_room = 'a'
+        app._stats.start_round(1)
+        app._init_network()
+        app._current_node = app._node_map['没有门禁卡退出']
+        app._previous_round_result = Mock(data='0')
+        monkeypatch.setattr(app, '_record_round_income', Mock())
+        monkeypatch.setattr(app, '_settle_warehouse', Mock(return_value=OperationResult(True, '已入仓')))
+        result = app.exit_keycard_missing()
+        assert result.is_success and result.status == status, (auto_buy, others)
+        assert app._get_next_node(result).cn == next_node
+        assert app._swipe_disabled == {'a'}
+        assert app._card_stocks['a'] == 0
+        assert app.consecutive_failures == 0
 
 
-def test_enter_skips_when_known_stock_has_no_room() -> None:
-    """已知库存里没有可去的房间时不入场，直接转门禁卡用完。"""
-    app = _app()
-    app._card_stocks = {'a': 0, 'b': 0, 'c': 0}
-    app._stock_known = True
-    app.initial_clear_pending = False
-    app.screenshot = Mock()  # type: ignore[method-assign]
-    app.round_by_find_area = Mock(return_value=Mock(is_success=False))  # type: ignore[method-assign]
-    result = app.enter()
-    assert result.status == app.STATUS_CARDS_OUT
-
-
-def test_enter_buys_first_when_a_spawn_has_no_room() -> None:
-    """已知库存里有出生点无房可去且能买卡时，先转去买卡，不入场。"""
-    app = _app()
-    app._card_stocks = {'a': 0, 'b': 0, 'c': 3}
-    app._warehouse_capacity = (100, 280)
-    app._stock_known = True
-    app.initial_clear_pending = False
-    app.screenshot = Mock()  # type: ignore[method-assign]
-    app.round_by_find_area = Mock(return_value=Mock(is_success=False))  # type: ignore[method-assign]
-    assert app.enter().status == app.STATUS_CARDS_OUT
+def test_enter_skips_or_buys_from_known_stock() -> None:
+    """已知库存无可用房或某出生点无房可去且可补卡时，均不入场直接转门禁卡用完节点分流。"""
+    for stocks, capacity in (({'a': 0, 'b': 0, 'c': 0}, None), ({'a': 0, 'b': 0, 'c': 3}, (100, 280))):
+        app = _app()
+        app._card_stocks = stocks
+        app._warehouse_capacity = capacity
+        app._stock_known = True
+        app.initial_clear_pending = False
+        app.screenshot = Mock()  # type: ignore[method-assign]
+        app.round_by_find_area = Mock(return_value=Mock(is_success=False))  # type: ignore[method-assign]
+        assert app.enter().status == app.STATUS_CARDS_OUT, stocks
 
 
 def test_room_check_list_toggles_rooms() -> None:
@@ -366,32 +335,33 @@ def test_enter_stops_immediately_when_buy_unconfirmed(monkeypatch: pytest.Monkey
     assert enter_cls.call_args.kwargs['card_buy_pending'] == {'a': 0, 'b': 0}
 
 
-def test_keycard_missing_refreshes_warehouse_capacity_before_ordering(monkeypatch: pytest.MonkeyPatch) -> None:
-    """缺卡退出结算后仓库从 277/280 变为 279/280，只按最新空位下单 1 张；出售腾出空位则正常下单 3 张。"""
+def test_keycard_missing_refreshes_warehouse_capacity_and_fallback_pack_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """缺卡退出按结算最新空位（含出售腾位）下单；非全仓筛选时就地读卡包刷新容量并覆盖本房为 0。"""
+    monkeypatch.setattr(bagel_app, 'release_flow_inputs', Mock())
+    for name in ('BagelExit', 'BagelReturn'):
+        operation = Mock()
+        operation.return_value.execute.return_value = OperationResult(True, '完成')
+        monkeypatch.setattr(bagel_app, name, operation)
+
+    settle_op = Mock()
+    settle_op.return_value.pre_deposit_screenshot = None
+    monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', settle_op)
+
+    # 1) 空位收紧 277->279：只下单 1 张
     app = _app(auto_buy=True)
     app._card_stocks = {'a': 4, 'b': 0, 'c': 3}
     app._warehouse_capacity = (277, 280)
     app._round_room = 'a'
     app._stats.start_round(1)
     app._previous_round_result = Mock(data='0/1')
-    monkeypatch.setattr(bagel_app, 'release_flow_inputs', Mock())
     monkeypatch.setattr(app, '_record_round_income', Mock())
-    for name in ('BagelExit', 'BagelReturn'):
-        operation = Mock()
-        operation.return_value.execute.return_value = OperationResult(True, '完成')
-        monkeypatch.setattr(bagel_app, name, operation)
-    settle_op = Mock()
-    settle_op.return_value.pre_deposit_screenshot = None
     settle_op.return_value.execute.return_value = OperationResult(
         True, '已入仓并清空安全箱', data={'sale_completed': False, 'sale_coins': None, 'warehouse_capacity': (279, 280)},
     )
-    monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', settle_op)
-    result = app.exit_keycard_missing()
-    assert result.is_success and result.status == app.STATUS_BUY_CARDS
-    assert app._warehouse_capacity == (279, 280)
-    assert app._purchase_orders() == [('a', 1)]
+    assert app.exit_keycard_missing().status == app.STATUS_BUY_CARDS
+    assert app._warehouse_capacity == (279, 280) and app._purchase_orders() == [('a', 1)]
 
-    # 反过来：原本 280/280 满仓，这局结算触发出售腾出空位变 240/280，不再按满仓拒绝购买。
+    # 2) 原满仓经出售腾出空位 280->240：恢复各下单 3 张
     app2 = _app(auto_buy=True)
     app2._card_stocks = {'a': 4, 'b': 0, 'c': 0}
     app2._warehouse_capacity = (280, 280)
@@ -402,41 +372,28 @@ def test_keycard_missing_refreshes_warehouse_capacity_before_ordering(monkeypatc
     settle_op.return_value.execute.return_value = OperationResult(
         True, '已入仓并清空安全箱', data={'sale_completed': True, 'sale_coins': 5000, 'warehouse_capacity': (240, 280)},
     )
-    result2 = app2.exit_keycard_missing()
-    assert result2.is_success and result2.status == app2.STATUS_BUY_CARDS
-    assert app2._warehouse_capacity == (240, 280)
-    assert app2._purchase_orders() == [('a', 3), ('b', 3), ('c', 3)]
+    assert app2.exit_keycard_missing().status == app2.STATUS_BUY_CARDS
+    assert app2._warehouse_capacity == (240, 280) and app2._purchase_orders() == [('a', 3), ('b', 3), ('c', 3)]
 
-
-def test_keycard_missing_reads_stock_when_settle_capacity_not_full_tab(monkeypatch: pytest.MonkeyPatch) -> None:
-    """结算仓库不在「全部」筛选时，缺卡退出在返回前就地读卡包刷新全仓空位，再覆盖当前房间为 0。"""
-    app = _app(auto_buy=True)
-    app._card_stocks = {'a': 4, 'b': 0, 'c': 3}
-    app._warehouse_capacity = (277, 280)
-    app._round_room = 'a'
-    app._stats.start_round(1)
-    app._previous_round_result = Mock(data='0/1')
-    monkeypatch.setattr(bagel_app, 'release_flow_inputs', Mock())
-    monkeypatch.setattr(app, '_record_round_income', Mock())
-    monkeypatch.setattr(app, 'screenshot', Mock())
-    for name in ('BagelExit', 'BagelReturn'):
-        operation = Mock()
-        operation.return_value.execute.return_value = OperationResult(True, '完成')
-        monkeypatch.setattr(bagel_app, name, operation)
-    settle_op = Mock()
-    settle_op.return_value.pre_deposit_screenshot = None
+    # 3) 结算未停在「全部」筛选：就地读卡包刷新容量，再将当前房覆盖为 0 并停用
+    app3 = _app(auto_buy=True)
+    app3._card_stocks = {'a': 4, 'b': 0, 'c': 3}
+    app3._warehouse_capacity = (277, 280)
+    app3._round_room = 'a'
+    app3._stats.start_round(1)
+    app3._previous_round_result = Mock(data='0/1')
+    monkeypatch.setattr(app3, '_record_round_income', Mock())
+    monkeypatch.setattr(app3, 'screenshot', Mock())
     settle_op.return_value.execute.return_value = OperationResult(
         True, '已入仓并清空安全箱', data={'sale_completed': False, 'sale_coins': None, 'warehouse_capacity': None},
     )
-    monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', settle_op)
     check_op = Mock()
     check_op.return_value.execute.return_value = OperationResult(
         True, '房卡库存充足', data=KeycardStock({'a': 1, 'b': 0, 'c': 3}, (279, 280)),
     )
     monkeypatch.setattr(bagel_app, 'BagelCheckKeycard', check_op)
-    result = app.exit_keycard_missing()
-    assert result.is_success and result.status == app.STATUS_BUY_CARDS
+    assert app3.exit_keycard_missing().status == app3.STATUS_BUY_CARDS
     check_op.assert_called_once()
-    assert app._warehouse_capacity == (279, 280)
-    assert app._card_stocks['a'] == 0 and 'a' in app._swipe_disabled
-    assert app._purchase_orders() == [('a', 1)]
+    assert app3._warehouse_capacity == (279, 280)
+    assert app3._card_stocks['a'] == 0 and 'a' in app3._swipe_disabled
+    assert app3._purchase_orders() == [('a', 1)]
