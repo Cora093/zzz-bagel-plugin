@@ -1013,3 +1013,42 @@ def test_route_end_prompt_lost_keeps_old_timeout(scene: Scene) -> None:
     for stamp in (100, 101, 102):
         scene.show(stamp, None)
         assert walker.interact_nearby().status == '等待选中行稳定'
+
+
+TOPS_LAYER = '黑水基地/Layer01_2'
+NORTH_LAYER = '黑水基地/Layer01_1'
+
+
+@pytest.mark.parametrize(('layer', 'position', 'passed'), [
+    (NORTH_LAYER, (338.0, 232.0), True),
+    (TOPS_LAYER, (338.0, 366.0), False),
+    (NORTH_LAYER, (338.0, 330.0), False),
+], ids=['换到下一层', '仍在本层', '换层但离本点更近'])
+def test_beacon_passed_when_located_on_next_layer(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+    layer: str, position: tuple[float, float], passed: bool,
+) -> None:
+    """黑水 TOPS 北口：差 0.2px 没到点就换层时，按已经过推进，不转身走回上一层。"""
+    walker = scene.walker
+    walker.routes = [BagelRoute('test', '测试路线', 'spawn', points=[
+        BagelRoutePoint(339, 363, TOPS_LAYER, BEACON),
+        BagelRoutePoint(339, 224, NORTH_LAYER, BEACON),
+        BagelRoutePoint(339, 198, NORTH_LAYER, BEACON),
+    ])]
+    walker._enter_point(0, 0)
+
+    def locate() -> tuple[float, float]:
+        walker.position_layer = layer
+        return position
+
+    monkeypatch.setattr(walker, 'locate', locate)
+    monkeypatch.setattr(walker, '_check_hud', Mock(return_value=None))
+    monkeypatch.setattr(walker, '_pickup_fast_round', Mock(return_value=None))
+    monkeypatch.setattr(walker, '_recover_pickup_panel', Mock(return_value=None))
+    monkeypatch.setattr(walker, '_cruise', Mock(return_value=Mock(status='巡航')))
+    monkeypatch.setattr(walker, '_slow_step', Mock(return_value=Mock(status='慢步')))
+    monkeypatch.setattr(walker, '_try_pickup', Mock())
+    scene.show(100, None)
+    status = walker._move_toward().status
+    assert (status == '已到点') is passed
+    assert walker.cursor == (1 if passed else 0)

@@ -690,6 +690,8 @@ class BagelRouteWalker(BagelOperation):
         self.card_swiped: bool = False
         """本局是否已经刷开房卡门；刷开后门禁卡已用掉，结算时据此决定卡的去留。"""
         self.position: tuple[float, float] | None = None
+        self.position_layer: str | None = None
+        """最近一次定位命中的完整分层名；未定位时为 None。"""
         self.last_map_id: str | None = None
         self.locate_misses: int = 0
         self.locate_miss_since: float | None = None
@@ -906,6 +908,7 @@ class BagelRouteWalker(BagelOperation):
             return None
         locator, _score, center = result
         self.last_map_id = locator.map_id
+        self.position_layer = locator.name
         self.position = (float(center[0]), float(center[1]))
         return self.position
 
@@ -942,6 +945,7 @@ class BagelRouteWalker(BagelOperation):
             return None
         locator, _score, center = result
         self.last_map_id = locator.map_id
+        self.position_layer = locator.name
         self.position = (float(center[0]), float(center[1]))
         return self.position
 
@@ -2238,6 +2242,9 @@ class BagelRouteWalker(BagelOperation):
         self.locate_miss_since = None
         self.last_position = position
         distance = hypot(point.x - position[0], point.y - position[1])
+        passed = self._pass_on_layer_change(point, position, distance)
+        if passed is not None:
+            return passed
         if (
             point.kind == 'electronic_safe'
             and map_id_of(point.layer) == MAP_JANUS
@@ -2296,6 +2303,43 @@ class BagelRouteWalker(BagelOperation):
             return self._short_step()
         self.small_step_since = None
         return self._slow_step(point, position, short_press=self.electronic_small_steps)
+
+    def _pass_on_layer_change(
+        self, point: BagelRoutePoint, position: tuple[float, float], distance: float,
+    ) -> OperationRoundResult | None:
+        """途径点还没判到点，定位已换到下一点所在的层时，把本点当作已经过。
+
+        不经电梯的换层处（如黑水 TOPS 出生区北口）角色一跨过去就换层，换层前常差零点几像素
+        没到 3px 判据。不推进的话，执行器会转身走回上一层的点，再次丢定位后可能锁错位置。
+        只在本点是途径点、定位层与本点不同、与下一点相同，且离下一点比离本点近时推进。
+
+        Args:
+            point: 当前游标处的点。
+            position: 本轮定位的全局坐标。
+            distance: 到本点的距离。
+
+        Returns:
+            推进时返回「已到点」，否则返回 None。
+        """
+        layer = self.position_layer
+        if point.kind != BEACON or layer is None or layer == point.layer:
+            return None
+        points = self.routes[self.route_index].points
+        if self.cursor + 1 >= len(points):
+            return None
+        following = points[self.cursor + 1]
+        if following.layer != layer:
+            return None
+        following_distance = hypot(following.x - position[0], following.y - position[1])
+        if following_distance >= distance:
+            return None
+        self._release_forward()
+        log.info(
+            '贝果到点：第 %s 点未到 %.0fpx 判据，定位已换到下一点所在层 %s（离本点 %.1fpx，离下一点 %.1fpx，位置 %s），按已经过推进',
+            self.cursor + 1, ARRIVE_RADIUS, layer, distance, following_distance, position,
+        )
+        self._enter_point(self.route_index, self.cursor + 1)
+        return self.round_success('已到点')
 
     def _pickup_fast_round(self, point: BagelRoutePoint) -> OperationRoundResult | None:
         """拾取物在选中行时只走快轮：截图、找高亮、读选中行、判稳后点按 F。
