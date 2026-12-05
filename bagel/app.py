@@ -33,6 +33,7 @@ from .route import route_stats
 from .route.input_worker import TurnRatioMemory
 from .route.route_model import now_iso
 from .route.route_stats import (
+    FAIL_REASON_MAX,
     BagelRouteRecord,
     BagelRouteRecorder,
 )
@@ -43,7 +44,7 @@ from .route.route_store import (
 )
 from .route.route_walker import BagelRouteWalker
 from .screens import ensure_screens
-from .stats import BagelRunStats, BagelSafeLedger
+from .stats import BagelContainerStat, BagelRunStats, BagelSafeLedger
 from .vision import screen
 from .vision.map_locator import MapLocator, load_map_locators
 from .vision.slots import safe_occupied_indices
@@ -158,6 +159,14 @@ class BagelApp(ZApplication):
         """本局为拾取点按 F 的次数（含地面拾取与容器全部拾取）。"""
         self._round_needs_organize: bool = False
         """本局是否存在尚未整理进安全箱的新拾取；为 False 时退出前不打开背包。"""
+        self._round_route_seconds: float | None = None
+        """本局路线执行器的用时，已扣除暂停；没进到执行器时为 None。以下几项只用于路线数据记录。"""
+        self._round_stop: tuple[int, str | None] | None = None
+        """执行器停下时的（点序号, 点类型）；没执行路线时为 None，路线走完时类型为 None。"""
+        self._round_containers: list[BagelContainerStat] = []
+        self._round_safe_capacity: int | None = None
+        self._round_failure: tuple[str, str] | None = None
+        """失败局的（失败状态, 原因原文）。"""
         self._warehouse_capacity: tuple[int, int] | None = None
         """开房卡模式：最近一次核对库存读到的仓库 (占用, 容量)，读不到为 None；自动买卡按它定张数。"""
 
@@ -236,19 +245,35 @@ class BagelApp(ZApplication):
             return
         try:
             route = self._round_route
+            failed = finished.outcome == stats.OUTCOME_FAILED
+            failure = self._round_failure if failed else None
+            stop = self._round_stop if failed else None
             self._route_recorder.append(BagelRouteRecord(
                 ended_at=now_iso(),
                 instance=self.ctx.current_instance_idx,
+                plugin_version=route_stats.plugin_version(),
+                mode=self.config.mode,
+                difficulty=self.config.run_difficulty,
                 map_id=self._round_map_id,
                 spawn_id=self._round_spawn.spawn_id if self._round_spawn is not None else None,
                 route_source=route.source if route is not None else None,
                 route_id=route.route_id if route is not None else None,
                 route_name=route.name if route is not None else None,
                 route_version=route_stats.route_version(route) if route is not None else None,
+                room_id=self._round_room,
+                card_used=self._round_room is not None and self._round_card_swiped,
                 outcome=finished.outcome,
                 seconds=round(finished.seconds, 1),
+                route_seconds=self._round_route_seconds,
                 income=finished.income,
+                sold=finished.sold,
+                safe_capacity=self._round_safe_capacity,
+                fail_status=failure[0] if failure is not None else None,
+                fail_reason=failure[1] if failure is not None else None,
+                fail_point=stop[0] if stop is not None else None,
+                fail_kind=stop[1] if stop is not None else None,
                 red=stats.red_counts(finished.items),
+                containers=self._round_containers,
             ))
             self._route_rounds += 1
         except Exception:
@@ -366,6 +391,11 @@ class BagelApp(ZApplication):
         self._round_card_swiped = False
         self._round_pickup_presses = 0
         self._round_needs_organize = False
+        self._round_route_seconds = None
+        self._round_stop = None
+        self._round_containers = []
+        self._round_safe_capacity = None
+        self._round_failure = None
 
     def _failure_progress(self) -> str:
         """连续失败进度的日志文本。"""
@@ -692,6 +722,7 @@ class BagelApp(ZApplication):
                 continue
             self._buy_pending[room_id] = self._held_before_buy(room_id)
             self._cards_bought += count
+            self._stats.record_cards_bought(count)
             self._swipe_disabled.discard(room_id)
             self._card_stocks[room_id] = None
         self._stock_known = False
@@ -767,15 +798,24 @@ class BagelApp(ZApplication):
             )
         except ValueError as error:
             return self.round_fail(f'路线执行器初始化失败：{error}')
+        walker_started = self._stats.clock()
         outcome = walker.execute()
+        self._round_route_seconds = round(self._stats.clock() - walker_started, 1)
         walker.remember_turn_ratio()
         self._round_ledger = walker.ledger
         self._round_survey = walker.survey_value
         self._round_spawn = walker.spawn
         self._round_route = walker.routes[0] if walker.routes else None
+        if self._round_route is not None:
+            points = self._round_route.points
+            self._round_stop = (walker.cursor, points[walker.cursor].kind if walker.cursor < len(points) else None)
+        self._round_containers = list(walker.containers)
+        self._round_safe_capacity = walker.safe_capacity
         self._round_map_id = walker.spawn.map_id if walker.spawn is not None else walker.last_map_id
         self._round_card_swiped = walker.card_swiped
         self._round_room = walker.keycard_room_id
+        if self._round_room is not None:
+            self._stats.set_keycard(self._room_names.get(self._round_room, self._round_room), walker.card_swiped)
         if self._round_room is not None and walker.card_swiped:
             self._room_swipes[self._round_room] = self._room_swipes.get(self._round_room, 0) + 1
         self._round_pickup_presses = walker.pickup_presses
@@ -820,6 +860,7 @@ class BagelApp(ZApplication):
         previous = self._previous_round_result
         detail = previous.data if previous is not None else None
         room_id = self._round_room
+        self._round_failure = (self.STATUS_KEYCARD_MISSING, str(detail or '')[:FAIL_REASON_MAX])
         release_flow_inputs(self.ctx)
         self._stats.set_outcome(stats.OUTCOME_FAILED)
         self._record_round_income(read_hud=True)
@@ -967,6 +1008,9 @@ class BagelApp(ZApplication):
         self.failure_reason = (
             f'{previous.status}：{previous.data}' if previous is not None and previous.data
             else previous.status if previous is not None else '局内失败'
+        )
+        self._round_failure = (
+            previous.status if previous is not None else '局内失败', self.failure_reason[:FAIL_REASON_MAX],
         )
         release_flow_inputs(self.ctx)
         self.consecutive_failures += 1

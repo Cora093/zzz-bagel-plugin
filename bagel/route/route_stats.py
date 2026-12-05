@@ -1,4 +1,4 @@
-"""贝果路线数据记录：每局一行写入本地文件，任务结束按出生点输出汇总表，不参与流程判断。
+"""贝果路线数据记录：每局一行写入本地文件，任务结束按地图、模式、难度分组，组内按出生点输出汇总表，不参与流程判断。
 
 记录放在 ``plugin_data/<APP_ID>/route_records.jsonl``，所有实例写同一个文件，只保留近 7 天。
 汇总表判断每个出生点跑路线好还是直接重开好，判据见 ``extra_hourly``。
@@ -11,18 +11,23 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from one_dragon.utils.log_utils import log
 
-from ..defs import get_plugin_data_dir
+from ..defs import DIFFICULTIES, MODE_KEYCARD, MODE_RUN, PLUGIN_DIR, get_plugin_data_dir
+from ..operation.operation import BagelOperation
 from ..stats import (
+    OUTCOME_FAILED,
     OUTCOME_SUCCESS,
     OUTCOME_UNSUPPORTED,
+    BagelContainerStat,
     format_duration,
     format_value,
 )
+from .route_model import CONTAINER_KINDS, ELEVATOR, KEYCARD_DOOR
 from .route_store import BagelRouteConfigError
 
 if TYPE_CHECKING:
@@ -31,8 +36,17 @@ if TYPE_CHECKING:
     from .route_model import BagelRoute
     from .route_store import BagelRouteCatalog
 
-RECORD_VERSION: int = 1
-"""记录格式版本；字段含义变化时递增。"""
+RECORD_VERSION: int = 2
+"""记录格式版本；字段含义变化时递增。v2 加了模式、难度、房间、用卡、失败位置、各容器明细等字段。"""
+
+FAIL_REASON_MAX: int = 120
+"""失败原因原文最多保留的字数。"""
+
+FAILURE_CATEGORIES: tuple[str, ...] = ('出生识别', '导航', '电梯', '刷卡', '开箱', '阵亡', '路线后')
+"""汇总表里失败分类的显示顺序，判据见 ``failure_category``。"""
+
+MODE_LABELS: dict[str, str] = {MODE_RUN: '跑刀', MODE_KEYCARD: '开房卡'}
+"""汇总表里模式的显示名。"""
 
 RETENTION_DAYS: int = 7
 """记录保留天数，也是汇总表的统计范围。"""
@@ -44,6 +58,16 @@ CONCLUSION_KEEP: str = '保留'
 CONCLUSION_DISABLE: str = '建议关闭'
 CONCLUSION_FEW: str = '样本不足'
 CONCLUSION_UNKNOWN: str = '无法判断'
+
+
+@lru_cache(maxsize=1)
+def plugin_version() -> str:
+    """``plugin.json`` 里的插件版本；读不到时为空字符串。"""
+    try:
+        data = json.loads((PLUGIN_DIR / 'plugin.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return ''
+    return str(data.get('version', '')) if isinstance(data, dict) else ''
 
 
 def route_version(route: BagelRoute) -> str:
@@ -66,6 +90,12 @@ class BagelRouteRecord:
     ended_at: str
     """局结束的本地时间，ISO 格式。"""
     instance: int
+    plugin_version: str
+    """写入时的插件版本。"""
+    mode: str
+    """本局的模式：``run`` 跑刀、``keycard`` 开房卡。"""
+    difficulty: str
+    """本局进入的难度。"""
     map_id: str | None
     """地图；入场后没定位成功时为 None。"""
     spawn_id: str | None
@@ -75,13 +105,33 @@ class BagelRouteRecord:
     route_id: str | None
     route_name: str | None
     route_version: str | None
+    room_id: str | None
+    """开房卡本局去的房间；跑刀、没选到房间的局为 None。"""
+    card_used: bool
+    """本局刷卡完成，用掉了一张门禁卡。"""
     outcome: str
     seconds: float
     """从零携带入场到返回入口的用时，已扣除暂停，含出售。"""
+    route_seconds: float | None
+    """路线执行器从出生点识别到结束的用时，已扣除暂停；没进到局内时为 None。"""
     income: int | None
     """调查收益；没读到为 None。"""
+    sold: bool
+    """本局结算时触发了出售，``seconds`` 含出售用时。"""
+    safe_capacity: int | None
+    """本局识别到的安全箱可用格数；没开过容器时为 None。"""
+    fail_status: str | None
+    """失败局的失败状态，如「贝果撤离失败」；非失败局为 None，以下三项同。"""
+    fail_reason: str | None
+    """失败原因原文，最多 ``FAIL_REASON_MAX`` 字。"""
+    fail_point: int | None
+    """执行器停下时的路线点序号；路线走完后才失败时等于路线点数，没执行路线时为 None。"""
+    fail_kind: str | None
+    """``fail_point`` 处的点类型；路线走完后或没执行路线时为 None。"""
     red: dict[str, int] = field(default_factory=dict)
     """红色物品：类型 -> 件数。"""
+    containers: list[BagelContainerStat] = field(default_factory=list)
+    """本局各容器的收益与用时，按关闭顺序。"""
 
     @classmethod
     def from_json(cls, data: object) -> BagelRouteRecord:
@@ -93,7 +143,9 @@ class BagelRouteRecord:
         if not isinstance(data, dict) or data.get('version') != RECORD_VERSION:
             raise ValueError('不支持的记录版本')
         try:
-            return cls(**{name: data[name] for name in cls.__dataclass_fields__})
+            record = cls(**{name: data[name] for name in cls.__dataclass_fields__})
+            record.containers = [BagelContainerStat(**item) for item in record.containers]
+            return record
         except (KeyError, TypeError) as error:
             raise ValueError(f'记录字段缺失：{error}') from error
 
@@ -208,21 +260,43 @@ def extra_hourly(income: float, seconds: float, restart_seconds: float | None) -
 
 
 def report_lines(records: list[BagelRouteRecord], catalog: BagelRouteCatalog) -> list[str]:
-    """按地图、出生点生成汇总表，每行一条日志。
+    """按「地图 × 模式 × 难度」分组，组内按出生点生成汇总表，每行一条日志。
+
+    跑刀和开房卡、不同难度的收益和用时差别大，全局每小时和直接重开用时都在组内算。
 
     Args:
         records: 保留期内的记录。
         catalog: 当前路线设置；只统计各出生点当前开启路线的当前版本。
     """
+    groups = sorted(
+        {(record.map_id, record.mode, record.difficulty) for record in records if record.map_id is not None},
+        key=_group_order,
+    )
     lines: list[str] = []
-    map_ids = sorted({record.map_id for record in records if record.map_id is not None})
-    for map_id in map_ids:
-        lines.extend(_map_lines(map_id, [record for record in records if record.map_id == map_id], catalog))
+    for map_id, mode, difficulty in groups:
+        rows = [
+            record for record in records
+            if (record.map_id, record.mode, record.difficulty) == (map_id, mode, difficulty)
+        ]
+        lines.extend(_group_lines(map_id, mode, difficulty, rows, catalog))
     return lines
 
 
-def _map_lines(map_id: str, records: list[BagelRouteRecord], catalog: BagelRouteCatalog) -> list[str]:
-    """先汇总全图，再按出生点和实际开启的路线分别统计。"""
+def _group_order(group: tuple[str | None, str, str]) -> tuple[str, int, int]:
+    """组的顺序：地图名，再跑刀在前，难度从低到高。"""
+    map_id, mode, difficulty = group
+    modes = list(MODE_LABELS)
+    return (
+        map_id or '',
+        modes.index(mode) if mode in modes else len(modes),
+        DIFFICULTIES.index(difficulty) if difficulty in DIFFICULTIES else len(DIFFICULTIES),
+    )
+
+
+def _group_lines(
+    map_id: str, mode: str, difficulty: str, records: list[BagelRouteRecord], catalog: BagelRouteCatalog,
+) -> list[str]:
+    """先汇总整组，再按出生点和本模式开启的路线分别统计。"""
     known = [record for record in records if record.income is not None]
     known_seconds = sum(record.seconds for record in known)
     global_hourly = (
@@ -235,12 +309,20 @@ def _map_lines(map_id: str, records: list[BagelRouteRecord], catalog: BagelRoute
         if restart_seconds is not None else '直接重开暂无记录'
     )
     hourly_text = format_value(None if global_hourly is None else round(global_hourly))
-    lines = [f'{map_id} · 近 {RETENTION_DAYS} 天 {len(records)} 局 · 全局每小时 {hourly_text} · {restart_text}']
+    mode_text = MODE_LABELS.get(mode, mode)
+    capacity = _capacity_text(records)
+    lines = [
+        f'{map_id} · {mode_text} · {difficulty} · 近 {RETENTION_DAYS} 天 {len(records)} 局 · '
+        f'全局每小时 {hourly_text} · {restart_text}{capacity}'
+    ]
 
     for spawn in catalog.spawns:
         if spawn.map_id != map_id:
             continue
-        routes = _spawn_routes(catalog, spawn.spawn_id)
+        own = [record for record in restarts if record.spawn_id == spawn.spawn_id]
+        if not spawn.appears_in(difficulty) and not own:
+            continue
+        routes = _spawn_routes(catalog, spawn.spawn_id, mode)
         for route in routes:
             version = route_version(route)
             rows = [
@@ -250,7 +332,6 @@ def _map_lines(map_id: str, records: list[BagelRouteRecord], catalog: BagelRoute
             ]
             summary = _route_text(rows, restart_seconds, global_hourly) if rows else '暂无记录'
             lines.append(f'{spawn.name} · {route.name}（{version}） · {summary}')
-        own = [record for record in restarts if record.spawn_id == spawn.spawn_id]
         if own or not routes:
             lines.append(f'{spawn.name} · 直接重开 · {_restart_text(own)}')
 
@@ -260,11 +341,13 @@ def _map_lines(map_id: str, records: list[BagelRouteRecord], catalog: BagelRoute
     return lines
 
 
-def _spawn_routes(catalog: BagelRouteCatalog, spawn_id: str) -> list[BagelRoute]:
-    """列出出生点开启的跑刀路线及各房间可执行的组合路线。"""
-    ref = catalog.active_ref(spawn_id)
-    route = catalog.route(ref) if ref is not None else None
-    routes = [route] if route is not None and catalog.selection_problem(spawn_id) is None else []
+def _spawn_routes(catalog: BagelRouteCatalog, spawn_id: str, mode: str) -> list[BagelRoute]:
+    """列出出生点在本模式下开启的路线：跑刀是开启的跑刀路线，开房卡是各房间可执行的组合路线。"""
+    if mode != MODE_KEYCARD:
+        ref = catalog.active_ref(spawn_id)
+        route = catalog.route(ref) if ref is not None else None
+        return [route] if route is not None and catalog.selection_problem(spawn_id) is None else []
+    routes: list[BagelRoute] = []
     for room_id, selection in catalog.keycard.items():
         if selection.entries.get(spawn_id) is None:
             continue
@@ -276,6 +359,49 @@ def _spawn_routes(catalog: BagelRouteCatalog, spawn_id: str) -> list[BagelRoute]
         if combined is not None:
             routes.append(combined)
     return routes
+
+
+def _capacity_text(records: list[BagelRouteRecord]) -> str:
+    """组头的安全箱格数：「 · 安全箱 9 格」，混有不同格数时写范围；都没识别到时为空。"""
+    values = sorted({record.safe_capacity for record in records if record.safe_capacity is not None})
+    if not values:
+        return ''
+    text = str(values[0]) if len(values) == 1 else f'{values[0]}–{values[-1]}'
+    return f' · 安全箱 {text} 格'
+
+
+def failure_category(record: BagelRouteRecord) -> str:
+    """失败局的分类：阵亡看失败状态，其余按执行器停下时的点类型归类。
+
+    分类只在汇总时按记录的原始字段算，以后调整分法不需要改记录格式。
+    """
+    if record.fail_status == BagelOperation.STATUS_DEFEATED:
+        return '阵亡'
+    if record.fail_point is None:
+        return '出生识别'
+    kind = record.fail_kind
+    if kind is None:
+        return '路线后'
+    if kind in CONTAINER_KINDS:
+        return '开箱'
+    if kind == ELEVATOR:
+        return '电梯'
+    if kind == KEYCARD_DOOR:
+        return '刷卡'
+    return '导航'
+
+
+def _failure_text(rows: list[BagelRouteRecord]) -> str:
+    """写成「（导航 1、阵亡 1）」；没有失败局时为空。"""
+    counts: dict[str, int] = {}
+    for record in rows:
+        if record.outcome == OUTCOME_FAILED:
+            category = failure_category(record)
+            counts[category] = counts.get(category, 0) + 1
+    if not counts:
+        return ''
+    ordered = sorted(counts.items(), key=lambda pair: FAILURE_CATEGORIES.index(pair[0]))
+    return '（' + '、'.join(f'{name} {count}' for name, count in ordered) + '）'
 
 
 def _restart_text(rows: list[BagelRouteRecord]) -> str:
@@ -294,7 +420,7 @@ def _route_text(
     """
     known = [record for record in rows if record.income is not None]
     success = sum(1 for record in rows if record.outcome == OUTCOME_SUCCESS)
-    parts = [f'{len(rows)} 局', f'成功率 {success / len(rows):.0%}']
+    parts = [f'{len(rows)} 局', f'成功率 {success / len(rows):.0%}{_failure_text(rows)}']
     extra: float | None = None
     if known:
         income = _mean([float(record.income or 0) for record in known])

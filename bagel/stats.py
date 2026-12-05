@@ -153,6 +153,22 @@ def format_red(counts: dict[str, int]) -> str:
 
 
 @dataclass
+class BagelContainerStat:
+    """路线里一个容器的收益与用时，只用于路线数据记录。"""
+
+    point: int
+    """路线点序号，从 0 开始；路线末尾原地处理的容器等于路线点数。"""
+    kind: str
+    """点类型，如 ``electronic_safe``、``briefcase``；路线末尾原地处理时为识别到的交互类型。"""
+    seconds: float
+    """从上一个容器关闭（第一个容器从出生点识别完成）到本容器关闭的用时，已扣除暂停。"""
+    income: int | None
+    """关闭面板后的 HUD 调查收益减上一次读数；这次或上一次没读到时为 None。"""
+    low_yield: bool = False
+    """按低出货跳过了搬运和全部拾取。"""
+
+
+@dataclass
 class BagelRound:
     """一局的计时、收益与物品。"""
 
@@ -163,6 +179,12 @@ class BagelRound:
     outcome: str = OUTCOME_UNFINISHED
     seconds: float = 0.0
     """本局用时，已扣除暂停；收尾时填入。"""
+    room: str | None = None
+    """开房卡本局去的房间名；跑刀、没选到房间的局为 None。"""
+    card_used: bool = False
+    """本局刷卡完成，用掉了一张门禁卡。"""
+    sold: bool = False
+    """本局结算时触发了出售。"""
 
 
 class BagelRunStats:
@@ -182,6 +204,10 @@ class BagelRunStats:
         self.sale_count: int = 0
         self.sale_coins: int = 0
         self.sale_unknown: int = 0
+        self.keycard_rounds: int = 0
+        """去了房间的开房卡局数。"""
+        self.cards_used: int = 0
+        self.cards_bought: int = 0
         self._finished: bool = False
         """总表已输出；任务收尾的多个入口只输出一次。"""
 
@@ -194,6 +220,10 @@ class BagelRunStats:
         if self.current is not None:
             self.finish_round()
         self.current = BagelRound(attempt=attempt, started=self._now())
+
+    def clock(self) -> float:
+        """扣除暂停后的时钟（秒），用于量某一段的用时。"""
+        return self._now()
 
     def pause(self) -> None:
         """任务暂停；重复调用只按第一次计时。"""
@@ -221,6 +251,21 @@ class BagelRunStats:
         if self.current is not None:
             self.current.items = list(items)
 
+    def set_keycard(self, room: str | None, card_used: bool) -> None:
+        """记录开房卡本局去的房间和是否用掉了卡。
+
+        Args:
+            room: 房间名；没选到房间时为 None。
+            card_used: 本局刷卡完成。
+        """
+        if self.current is not None:
+            self.current.room = room
+            self.current.card_used = card_used
+
+    def record_cards_bought(self, count: int) -> None:
+        """累计本次任务买到的门禁卡张数。"""
+        self.cards_bought += count
+
     def set_outcome(self, outcome: str) -> None:
         """记录本局结果。"""
         if self.current is not None:
@@ -247,9 +292,14 @@ class BagelRunStats:
         red = red_counts(current.items)
         for item_type, count in red.items():
             self.red_totals[item_type] = self.red_totals.get(item_type, 0) + count
+        room = ''
+        if current.room is not None:
+            self.keycard_rounds += 1
+            self.cards_used += int(current.card_used)
+            room = f' · {current.room} · {"用卡 1" if current.card_used else "未刷门"}'
         log.info(
-            '贝果本局统计：第 %s 次入场 · %s · 调查收益 %s · 用时 %s · 红色：%s',
-            current.attempt, outcome_label(current.outcome), format_value(current.income),
+            '贝果本局统计：第 %s 次入场 · %s%s · 调查收益 %s · 用时 %s · 红色：%s',
+            current.attempt, outcome_label(current.outcome), room, format_value(current.income),
             format_duration(seconds), format_red(red),
         )
         return current
@@ -270,6 +320,8 @@ class BagelRunStats:
         )
         log.info('贝果收益统计：共 %s 局（%s）· 用时 %s', self.finished_rounds, counts, format_duration(self._elapsed()))
         log.info('贝果收益统计：%s', self._income_text())
+        if (keycard := self._keycard_text()) is not None:
+            log.info('贝果收益统计：%s', keycard)
         log.info('贝果收益统计：红色物品：%s', format_red(self.red_totals))
         if self.sale_count:
             log.info('贝果出售统计：出售 %s 次，共 %s 齿轮硬币%s', self.sale_count, self.sale_coins,
@@ -290,12 +342,16 @@ class BagelRunStats:
             f'用时 {format_duration(self._elapsed())}'
         )
         lines.append(self._income_text())
+        if (keycard := self._keycard_text()) is not None:
+            lines.append(keycard)
         lines.append(f'红色物品：{format_red(self.red_totals)}')
         return '\n'.join(lines)
 
     def record_sale(self, coins: int | None) -> None:
         """记录一次出售所得；读不到时只计次数。"""
         self.sale_count += 1
+        if self.current is not None:
+            self.current.sold = True
         if coins is None:
             self.sale_unknown += 1
             log.info('贝果出售统计：本次出售获得未读到；累计出售 %s 次', self.sale_count)
@@ -309,6 +365,12 @@ class BagelRunStats:
     def _elapsed(self) -> float:
         """任务开始以来扣除暂停后的秒数。"""
         return self._now() - self.task_started
+
+    def _keycard_text(self) -> str | None:
+        """写成「开房卡：用卡 15 张 · 买卡 6 张」；没去过房间也没买过卡时为 None。"""
+        if not self.keycard_rounds and not self.cards_bought:
+            return None
+        return f'开房卡：用卡 {self.cards_used} 张 · 买卡 {self.cards_bought} 张'
 
     def _income_text(self) -> str:
         """写成「调查收益合计 770.0K（每小时约 4.12M）」；括号里另注没读到收益的局数。"""

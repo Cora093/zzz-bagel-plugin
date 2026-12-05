@@ -49,6 +49,7 @@ from ..operation.store import BagelStoreSafe
 from ..operation.unlock_safe import BagelUnlockSafe
 from ..screenshot import save_screenshot
 from ..stats import (
+    BagelContainerStat,
     BagelSafeLedger,
     format_value,
     parse_value,
@@ -708,6 +709,14 @@ class BagelRouteWalker(BagelOperation):
         self._pick_all_sent_at: float | None = None
         self._low_yield_skipped: bool = False
         """本容器按出货格数跳过了搬运；「拾取剩余」据此不按全部拾取。"""
+        self.containers: list[BagelContainerStat] = []
+        """本局已关闭的各容器的收益与用时，只用于路线数据记录。"""
+        self.safe_capacity: int | None = None
+        """入箱时识别到的安全箱可用格数；还没开过容器时为 None。"""
+        self._container_mark: tuple[float, int | None] | None = None
+        """上一个容器关闭（或出生点识别完成）时的路线时钟与 HUD 调查收益读数。"""
+        self._container_low_yield: bool = False
+        """当前容器按低出货跳过；关闭面板记下明细后清掉。"""
         """本次「全部拾取」点按 F 的时刻（monotonic）；等待生效期间不为 None。"""
         self._last_pick_all_at: float | None = None
         """最近一次「全部拾取」点按 F 的时刻，供容器内整理空包复核使用。"""
@@ -1096,6 +1105,8 @@ class BagelRouteWalker(BagelOperation):
             return self.round_fail(self.STATUS_CONFIG_INVALID, data=f'路线「{route.name}」{problem}')
         self.routes = [route]
         self._enter_point(0, 0)
+        # 零携带入场，调查收益从 0 开始；第一个容器的用时从这里算起。
+        self._container_mark = (self._route_time(), 0)
         log.info(
             '贝果出生点识别：%s，执行路线「%s」（%s），共 %s 点',
             spawn.name, route.name, route.ref, len(route.points),
@@ -2103,6 +2114,9 @@ class BagelRouteWalker(BagelOperation):
         self._adopt_screenshot(op)
         self._pick_all_sent_at = None
         self._low_yield_skipped = result.success and result.status == BagelStoreSafe.STATUS_LOW_YIELD
+        self._container_low_yield = self._low_yield_skipped
+        if op.safe_capacity is not None:
+            self.safe_capacity = op.safe_capacity
         if result.success:
             self._last_result_centers = op.result_centers
             return self.round_success('已入箱')
@@ -2201,7 +2215,10 @@ class BagelRouteWalker(BagelOperation):
         result = op.execute()
         self._adopt_screenshot(op)
         if result.success:
-            self._read_survey_value()
+            survey = self._read_hud_survey()
+            if survey is not None:
+                self.survey_value = survey
+            self._record_container(survey)
             return self.round_success('已关闭面板')
         return self._fail_after_survey(f'关闭面板失败：{result.status}')
 
@@ -3278,11 +3295,26 @@ class BagelRouteWalker(BagelOperation):
         self.input_worker.stop_forward()
         self.input_worker.stop_backward()
 
-    def _read_survey_value(self) -> None:
-        """关闭面板回到局内后读 HUD 调查收益；读不到时保留上一次读数。"""
-        value = self._read_hud_survey()
-        if value is not None:
-            self.survey_value = value
+    def _record_container(self, survey: int | None) -> None:
+        """记下刚关闭的容器的收益与用时，只用于路线数据记录。
+
+        收益是这次与上一次 HUD 读数之差；任一次没读到就记为未知，不把两个容器的收益算到一个头上。
+
+        Args:
+            survey: 关闭面板后读到的 HUD 调查收益；没读到为 None。
+        """
+        now = self._route_time()
+        since, last = self._container_mark if self._container_mark is not None else (now, None)
+        point = self._current_point()
+        self.containers.append(BagelContainerStat(
+            point=self.cursor,
+            kind=point.kind if point is not None else (self.current_kind or ''),
+            seconds=round(now - since, 1),
+            income=survey - last if survey is not None and last is not None else None,
+            low_yield=self._container_low_yield,
+        ))
+        self._container_mark = (now, survey)
+        self._container_low_yield = False
 
     def _read_hud_survey(self) -> int | None:
         """读 HUD 调查收益区域最下面一行的数字，只用于统计日志。
