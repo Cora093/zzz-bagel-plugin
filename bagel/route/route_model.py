@@ -81,8 +81,8 @@ SAFE_CATEGORIES: dict[str, str] = {
 }
 """机械保险箱的具体容器类别，在路线内容里标注这里是什么容器。
 
-这些容器和机械保险箱一样长按 F 打开，执行时走法相同。低出货跳过只认
-`LOW_YIELD_SKIP_MAX` 里登记的类型，这里的类别不沿用机械保险箱的上限。
+这些容器和机械保险箱一样长按 F 打开，执行时走法相同。打开低出货跳过
+开关时，数据机箱按 `LOW_YIELD_SKIP_MAX` 登记的上限判断，与机械保险箱相同。
 """
 
 CONTAINER_KINDS: frozenset[str] = frozenset(

@@ -804,7 +804,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             ),
             _row_card(
                 FluentIcon.FILTER, '低出货跳过',
-                '识别到未出货时直接跳过容器：例如机械保险箱 3 格；公文包 1 格的情况',
+                '识别到未出货时直接跳过容器：例如机械保险箱/数据机箱 3 格，公文包 1 格',
                 group, [self.skip_low_yield], _ROW_INDENT,
             ),
             *self._make_low_priority(group),
