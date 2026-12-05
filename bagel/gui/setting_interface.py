@@ -638,17 +638,18 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.start_check.set_items(items)
 
     def _run_route_check(self) -> tuple[str, str]:
-        """按正式启动规则校验跑刀路线，显示错误原因或所选地图可用的出生点数。"""
+        """按正式启动规则校验跑刀路线，显示错误原因或所选地图与难度下可用的出生点数。"""
         assert self.config is not None
         map_name = self.config.map_name
+        difficulty = self.config.run_difficulty
         try:
-            count = BagelRouteStore(self.ctx).load_catalog().validate_run_selection(map_name)
+            count = BagelRouteStore(self.ctx).load_catalog().validate_run_selection(map_name, difficulty)
         except BagelRouteConfigError as error:
             return 'error', f'无法启动：{error}'
         except (OSError, ValueError) as error:
             log.error('贝果设置页读取路线开启情况失败', exc_info=True)
             return 'error', f'读取路线失败：{error}'
-        return 'ok', f'{map_name}有 {count} 个出生点开启了跑刀路线。'
+        return 'ok', f'{map_name}{difficulty}有 {count} 个出生点开启了跑刀路线。'
 
     def _keycard_check(self) -> list[tuple[str, str]]:
         """开房卡：已选房间能不能跑，每个房间一行列出可用出生点或缺什么；多选时再写覆盖了几个出生点。"""
@@ -676,7 +677,12 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             selection = catalog.keycard_selection(room_id)
             if selection.room is None or catalog.route(selection.room) is None:
                 problems.append('未开启房间段')
-            spawns = [spawn for spawn in catalog.spawns if selection.entries.get(spawn.spawn_id) is not None]
+            spawns = [
+                spawn for spawn in catalog.spawns
+                if spawn.map_id == self.config.map_name
+                and spawn.appears_in(self.config.run_difficulty)
+                and selection.entries.get(spawn.spawn_id) is not None
+            ]
             if not spawns:
                 problems.append('没有出生点开启入口段')
             if problems:
@@ -685,7 +691,10 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             covered.update(spawn.spawn_id for spawn in spawns)
             items.append(('ok', f'{room.name}：可用出生点 {"、".join(spawn.name for spawn in spawns)}'))
         if len(room_ids) > 1 and all(level == 'ok' for level, _text in items):
-            total = sum(1 for spawn in catalog.spawns if spawn.map_id == self.config.map_name)
+            total = sum(
+                1 for spawn in catalog.spawns
+                if spawn.map_id == self.config.map_name and spawn.appears_in(self.config.run_difficulty)
+            )
             items.append(('ok', f'已选房间共覆盖 {len(covered)}/{total} 个出生点，其余出生点会退出重开'))
         return items
 

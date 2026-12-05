@@ -89,13 +89,13 @@ def _op(
     reserve: int = 0, matched: dict[str, int] | None = None, start_selected: int | None = None,
     select_on_click: bool = True, page: str = '城郊幻境',
     rooms: tuple[tuple[str, str], ...] = ((ROOM_ID, ROOM),), unavailable: tuple[str, ...] = (),
-    need_groups: tuple[tuple[str, ...], ...] = (),
+    need_groups: tuple[tuple[str, ...], ...] = (), buy_pending: dict[str, int] | None = None,
 ) -> tuple[BagelCheckKeycard, Mock, Mock]:
     """详情随实际选中格变化，格下张数随读取区域变化；``matched`` 是卡面模板定位到的房间 -> 卡格。"""
     ctx = Mock()
     op = BagelCheckKeycard(
         ctx, '城郊幻境', rooms, from_prepare=False, reserve=reserve, unavailable=unavailable,
-        need_groups=need_groups,
+        need_groups=need_groups, buy_pending=buy_pending,
     )
     op.capacity = (263, 280)
     selected = start_selected
@@ -267,3 +267,43 @@ def test_read_count_duplicate_template_cell_falls_back_to_title(monkeypatch: pyt
     _run(op)
     assert op.outcome is not None
     assert op.outcome.data == KeycardStock({MOTEL[0]: 4, DINER[0]: 7}, (263, 280))
+
+
+def test_buy_pending_unconfirmed_fails_before_entry_even_when_sibling_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    """共用出生点的甲、乙补买后，甲没增加、乙已到账：入场前核验直接失败，不能放行进局。"""
+    op, _ctx, _ocr = _op(
+        monkeypatch, {}, {1: '0', 2: '3'}, matched={MOTEL[0]: 1, DINER[0]: 2},
+        rooms=(MOTEL, DINER), need_groups=((MOTEL[0], DINER[0]),),
+        buy_pending={MOTEL[0]: 0, DINER[0]: 0},
+    )
+    _run(op)
+    assert op.outcome is not None
+    assert op.outcome.is_fail
+    assert op.outcome.status not in BagelCheckKeycard.STOP_STATUSES
+    assert MOTEL[1] in (op.outcome.status or '')
+    assert op.outcome.data == KeycardStock({MOTEL[0]: 0, DINER[0]: 3}, (263, 280))
+
+
+def test_buy_pending_unknown_count_fails_before_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """买后待核验的房间读数未知时必须先拦在入场前，禁止进局用掉后再误报未到账。"""
+    op, _ctx, _ocr = _op(
+        monkeypatch, {}, {2: '3'}, matched={DINER[0]: 2},
+        rooms=(MOTEL, DINER), buy_pending={MOTEL[0]: 0},
+    )
+    _run(op)
+    assert op.outcome is not None
+    assert op.outcome.is_fail
+    assert op.outcome.status not in BagelCheckKeycard.STOP_STATUSES
+    assert MOTEL[1] in (op.outcome.status or '')
+    assert op.outcome.data is None
+
+
+def test_buy_pending_passes_when_all_bought_rooms_increased(monkeypatch: pytest.MonkeyPatch) -> None:
+    """买后所有待核验房间均读清且张数大于买前值时正常放行。"""
+    op, _ctx, _ocr = _op(
+        monkeypatch, {}, {1: '1', 2: '3'}, matched={MOTEL[0]: 1, DINER[0]: 2},
+        rooms=(MOTEL, DINER), buy_pending={MOTEL[0]: 0, DINER[0]: 0},
+    )
+    _run(op)
+    assert op.outcome is not None
+    assert op.outcome.is_success and op.outcome.status == BagelCheckKeycard.STATUS_OK

@@ -1232,3 +1232,108 @@ def test_elevator_enter_total_timeout_when_stuck_far(
     result = walker.elevator()
     assert result.result == OperationRoundResultEnum.FAIL
     assert result.status == '走向电梯 30 秒还没进入电梯'
+
+
+def test_keycard_reserve_blocks_swipe_when_count_at_or_below_reserve(scene: Scene) -> None:
+    """设每个房间保留 1 张时，即使卡包读数未知，门口读到 1/1 也不得长按 F，直接拦截并记下持卡数。"""
+    walker = scene.walker
+    walker.keycard_reserve = 1
+    walker.keycard_room_id = 'room_a'
+    walker.keycard_stocks = {'room_a': None}
+    walker.current_kind = 'card_reader'
+    scene.show(100, PromptRow(555, 'card_reader', '芝邦邦餐厅1/1'))
+    result = walker.interact()
+    assert result.is_fail and result.status == walker.STATUS_KEYCARD_MISSING
+    assert walker.card_observed_count == 1
+    scene.worker.hold_interact.assert_not_called()
+
+
+def test_keycard_reserve_waits_and_aborts_when_unknown_stock_and_unreadable_door(scene: Scene) -> None:
+    """保留数大于 0 且入场前库存未知时，门口也读不清数字不能盲按 F，超时后放弃刷卡。"""
+    walker = scene.walker
+    walker.keycard_reserve = 1
+    walker.keycard_room_id = 'room_a'
+    walker.keycard_stocks = {'room_a': None}
+    walker.current_kind = 'card_reader'
+    scene.show(100.0, PromptRow(555, 'card_reader', '芝邦邦餐厅'))
+    first = walker.interact()
+    assert not first.is_fail
+    scene.worker.hold_interact.assert_not_called()
+    scene.show(102.1, PromptRow(555, 'card_reader', '芝邦邦餐厅'))
+    second = walker.interact()
+    assert second.is_fail
+    scene.worker.hold_interact.assert_not_called()
+
+
+def test_keycard_reserve_allows_unreadable_door_when_pack_stock_known(scene: Scene) -> None:
+    """保留数大于 0 但入场前卡包已确认张数足够时，门口偶发漏读数字仍照常长按 F。"""
+    walker = scene.walker
+    walker.keycard_reserve = 1
+    walker.keycard_room_id = 'room_a'
+    walker.keycard_stocks = {'room_a': 4}
+    walker.current_kind = 'card_reader'
+    unreadable = PromptRow(555, 'card_reader', '芝邦邦餐厅')
+    for stamp in (100.0, 100.1, 100.5, 100.7):
+        scene.show(stamp, unreadable)
+        walker.interact()
+    scene.worker.hold_interact.assert_called_once_with()
+
+
+def test_container_defeat_preserves_defeated_status_and_classifies_as_defeat(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """解锁、入箱、关面板返回阵亡，或补读收益时已进 DEFEAT 画面，都保留 STATUS_DEFEATED 并归类为「阵亡」。"""
+    from bagel import app as bagel_app
+    from bagel.route.route_stats import failure_category
+
+    walker = scene.walker
+    scene.target('box')
+
+    # 1. 入箱子操作直接返回阵亡
+    store_op = Mock()
+    store_op.safe_capacity = 9
+    store_op.execute.return_value = OperationResult(False, BagelOperation.STATUS_DEFEATED)
+    monkeypatch.setattr(route_walker, 'BagelStoreSafe', Mock(return_value=store_op))
+    res_collect = walker.collect()
+    assert res_collect.is_fail and res_collect.status == BagelOperation.STATUS_DEFEATED
+
+    # 2. 关闭面板子操作直接返回阵亡
+    close_op = Mock()
+    close_op.execute.return_value = OperationResult(False, BagelOperation.STATUS_DEFEATED)
+    monkeypatch.setattr(route_walker, 'BagelCloseSearch', Mock(return_value=close_op))
+    res_close = walker.close_panel()
+    assert res_close.is_fail and res_close.status == BagelOperation.STATUS_DEFEATED
+
+    # 3. 电子保险箱解锁子操作返回阵亡
+    unlock_op = Mock()
+    unlock_op.execute.return_value = OperationResult(False, BagelOperation.STATUS_DEFEATED)
+    monkeypatch.setattr(route_walker, 'BagelUnlockSafe', Mock(return_value=unlock_op))
+    res_unlock = walker._run_unlock_safe()
+    assert res_unlock.is_fail and res_unlock.status == BagelOperation.STATUS_DEFEATED
+
+    # 4. 非阵亡进入补读收益后，画面切到 DEFEAT 结算
+    walker._fail_after_survey('关闭面板失败：等待超时')
+    scene.panels.add('失败')
+    res_survey = walker.read_survey_before_fail()
+    assert res_survey.is_fail and res_survey.status == BagelOperation.STATUS_DEFEATED
+
+    # 5. 串联应用收尾与路线失败分类，确认为「阵亡」而非「开箱」
+    app = bagel_app.BagelApp(Mock(), Mock(), Mock())
+    app.config = Mock(mode='run', run_difficulty='高危', max_consecutive_failures=3)
+    app._round_route = walker.routes[0]
+    app._round_stop = (0, 'box')
+    app._previous_round_result = res_survey
+    app._stats.start_round(1)
+    monkeypatch.setattr(bagel_app, 'release_flow_inputs', Mock())
+    monkeypatch.setattr(app, '_record_round_income', Mock())
+    monkeypatch.setattr(bagel_app.screenshot, 'save_screenshot', Mock(return_value=None))
+    exit_op = Mock()
+    exit_op.return_value.execute.return_value = OperationResult(True, '完成')
+    monkeypatch.setattr(bagel_app, 'BagelExit', exit_op)
+    monkeypatch.setattr(app._route_recorder, 'append', Mock())
+    app.exit_after_defeat()
+    finished = app._stats.finish_round()
+    record = app._record_route(finished)
+    assert record is not None
+    assert record.fail_status == BagelOperation.STATUS_DEFEATED
+    assert failure_category(record) == '阵亡'

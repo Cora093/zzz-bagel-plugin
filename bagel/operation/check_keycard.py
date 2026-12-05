@@ -27,7 +27,7 @@ from ..vision.screen import parse_capacity_pair, read_area
 from .operation import BagelOperation
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from one_dragon.base.geometry.rectangle import Rect
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
@@ -83,6 +83,7 @@ class BagelCheckKeycard(BagelOperation):
     def __init__(
         self, ctx: ZContext, map_name: str, rooms: Sequence[tuple[str, str]], *, from_prepare: bool,
         reserve: int = 0, unavailable: Collection[str] = (), need_groups: Sequence[Collection[str]] = (),
+        buy_pending: Mapping[str, int] | None = None,
     ) -> None:
         """
         Args:
@@ -94,6 +95,7 @@ class BagelCheckKeycard(BagelOperation):
             unavailable: 照常读张数、但不算作可用的房间，例如本次运行刷卡处已显示没卡的房间。
             need_groups: 每组是一个出生点能去的房间；某组都不可用时以 ``STATUS_NEED_BUY`` 结束，
                 由调用方先买卡。为空时只在全部房间都不可用时停止。
+            buy_pending: 已自动买卡、尚未核验到账的房间 -> 买前张数；入场前必须读清且多于买前张数。
         """
         super().__init__(ctx, op_name='贝果-核对房卡库存', timeout_seconds=90)
         self.map_name: str = map_name
@@ -102,6 +104,7 @@ class BagelCheckKeycard(BagelOperation):
         self.reserve: int = reserve
         self.unavailable: frozenset[str] = frozenset(unavailable)
         self.need_groups: tuple[frozenset[str], ...] = tuple(frozenset(group) for group in need_groups)
+        self.buy_pending: dict[str, int] = dict(buy_pending) if buy_pending else {}
         self.capacity: tuple[int, int] | None = None
         self.counts: dict[str, int | None] = {}
         """已有结论的房间 -> 张数；放弃读取的房间值为 None。"""
@@ -326,15 +329,39 @@ class BagelCheckKeycard(BagelOperation):
         return True
 
     def _stock_outcome(self) -> OperationRoundResult:
-        """按全部房间的读数给出库存结论。"""
+        """按全部房间的读数给出库存结论；刚买过卡的房间必须先确认到账再放行。"""
         counts = {room_id: self.counts.get(room_id) for room_id, _name in self.rooms}
         if all(count is None for count in counts.values()):
             names = '、'.join(name for _room_id, name in self.rooms)
             return self._fail(f'卡包「{self.map_name}」页里没读到「{names}」的持有张数')
+        stock = KeycardStock(counts=counts, capacity=self.capacity)
+        if self.buy_pending:
+            room_labels = dict(self.rooms)
+            unknown_bought = [
+                room_labels.get(room_id, room_id)
+                for room_id in self.buy_pending
+                if room_id in counts and counts[room_id] is None
+            ]
+            if unknown_bought:
+                names = '、'.join(unknown_bought)
+                return self._fail(
+                    f'自动买卡后未能读出「{names}」的门禁卡张数，停止入场；请到仓库核对门禁卡和金币',
+                )
+            unconfirmed = [
+                room_id for room_id, before in self.buy_pending.items()
+                if room_id in counts and counts[room_id] is not None and counts[room_id] <= before
+            ]
+            if unconfirmed:
+                names = '、'.join(room_labels.get(room_id, room_id) for room_id in unconfirmed)
+                path = save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
+                log.error('贝果房卡库存：自动买卡后「%s」的门禁卡张数没有增加；现场截图 %s', names, path)
+                return self.round_fail(
+                    f'自动买卡后「{names}」的门禁卡张数没有增加，停止任务；请到仓库核对门禁卡和金币',
+                    data=stock,
+                )
         if any(count is None for count in counts.values()):
             path = save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
             log.warning('贝果房卡库存：有房间张数未知，按可用处理，到刷卡处再确认；现场截图 %s', path)
-        stock = KeycardStock(counts=counts, capacity=self.capacity)
         available = [
             room_id for room_id, count in counts.items()
             if room_id not in self.unavailable and (count is None or count > self.reserve)

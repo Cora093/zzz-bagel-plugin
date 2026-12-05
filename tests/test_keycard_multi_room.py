@@ -319,3 +319,124 @@ def test_room_check_list_toggles_rooms() -> None:
     assert widget._boxes['c'].isEnabled()
     assert widget.selected() == ['a', 'c']
     app.processEvents()
+
+
+def test_keycard_missing_with_reserve_records_observed_count_without_zeroing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """保留 1 张、门口读到 1/1 拦截退出：写回真实持卡 1 张、不永久停用，补买只补到保留外 3 张。"""
+    app = _app(reserve=1, auto_buy=True)
+    app._card_stocks = {'a': None, 'b': 1, 'c': 3}
+    app._warehouse_capacity = (100, 280)
+    app._round_room = 'a'
+    app._round_card_observed = 1
+    app._stats.start_round(1)
+    app._previous_round_result = Mock(data='房间甲1/1')
+    monkeypatch.setattr(bagel_app, 'release_flow_inputs', Mock())
+    monkeypatch.setattr(app, '_record_round_income', Mock())
+    for name in ('BagelExit', 'BagelReturn'):
+        operation = Mock()
+        operation.return_value.execute.return_value = OperationResult(True, '完成')
+        monkeypatch.setattr(bagel_app, name, operation)
+    monkeypatch.setattr(
+        app, '_settle_warehouse',
+        Mock(return_value=OperationResult(True, '已入仓', data={'warehouse_capacity': (100, 280)})),
+    )
+    result = app.exit_keycard_missing()
+    assert result.is_success and result.status == app.STATUS_BUY_CARDS
+    assert app._swipe_disabled == set()
+    assert app._card_stocks['a'] == 1
+    assert app._purchase_orders() == [('a', 3), ('b', 3)]
+
+
+def test_enter_stops_immediately_when_buy_unconfirmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """入场核验拿到未增加的买后读数时，enter() 立即失败，不会进入局内让成功上限掩盖。"""
+    app = _app()
+    app._buy_pending = {'a': 0, 'b': 0}
+    app._stock_known = False
+    app.initial_clear_pending = False
+    app.screenshot = Mock()  # type: ignore[method-assign]
+    app.round_by_find_area = Mock(return_value=Mock(is_success=False))  # type: ignore[method-assign]
+    enter_op = Mock()
+    enter_op.card_stock = KeycardStock({'a': 0, 'b': 3, 'c': 3}, (100, 280))
+    enter_op.execute.return_value = OperationResult(False, '自动买卡后「房间甲」的门禁卡张数没有增加')
+    enter_cls = Mock(return_value=enter_op)
+    monkeypatch.setattr(bagel_app, 'BagelEnter', enter_cls)
+    result = app.enter()
+    assert result.is_fail and '房间甲' in (result.status or '')
+    assert app.attempts == 0
+    assert enter_cls.call_args.kwargs['card_buy_pending'] == {'a': 0, 'b': 0}
+
+
+def test_keycard_missing_refreshes_warehouse_capacity_before_ordering(monkeypatch: pytest.MonkeyPatch) -> None:
+    """缺卡退出结算后仓库从 277/280 变为 279/280，只按最新空位下单 1 张；出售腾出空位则正常下单 3 张。"""
+    app = _app(auto_buy=True)
+    app._card_stocks = {'a': 4, 'b': 0, 'c': 3}
+    app._warehouse_capacity = (277, 280)
+    app._round_room = 'a'
+    app._stats.start_round(1)
+    app._previous_round_result = Mock(data='0/1')
+    monkeypatch.setattr(bagel_app, 'release_flow_inputs', Mock())
+    monkeypatch.setattr(app, '_record_round_income', Mock())
+    for name in ('BagelExit', 'BagelReturn'):
+        operation = Mock()
+        operation.return_value.execute.return_value = OperationResult(True, '完成')
+        monkeypatch.setattr(bagel_app, name, operation)
+    settle_op = Mock()
+    settle_op.return_value.pre_deposit_screenshot = None
+    settle_op.return_value.execute.return_value = OperationResult(
+        True, '已入仓并清空安全箱', data={'sale_completed': False, 'sale_coins': None, 'warehouse_capacity': (279, 280)},
+    )
+    monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', settle_op)
+    result = app.exit_keycard_missing()
+    assert result.is_success and result.status == app.STATUS_BUY_CARDS
+    assert app._warehouse_capacity == (279, 280)
+    assert app._purchase_orders() == [('a', 1)]
+
+    # 反过来：原本 280/280 满仓，这局结算触发出售腾出空位变 240/280，不再按满仓拒绝购买。
+    app2 = _app(auto_buy=True)
+    app2._card_stocks = {'a': 4, 'b': 0, 'c': 0}
+    app2._warehouse_capacity = (280, 280)
+    app2._round_room = 'a'
+    app2._stats.start_round(1)
+    app2._previous_round_result = Mock(data='0/1')
+    monkeypatch.setattr(app2, '_record_round_income', Mock())
+    settle_op.return_value.execute.return_value = OperationResult(
+        True, '已入仓并清空安全箱', data={'sale_completed': True, 'sale_coins': 5000, 'warehouse_capacity': (240, 280)},
+    )
+    result2 = app2.exit_keycard_missing()
+    assert result2.is_success and result2.status == app2.STATUS_BUY_CARDS
+    assert app2._warehouse_capacity == (240, 280)
+    assert app2._purchase_orders() == [('a', 3), ('b', 3), ('c', 3)]
+
+
+def test_keycard_missing_reads_stock_when_settle_capacity_not_full_tab(monkeypatch: pytest.MonkeyPatch) -> None:
+    """结算仓库不在「全部」筛选时，缺卡退出在返回前就地读卡包刷新全仓空位，再覆盖当前房间为 0。"""
+    app = _app(auto_buy=True)
+    app._card_stocks = {'a': 4, 'b': 0, 'c': 3}
+    app._warehouse_capacity = (277, 280)
+    app._round_room = 'a'
+    app._stats.start_round(1)
+    app._previous_round_result = Mock(data='0/1')
+    monkeypatch.setattr(bagel_app, 'release_flow_inputs', Mock())
+    monkeypatch.setattr(app, '_record_round_income', Mock())
+    monkeypatch.setattr(app, 'screenshot', Mock())
+    for name in ('BagelExit', 'BagelReturn'):
+        operation = Mock()
+        operation.return_value.execute.return_value = OperationResult(True, '完成')
+        monkeypatch.setattr(bagel_app, name, operation)
+    settle_op = Mock()
+    settle_op.return_value.pre_deposit_screenshot = None
+    settle_op.return_value.execute.return_value = OperationResult(
+        True, '已入仓并清空安全箱', data={'sale_completed': False, 'sale_coins': None, 'warehouse_capacity': None},
+    )
+    monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', settle_op)
+    check_op = Mock()
+    check_op.return_value.execute.return_value = OperationResult(
+        True, '房卡库存充足', data=KeycardStock({'a': 1, 'b': 0, 'c': 3}, (279, 280)),
+    )
+    monkeypatch.setattr(bagel_app, 'BagelCheckKeycard', check_op)
+    result = app.exit_keycard_missing()
+    assert result.is_success and result.status == app.STATUS_BUY_CARDS
+    check_op.assert_called_once()
+    assert app._warehouse_capacity == (279, 280)
+    assert app._card_stocks['a'] == 0 and 'a' in app._swipe_disabled
+    assert app._purchase_orders() == [('a', 1)]
