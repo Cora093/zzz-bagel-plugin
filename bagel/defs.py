@@ -131,3 +131,8 @@ MODE_DIFFICULTIES: dict[str, tuple[str, ...]] = {MODE_RUN: DIFFICULTIES, MODE_KE
 INTERACT_TAP_SECONDS: float = 0.05
 #: 开房卡模式出售时一律跳过的类型，防止卖掉要用的卡。
 KEYCARD_KEEP_TYPES: tuple[str, ...] = ('门禁卡',)
+#: 自动买卡每次把房间补到「保留张数 + 这么多张」，即补到这么多张可用的卡。
+KEYCARD_TOPUP: int = 3
+#: 自动买卡「本次最多买」的默认张数与上限。
+KEYCARD_BUY_LIMIT_DEFAULT: int = 10
+KEYCARD_BUY_LIMIT_MAX: int = 999

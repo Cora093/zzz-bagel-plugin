@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from math import atan2, cos, degrees, hypot, radians, sin
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -116,6 +116,13 @@ ELEVATOR_ENTRY_TIMEOUT: float = 10.0
 
 只限制「门口走向电梯」这一段，此时还在场景里，失败后能正常退出。
 进电梯之后的三段一律不设超时：卡在里面连游戏都退不出来。
+"""
+
+ELEVATOR_EXIT_CONFIRM_FRAMES: int = 2
+"""出梯要连续几次新截图都读到朝向、并定位到下一点所在层，才算离开电梯。
+
+电梯里没有小地图时，朝向识别偶尔会把小地图位置上的场景（如巴哈姆特仓库直通电梯的橙色灯条）
+认成扇形；只看朝向会在电梯还没到时判成已出梯。
 """
 
 ELEVATOR_PHASE_ENTER: str = 'enter'
@@ -518,7 +525,7 @@ class BagelRouteWalker(BagelOperation):
 
     def __init__(
         self, ctx: ZContext, blueprint_priority: bool = True,
-        route_ref: BagelRouteRef | None = None, keycard_room: str | None = None,
+        route_ref: BagelRouteRef | None = None, keycard_rooms: Sequence[str] | None = None,
         turn_memory: TurnRatioMemory | None = None,
         organize_backpack: bool = False,
         map_layers: list[MapLocator] | None = None,
@@ -534,8 +541,8 @@ class BagelRouteWalker(BagelOperation):
             route_ref: 试跑时指定的路线，关闭的路线也可以试跑；None 表示正式运行，
                 识别出生点后执行该出生点当前开启的路线。试跑开房卡入口段时接上
                 该房间开启的房间段；试跑房间段时以房间入口代替出生点锚定起点。
-            keycard_room: 正式运行开房卡模式时的目标房间；识别出生点后执行该出生点
-                去这个房间的「入口段 + 房间段」。None 表示跑刀。试跑时忽略。
+            keycard_rooms: 正式运行开房卡模式时本局可去的房间，可用卡多的在前；识别出生点后
+                选第一个开启了该出生点入口段的房间，执行「入口段 + 房间段」。None 表示跑刀。试跑时忽略。
             turn_memory: 同一次应用运行内的跨局转向校准记忆；本局从它的值起步，
                 局末由 remember_turn_ratio 记回。None 表示从 1.0 起步、局末不记。
             organize_backpack: 是否允许在容器的搜查面板内就地整理背包；
@@ -554,8 +561,12 @@ class BagelRouteWalker(BagelOperation):
         # 而它的回调闭包引用执行器自身，执行器结束后要等完整垃圾回收才能释放。
         super().__init__(ctx, op_name='贝果-路线执行', timeout_seconds=-1, need_check_game_win=False)
         self.store: BagelRouteStore = BagelRouteStore(self.ctx)
-        self.keycard_room: str | None = keycard_room if route_ref is None else None
-        """正式运行开房卡模式的目标房间；跑刀与试跑为 None。"""
+        self.keycard_rooms: tuple[str, ...] | None = (
+            tuple(keycard_rooms) if keycard_rooms is not None and route_ref is None else None
+        )
+        """正式运行开房卡模式本局可去的房间，可用卡多的在前；跑刀与试跑为 None。"""
+        self.keycard_room_id: str | None = None
+        """开房卡模式本局选中的房间；还没选或没有可去的房间时为 None。"""
         try:
             self.spawns: list[BagelSpawnPoint] = self.store.load_spawns()
             self.trial_route: BagelRoute | None = (
@@ -740,6 +751,8 @@ class BagelRouteWalker(BagelOperation):
         self.elevator_since: float | None = None
         """当前电梯阶段的起始时刻，用于计时。"""
         self.elevator_last_tap: float = 0.0
+        self.elevator_exit_streak: int = 0
+        """出梯阶段连续确认已离开电梯的截图数。"""
         """上次为推进对话而点按的时刻，控制每秒一次。"""
         self.capture_stats: CaptureStats = CaptureStats(ctx.controller.game_win.get_hwnd)
         self._captured_frame: MatLike | None = None
@@ -1034,15 +1047,18 @@ class BagelRouteWalker(BagelOperation):
                     self.STATUS_SPAWN_FAILED,
                     data=f'角色在{spawn.name}，路线「{route.name}」绑定的是{bound}',
                 )
-        elif self.keycard_room is not None:
+        elif self.keycard_rooms is not None:
             try:
-                route = self.store.keycard_route(self.keycard_room, spawn.spawn_id)
+                picked = self.store.pick_keycard_route(spawn.spawn_id, self.keycard_rooms)
             except BagelRouteConfigError as error:
-                log.error('贝果开房卡房间 %s 的路线配置无效：%s', self.keycard_room, error)
+                log.error('贝果开房卡房间 %s 的路线配置无效：%s', '、'.join(self.keycard_rooms), error)
                 return self.round_fail(self.STATUS_CONFIG_INVALID, data=str(error))
-            if route is None:
-                log.info('贝果出生点识别：%s 没有开启去房间 %s 的入口段', spawn.name, self.keycard_room)
+            if picked is None:
+                log.info('贝果出生点识别：%s 没有开启去可用房间 %s 的入口段',
+                         spawn.name, '、'.join(self.keycard_rooms) or '（无）')
                 return self.round_fail(self.STATUS_ANCHOR_MISS)
+            self.keycard_room_id, route = picked
+            log.info('贝果开房卡：%s 选中房间 %s', spawn.name, self.keycard_room_id)
         else:
             try:
                 route = self.store.active_route(spawn.spawn_id)
@@ -1212,6 +1228,7 @@ class BagelRouteWalker(BagelOperation):
                 self.elevator_last_tap = 0.0
                 return self.round_wait('小地图已消失，视为进入电梯', wait=0.2)
             self.elevator_phase = ELEVATOR_PHASE_EXIT
+            self.elevator_exit_streak = 0
             return self.round_wait('小地图已消失，这电梯没有楼层选项', wait=0.2)
         if self.elevator_since is None:
             self.elevator_since = self._route_time()
@@ -1258,6 +1275,7 @@ class BagelRouteWalker(BagelOperation):
         found = self._find_elevator_option(point.elevator_option)
         if found is None:
             self.elevator_phase = ELEVATOR_PHASE_EXIT
+            self.elevator_exit_streak = 0
             return self.round_wait('楼层选项已消失，准备出梯', wait=0.1)
         self.ctx.controller.click(found.rect.center)
         return self.round_wait(f'点选楼层：{found.data}', wait=0.2)
@@ -1284,8 +1302,11 @@ class BagelRouteWalker(BagelOperation):
         return None
 
     def _elevator_exit(self, point: BagelRoutePoint) -> OperationRoundResult:
-        """一直按住配置的方向往前走，直到小地图回来。不设超时。"""
-        if self.player_angle() is not None:
+        """一直按住配置的方向往前走，直到小地图回来。不设超时。
+
+        小地图回来以 `_elevator_left` 为准：只读到朝向不算，电梯里的场景可能被认成扇形。
+        """
+        if self._elevator_left():
             self._release_forward()
             self._release_backward()
             self.elevator_phase = None
@@ -1300,6 +1321,21 @@ class BagelRouteWalker(BagelOperation):
             self.input_worker.hold_forward()
         elapsed = self._route_time() - self.elevator_since
         return self.round_wait(f'出电梯 {elapsed:.1f}s', wait=0.15)
+
+    def _elevator_left(self) -> bool:
+        """本帧是否确认已离开电梯；连续 `ELEVATOR_EXIT_CONFIRM_FRAMES` 帧确认才返回 True。
+
+        一帧确认要同时满足：读到朝向；定位成功；有下一点时，定位所在层与下一点相同。
+        """
+        if self.player_angle() is None or self.locate() is None:
+            self.elevator_exit_streak = 0
+            return False
+        points = self.routes[self.route_index].points
+        if self.cursor + 1 < len(points) and points[self.cursor + 1].layer != self.position_layer:
+            self.elevator_exit_streak = 0
+            return False
+        self.elevator_exit_streak += 1
+        return self.elevator_exit_streak >= ELEVATOR_EXIT_CONFIRM_FRAMES
 
     def _release_backward(self) -> None:
         """松开后退键。"""
