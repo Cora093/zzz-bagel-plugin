@@ -27,7 +27,7 @@ from ..stats import (
     format_duration,
     format_value,
 )
-from .route_model import CONTAINER_KINDS, ELEVATOR, KEYCARD_DOOR, KIND_LABELS
+from .route_model import CONTAINER_KINDS, ELEVATOR, KEYCARD_DOOR
 from .route_store import BagelRouteConfigError
 
 if TYPE_CHECKING:
@@ -332,7 +332,6 @@ def _group_lines(
             ]
             summary = _route_text(rows, restart_seconds, global_hourly) if rows else '暂无记录'
             lines.append(f'{spawn.name} · {route.name}（{version}） · {summary}')
-            lines.extend(_container_lines(rows, global_hourly))
         if own or not routes:
             lines.append(f'{spawn.name} · 直接重开 · {_restart_text(own)}')
 
@@ -403,41 +402,6 @@ def _failure_text(rows: list[BagelRouteRecord]) -> str:
         return ''
     ordered = sorted(counts.items(), key=lambda pair: FAILURE_CATEGORIES.index(pair[0]))
     return '（' + '、'.join(f'{name} {count}' for name, count in ordered) + '）'
-
-
-def _container_lines(rows: list[BagelRouteRecord], global_hourly: float | None) -> list[str]:
-    """路线行下按点序号逐个列容器：次数、平均每次收益、平均用时、每小时和结论。
-
-    每小时 = 平均收益 ÷ 平均用时，用时从上一个容器关闭算起，含途中走路。
-    低于组内全局每小时的容器标「低于全局」，供删减容器时参考。
-    """
-    by_point: dict[int, list[BagelContainerStat]] = {}
-    for record in rows:
-        for item in record.containers:
-            by_point.setdefault(item.point, []).append(item)
-    lines: list[str] = []
-    for point in sorted(by_point):
-        items = by_point[point]
-        known = [item for item in items if item.income is not None]
-        label = KIND_LABELS.get(items[-1].kind, items[-1].kind)
-        parts = [f'└ 第 {point + 1} 点 {label}', f'{len(items)} 次']
-        hourly: float | None = None
-        if known:
-            income = _mean([float(item.income or 0) for item in known])
-            seconds = _mean([item.seconds for item in known])
-            hourly = income / seconds * 3600 if seconds > 0 else None
-            parts += [f'每次 {format_value(round(income))}', f'用时 {format_duration(seconds)}']
-            if hourly is not None:
-                parts.append(f'每小时 {format_value(round(hourly))}')
-        if len(known) < MIN_ROUNDS:
-            parts.append(CONCLUSION_FEW)
-        elif hourly is not None and global_hourly is not None and hourly <= global_hourly:
-            parts.append('低于全局')
-        skipped = sum(1 for item in items if item.low_yield)
-        if skipped:
-            parts.append(f'低出货跳过 {skipped} 次')
-        lines.append(' · '.join(parts))
-    return lines
 
 
 def _restart_text(rows: list[BagelRouteRecord]) -> str:

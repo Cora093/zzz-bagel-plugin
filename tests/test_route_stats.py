@@ -153,7 +153,7 @@ def test_run_stats_keycard_lines() -> None:
 
 
 def test_failures_and_containers_in_route_row(tmp_path: Path) -> None:
-    """路线行带失败分类，下面逐个列容器；记录写入再读回后明细不丢。"""
+    """路线行带失败分类；容器明细只进记录、不进汇总日志，写入再读回后不丢。"""
     catalog = BagelRouteStore(Mock(), tmp_path).load_catalog()
     route = catalog.keycard_route('bunless_zhibangbang', 'bunless_bae_town_east')
     assert route is not None
@@ -177,7 +177,4 @@ def test_failures_and_containers_in_route_row(tmp_path: Path) -> None:
     assert lines[0].endswith(' · 安全箱 9 格')
     row = next(index for index, line in enumerate(lines) if route.name in line)
     assert '成功率 71%（导航 1、阵亡 1）' in lines[row]
-    assert lines[row + 1].startswith('└ 第 3 点 公文包 · 5 次 · 每次 1.0K · 用时 20s')
-    assert lines[row + 1].endswith('低于全局 · 低出货跳过 5 次')
-    assert lines[row + 2].startswith('└ 第 5 点 电子保险箱 · 5 次 · 每次 180.0K · 用时 30s · 每小时 21.60M')
-    assert '低于全局' not in lines[row + 2]
+    assert not any('公文包' in line or '电子保险箱' in line for line in lines)
