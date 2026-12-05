@@ -250,26 +250,29 @@ class BagelRouteCatalog:
         problems = [self.selection_problem(spawn_id) for spawn_id in self.active]
         return [item for item in problems if item is not None]
 
-    def active_count(self, map_id: str | None = None) -> int:
+    def active_count(self, map_id: str | None = None, difficulty: str | None = None) -> int:
         """开启了跑刀路线的出生点个数。
 
         Args:
             map_id: 只数这张地图的出生点；None 表示全部地图。
+            difficulty: 只数这个难度下会出现的出生点；None 表示不限难度。
         """
         return sum(
             1 for spawn in self.spawns
             if self.active.get(spawn.spawn_id) is not None
             and (map_id is None or spawn.map_id == map_id)
+            and spawn.appears_in(difficulty)
         )
 
-    def validate_run_selection(self, map_id: str) -> int:
-        """校验全部跑刀开启选择，返回所选地图的可用出生点数。"""
+    def validate_run_selection(self, map_id: str, difficulty: str | None = None) -> int:
+        """校验全部跑刀开启选择，返回所选地图与难度下的可用出生点数。"""
         problems = self.selection_problems()
         if problems:
             raise BagelRouteConfigError('；'.join(problems))
-        count = self.active_count(map_id)
+        count = self.active_count(map_id, difficulty)
         if not count:
-            raise BagelRouteConfigError(f'{map_id}没有开启的跑刀路线，请先在路线编辑器中开启路线')
+            target = f'{map_id}{difficulty}' if difficulty else map_id
+            raise BagelRouteConfigError(f'{target}没有开启的跑刀路线，请先在路线编辑器中开启路线')
         return count
 
     def room_maps(self) -> list[str]:

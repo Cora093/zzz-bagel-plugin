@@ -161,12 +161,13 @@ class BagelSettleWarehouse(BagelOperation):
             return self.round_fail('结算后安全箱格子状态不明，停止并保留现场')
         if occupied:
             return self.round_fail('结算后安全箱仍有物资，停止并保留现场')
-        pair = screen.parse_capacity_pair(screen.read_area(
-            self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量',
-        ))
+        header = screen.read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量')
+        pair = screen.parse_capacity_pair(header)
         if pair is None:
             return self.round_retry('结算后无法核对仓库容量，停止前再看一帧', wait=0.5)
+        full_capacity = pair if '全部' in header else None
         log.info('贝果结算核验：安全箱已空，仓库 %s/%s，允许结束结算', pair[0], pair[1])
         return self.round_success(self.deposit_status, data={
             'sale_completed': self.sale_completed, 'sale_coins': self.sale_coins,
+            'warehouse_capacity': full_capacity,
         })

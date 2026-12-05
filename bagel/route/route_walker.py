@@ -441,6 +441,9 @@ CARD_PROBE_STEP_SECONDS: float = 0.2
 CARD_COUNT_PATTERN: re.Pattern[str] = re.compile(r'(\d+)\s*/\s*(\d+)')
 """刷卡条目第二行的持卡计数，如「1/1」；首位为 0 表示没带对应门禁卡。"""
 
+CARD_COUNT_READ_SECONDS: float = 2.0
+"""保留张数大于 0 且入场前库存未知时，在刷卡处等待读清持卡数的最长时间（秒）。"""
+
 FAIL_SURVEY_SECONDS: float = 3.0
 """装箱或关闭面板失败后，等 HUD 调查收益读数停稳的最长时间（秒）。
 
@@ -550,6 +553,8 @@ class BagelRouteWalker(BagelOperation):
         low_priority: Mapping[str, Collection[str]] | None = None,
         skip_low_yield: bool = False,
         difficulty: str | None = None,
+        keycard_reserve: int = 0,
+        keycard_stocks: Mapping[str, int | None] | None = None,
     ) -> None:
         """加载出生点清单并准备定位。
 
@@ -571,6 +576,9 @@ class BagelRouteWalker(BagelOperation):
             skip_low_yield: 是否按 `LOW_YIELD_SKIP_MAX` 跳过低出货容器；路线试跑默认关闭。
             difficulty: 本局难度；出生点识别只比较该难度会出现的出生点。
                 None 表示难度未知（路线试跑），比较全部出生点。
+            keycard_reserve: 开房卡模式每个房间保留张数；刷卡处持卡数不多于它时放弃刷卡，绝不消耗保留卡。
+            keycard_stocks: 入场前卡包读到的各房间持卡张数（未知为 None）；保留数大于 0 且当前房间
+                入场前库存未知时，刷卡处必须读清持卡数且大于保留数才允许长按。
 
         Raises:
             ValueError: 出生点清单无法读取，或指定路线不存在、损坏、绑定的出生点未登记。
@@ -585,6 +593,12 @@ class BagelRouteWalker(BagelOperation):
         """正式运行开房卡模式本局可去的房间，可用卡多的在前；跑刀与试跑为 None。"""
         self.keycard_room_id: str | None = None
         """开房卡模式本局选中的房间；还没选或没有可去的房间时为 None。"""
+        self.keycard_reserve: int = max(0, keycard_reserve)
+        """每个房间保留张数；刷卡处持卡数不多于它时不刷卡。"""
+        self.keycard_stocks: dict[str, int | None] = dict(keycard_stocks) if keycard_stocks is not None else {}
+        """入场前核对到的各房间持卡张数；未知为 None。"""
+        self.card_observed_count: int | None = None
+        """本局刷卡处拦截时读到的持卡数，用于回传给应用更新库存。"""
         try:
             self.spawns: list[BagelSpawnPoint] = self.store.load_spawns()
             self.trial_route: BagelRoute | None = (
@@ -656,6 +670,8 @@ class BagelRouteWalker(BagelOperation):
         """还没长按时刷卡条目消失的起始时刻。"""
         self.card_stable_since: float | None = None
         """刷卡条目与 F 键开始连续对准的时刻；未对准时为 None。"""
+        self.card_count_wait_since: float | None = None
+        """保留张数大于 0 且入场前库存未知时，等刷卡处读清持卡数的起始时刻。"""
         self.card_hold_lost_since: float | None = None
         """长按中刷卡条目整条消失的起始时刻；条目在时为 None。"""
         self.card_hold_lost_count: int = 0
@@ -1438,6 +1454,8 @@ class BagelRouteWalker(BagelOperation):
         self._adopt_screenshot(op)
         if result.success:
             return self.round_success('电子保险箱已解锁')
+        if result.status == self.STATUS_DEFEATED:
+            return self.round_fail(self.STATUS_DEFEATED)
         return self.round_recoverable_fail(f'电子保险箱解锁失败：{result.status}')
 
     def _prepare_safe_open(self, op: BagelOperation) -> OperationRoundResult | None:
@@ -1551,12 +1569,52 @@ class BagelRouteWalker(BagelOperation):
         count = self._card_count(text)
         if count is not None and count > 0:
             self.card_seen_loaded = True
+        if count is not None:
+            self.card_count_wait_since = None
         if count == 0:
             self._release_forward()
+            self.card_observed_count = 0
             if self.card_pressed:
                 return self._card_spent(now, text)
             log.info('贝果刷卡处还没长按就显示持卡数为 0：%s', text)
             return self.round_fail(self.STATUS_KEYCARD_MISSING, data=text)
+        if count is not None and count <= self.keycard_reserve:
+            self._release_forward()
+            self.card_observed_count = count
+            if self.card_pressed:
+                log.info(
+                    '贝果刷卡处长按过后持卡数已降至保留张数以内（%s <= %s），不再重按：%s',
+                    count, self.keycard_reserve, text,
+                )
+                self._reset_point_state()
+                return self.round_recoverable_fail(
+                    f'刷卡后持卡数仅剩 {count} 张（保留 {self.keycard_reserve} 张），门是否刷开不明',
+                )
+            log.info(
+                '贝果刷卡处持卡数 %s 不多于保留张数 %s，放弃刷卡：%s',
+                count, self.keycard_reserve, text,
+            )
+            return self.round_fail(self.STATUS_KEYCARD_MISSING, data=text)
+        if (
+            count is None
+            and self.keycard_reserve > 0
+            and not self.card_pressed
+            and self._room_stock_unknown()
+        ):
+            self._release_forward()
+            self.card_stable_since = None
+            if self.card_count_wait_since is None:
+                self.card_count_wait_since = now
+            if now - self.card_count_wait_since < CARD_COUNT_READ_SECONDS:
+                return self.round_wait('持卡数未读清，确认高于保留张数前不刷卡', wait=0.2)
+            self._reset_point_state()
+            log.info(
+                '贝果刷卡处 %.1f 秒内未读清持卡数且入场前库存未知（保留 %s 张），放弃刷卡：%s',
+                CARD_COUNT_READ_SECONDS, self.keycard_reserve, text,
+            )
+            return self.round_recoverable_fail(
+                f'刷卡处未能读清持卡数，为保留 {self.keycard_reserve} 张门禁卡放弃刷卡',
+            )
         waiting = self._prepare_interaction('card_reader')
         if waiting is not None:
             self.card_stable_since = None
@@ -1768,6 +1826,12 @@ class BagelRouteWalker(BagelOperation):
         if not ys:
             return None
         return ys[0], frame.text_at(ys[0])
+
+    def _room_stock_unknown(self) -> bool:
+        """当前开房卡房间入场前库存是否未知（卡包没读清或未传入）。"""
+        if self.keycard_room_id is None:
+            return True
+        return self.keycard_stocks.get(self.keycard_room_id) is None
 
     @staticmethod
     def _card_count(text: str) -> int | None:
@@ -2121,6 +2185,8 @@ class BagelRouteWalker(BagelOperation):
             self._last_result_centers = op.result_centers
             return self.round_success('已入箱')
         self._last_result_centers = ()
+        if result.status == self.STATUS_DEFEATED:
+            return self.round_fail(self.STATUS_DEFEATED)
         return self._fail_after_survey(f'入箱失败：{result.status}')
 
     def _low_yield_max(self) -> int | None:
@@ -2220,6 +2286,8 @@ class BagelRouteWalker(BagelOperation):
                 self.survey_value = survey
             self._record_container(survey)
             return self.round_success('已关闭面板')
+        if result.status == self.STATUS_DEFEATED:
+            return self.round_fail(self.STATUS_DEFEATED)
         return self._fail_after_survey(f'关闭面板失败：{result.status}')
 
     def _fail_after_survey(self, reason: str) -> OperationRoundResult:
@@ -2251,7 +2319,7 @@ class BagelRouteWalker(BagelOperation):
         if self.fail_survey_started is None:
             self.fail_survey_started = now
         if self.is_bagel_result():
-            return self._finish_fail('已是失败结算画面')
+            return self._finish_fail('已是失败结算画面', defeated=True)
         if self._has('搜查安全箱'):
             return self._finish_fail('搜查面板仍开着，不读底栏')
         value: int | None = None
@@ -2269,16 +2337,19 @@ class BagelRouteWalker(BagelOperation):
             return self._finish_fail(f'{FAIL_SURVEY_SECONDS:.0f} 秒内读数未停稳')
         return self.round_wait('等调查收益读数停稳', wait=FAIL_SURVEY_WAIT)
 
-    def _finish_fail(self, skipped: str | None) -> OperationRoundResult:
-        """恢复失败画面，按原失败原因结束本局。
+    def _finish_fail(self, skipped: str | None, *, defeated: bool = False) -> OperationRoundResult:
+        """恢复失败画面，按原失败原因或阵亡状态结束本局。
 
         Args:
             skipped: 没有采用补读结果的原因；已采用时为 None。
+            defeated: 补读期间是否已确认进入失败结算（阵亡）画面。
         """
         if skipped is not None:
             log.info('贝果失败前补读调查收益：%s，沿用最后一次读数 %s', skipped, format_value(self.survey_value))
         if self.fail_screenshot is not None:
             self.last_screenshot_time, self.last_screenshot = self.fail_screenshot
+        if defeated:
+            return self.round_fail(self.STATUS_DEFEATED, data=self.fail_reason)
         return self.round_recoverable_fail(self.fail_reason or self.STATUS_FAIL_SURVEY)
 
     @node_from(from_name='按类型交互', status='已完成')
@@ -3254,6 +3325,7 @@ class BagelRouteWalker(BagelOperation):
         self.card_released_at = None
         self.card_spent_since = None
         self.card_stable_since = None
+        self.card_count_wait_since = None
         self.card_lost_since = None
         self.card_hold_lost_since = None
         self.card_hold_lost_count = 0
@@ -3373,6 +3445,7 @@ class BagelRouteWalker(BagelOperation):
         self.select_since = None
         self.door_missing_at = None
         self.card_stable_since = None
+        self.card_count_wait_since = None
         self.card_hold_lost_since = None
         if self.card_hold_started is not None:
             self.card_hold_started = None

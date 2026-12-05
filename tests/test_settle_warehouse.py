@@ -146,3 +146,99 @@ def test_failure_limit_ignores_route(monkeypatch: pytest.MonkeyPatch) -> None:
         assert app.consecutive_failures == 0
     app.consecutive_failures = 2
     assert app._defeat_limit_subject() == '连续失败 2 局'
+
+
+def test_verify_warehouse_capacity_reports_full_tab_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """结算末尾读到「全部(x/y)」时返回仓库容量；非「全部」筛选返回 None 以免误当全仓。"""
+    op = settle.BagelSettleWarehouse(Mock(), False)
+    monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
+    monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _: ())
+    monkeypatch.setattr(settle.screen, 'read_area', lambda *args: '全部(279/280)')
+    res_full = op.verify_warehouse_capacity()
+    assert res_full.is_success and res_full.data['warehouse_capacity'] == (279, 280)
+
+    monkeypatch.setattr(settle.screen, 'read_area', lambda *args: '门禁卡(12/280)')
+    res_partial = op.verify_warehouse_capacity()
+    assert res_partial.is_success and res_partial.data['warehouse_capacity'] is None
+
+
+@pytest.mark.parametrize('branch', ['limit', 'cards_out', 'card_error'])
+def test_decide_defeat_rounds_closes_round_on_all_stopping_branches(
+    monkeypatch: pytest.MonkeyPatch, branch: str,
+) -> None:
+    """失败结算后达到上限、门禁卡用完或买卡异常停仓时，都必须写路线记录并发失败通知。"""
+    from one_dragon.base.config.notify_config import NotifyDetailMode
+
+    ctx = Mock()
+    ctx.current_instance_idx = 0
+    ctx.run_context.is_context_stop = False
+    ctx.run_context.is_app_need_notify.return_value = True
+    ctx.notify_config.enable_notify = True
+    ctx.notify_config.title = '测试通知'
+    ctx.notify_config.merge_error_immediate_notify = False
+    ctx.notify_config.get_app_detail_mode.return_value = NotifyDetailMode.ERROR_ONLY.value.value
+
+    app = bagel_app.BagelApp(ctx, Mock(), Mock())
+    app.config = Mock(
+        mode='keycard', run_difficulty='高危', is_keycard=True,
+        max_consecutive_failures=1 if branch == 'limit' else 3,
+        keycard_reserve=0, auto_buy_keycard=False, buy_keycard_limit=10,
+    )
+    app.consecutive_failures = 1
+    app.failure_reason = '贝果局内流程失败：卡位'
+    app._round_failure = ('贝果局内流程失败', app.failure_reason)
+    app._round_map_id = '城郊幻境'
+    app._round_stop = (2, 'beacon')
+    settle_img = Mock()
+    app._round_settle_screenshot = settle_img
+    app._stats.start_round(1)
+    app._stats.set_outcome(bagel_app.stats.OUTCOME_FAILED)
+
+    recorded: list[object] = []
+    monkeypatch.setattr(app._route_recorder, 'append', recorded.append)
+    if branch == 'cards_out':
+        monkeypatch.setattr(app, '_card_decision', Mock(return_value=(True, app.STATUS_CARDS_OUT)))
+    elif branch == 'card_error':
+        monkeypatch.setattr(app, '_card_decision', Mock(return_value=(False, '仓库已满')))
+
+    result = app.decide_defeat_rounds()
+    assert result.is_fail is (branch != 'cards_out')
+    assert len(recorded) == 1
+    assert app._route_rounds == 1
+    ctx.push_service.push_async.assert_called_once()
+    pushed = ctx.push_service.push_async.call_args.kwargs
+    assert '第 1 次入场 · 失败' in pushed['content']
+    assert pushed['image'] is settle_img
+
+
+def test_loading_defeat_advances_attempt_number_for_next_round(monkeypatch: pytest.MonkeyPatch) -> None:
+    """加载期间已阵亡时本局已消耗入场序号，下一局不再复用「第 1 次入场」。"""
+    app = bagel_app.BagelApp(Mock(), Mock(), Mock())
+    app.config = Mock(
+        is_keycard=False, map_name='黑水基地', run_difficulty='高危',
+        auto_clean_warehouse=False, clean_filter_groups=Mock(return_value=()),
+        max_consecutive_failures=3,
+    )
+    app.initial_clear_pending = False
+    app.screenshot = Mock()  # type: ignore[method-assign]
+    app.round_by_find_area = Mock(return_value=Mock(is_success=False))  # type: ignore[method-assign]
+    enter_op = Mock()
+    enter_op.card_stock = None
+    enter_op.execute.return_value = OperationResult(True, '已进入黑水基地高危')
+    monkeypatch.setattr(bagel_app, 'BagelEnter', Mock(return_value=enter_op))
+    monkeypatch.setattr(bagel_app, 'is_bagel_result', lambda _op: True)
+
+    first_enter = app.enter()
+    assert first_enter.is_success
+    assert app.attempts == 1
+    assert app._stats.current is not None and app._stats.current.attempt == 1
+    assert app.check_spawn().status == bagel_app.BagelOperation.STATUS_DEFEATED
+    app._stats.set_outcome(bagel_app.stats.OUTCOME_FAILED)
+    first_round = app._stats.finish_round()
+    assert first_round is not None and first_round.attempt == 1
+
+    # 下一局入场，序号递增为 2。
+    second_enter = app.enter()
+    assert second_enter.is_success
+    assert app.attempts == 2
+    assert app._stats.current is not None and app._stats.current.attempt == 2
