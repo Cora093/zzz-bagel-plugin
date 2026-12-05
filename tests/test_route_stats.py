@@ -3,6 +3,7 @@
 import json
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
 
 from bagel.defs import DIFFICULTY_HARD, DIFFICULTY_HAZARD, MODE_KEYCARD, MODE_RUN
@@ -18,6 +19,7 @@ from bagel.stats import (
     OUTCOME_FAILED,
     OUTCOME_SUCCESS,
     OUTCOME_UNSUPPORTED,
+    BagelContainerStat,
     BagelRunStats,
 )
 
@@ -25,17 +27,27 @@ from bagel.stats import (
 def _record(
     now: datetime, map_id: str, mode: str, difficulty: str, spawn_id: str | None, outcome: str,
     route: BagelRoute | None = None, room_id: str | None = None, card_used: bool = False,
-    seconds: float = 60, income: int | None = 1000,
+    seconds: float = 60, income: int | None = 1000, safe_capacity: int | None = None,
+    fail: tuple[str, int | None, str | None] | None = None,
+    containers: list[BagelContainerStat] | None = None,
 ) -> BagelRouteRecord:
-    """按需填字段的一局记录。"""
+    """按需填字段的一局记录；``fail`` 为（失败状态, 停下的点序号, 点类型）。"""
     return BagelRouteRecord(
-        ended_at=now.isoformat(), instance=1, mode=mode, difficulty=difficulty, map_id=map_id,
+        ended_at=now.isoformat(), instance=1, plugin_version='0.8.0',
+        mode=mode, difficulty=difficulty, map_id=map_id,
         spawn_id=spawn_id,
         route_source=route.source if route is not None else None,
         route_id=route.route_id if route is not None else None,
         route_name=route.name if route is not None else None,
         route_version=route_version(route) if route is not None else None,
-        room_id=room_id, card_used=card_used, outcome=outcome, seconds=seconds, income=income,
+        room_id=room_id, card_used=card_used, outcome=outcome, seconds=seconds,
+        route_seconds=None if route is None else seconds - 30, income=income, sold=False,
+        safe_capacity=safe_capacity,
+        fail_status=fail[0] if fail is not None else None,
+        fail_reason='测试' if fail is not None else None,
+        fail_point=fail[1] if fail is not None else None,
+        fail_kind=fail[2] if fail is not None else None,
+        containers=containers or [],
     )
 
 
@@ -138,3 +150,34 @@ def test_run_stats_keycard_lines() -> None:
     summary = run.summary(None)
     assert summary is not None
     assert '开房卡：用卡 1 张 · 买卡 3 张' in summary
+
+
+def test_failures_and_containers_in_route_row(tmp_path: Path) -> None:
+    """路线行带失败分类，下面逐个列容器；记录写入再读回后明细不丢。"""
+    catalog = BagelRouteStore(Mock(), tmp_path).load_catalog()
+    route = catalog.keycard_route('bunless_zhibangbang', 'bunless_bae_town_east')
+    assert route is not None
+    now = datetime.now().astimezone()
+    safe = BagelContainerStat(point=4, kind='electronic_safe', seconds=30, income=180_000)
+    bag = BagelContainerStat(point=2, kind='briefcase', seconds=20, income=1_000, low_yield=True)
+    common: dict[str, Any] = {'route': route, 'room_id': 'bunless_zhibangbang', 'safe_capacity': 9}
+    history = BagelRouteRecorder(Mock(), tmp_path / 'records.jsonl')
+    for _ in range(5):
+        history.append(_record(now, '城郊幻境', MODE_KEYCARD, DIFFICULTY_HAZARD, route.spawn_id, OUTCOME_SUCCESS,
+                               card_used=True, income=200_000, containers=[bag, safe], **common))
+    history.append(_record(now, '城郊幻境', MODE_KEYCARD, DIFFICULTY_HAZARD, route.spawn_id, OUTCOME_FAILED,
+                           fail=('贝果撤离失败', 3, 'beacon'), income=0, **common))
+    history.append(_record(now, '城郊幻境', MODE_KEYCARD, DIFFICULTY_HAZARD, route.spawn_id, OUTCOME_FAILED,
+                           fail=('贝果局内流程失败', 3, 'beacon'), income=0, **common))
+    history.append(_record(now, '城郊幻境', MODE_KEYCARD, DIFFICULTY_HAZARD, None, OUTCOME_UNSUPPORTED,
+                           seconds=20, income=0))
+    records = history.load(now)
+    assert records[0].containers == [bag, safe]
+    lines = report_lines(records, catalog)
+    assert lines[0].endswith(' · 安全箱 9 格')
+    row = next(index for index, line in enumerate(lines) if route.name in line)
+    assert '成功率 71%（导航 1、阵亡 1）' in lines[row]
+    assert lines[row + 1].startswith('└ 第 3 点 公文包 · 5 次 · 每次 1.0K · 用时 20s')
+    assert lines[row + 1].endswith('低于全局 · 低出货跳过 5 次')
+    assert lines[row + 2].startswith('└ 第 5 点 电子保险箱 · 5 次 · 每次 180.0K · 用时 30s · 每小时 21.60M')
+    assert '低于全局' not in lines[row + 2]

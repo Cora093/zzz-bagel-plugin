@@ -153,6 +153,22 @@ def format_red(counts: dict[str, int]) -> str:
 
 
 @dataclass
+class BagelContainerStat:
+    """路线里一个容器的收益与用时，只用于路线数据记录。"""
+
+    point: int
+    """路线点序号，从 0 开始；路线末尾原地处理的容器等于路线点数。"""
+    kind: str
+    """点类型，如 ``electronic_safe``、``briefcase``；路线末尾原地处理时为识别到的交互类型。"""
+    seconds: float
+    """从上一个容器关闭（第一个容器从出生点识别完成）到本容器关闭的用时，已扣除暂停。"""
+    income: int | None
+    """关闭面板后的 HUD 调查收益减上一次读数；这次或上一次没读到时为 None。"""
+    low_yield: bool = False
+    """按低出货跳过了搬运和全部拾取。"""
+
+
+@dataclass
 class BagelRound:
     """一局的计时、收益与物品。"""
 
@@ -167,6 +183,8 @@ class BagelRound:
     """开房卡本局去的房间名；跑刀、没选到房间的局为 None。"""
     card_used: bool = False
     """本局刷卡完成，用掉了一张门禁卡。"""
+    sold: bool = False
+    """本局结算时触发了出售。"""
 
 
 class BagelRunStats:
@@ -202,6 +220,10 @@ class BagelRunStats:
         if self.current is not None:
             self.finish_round()
         self.current = BagelRound(attempt=attempt, started=self._now())
+
+    def clock(self) -> float:
+        """扣除暂停后的时钟（秒），用于量某一段的用时。"""
+        return self._now()
 
     def pause(self) -> None:
         """任务暂停；重复调用只按第一次计时。"""
@@ -328,6 +350,8 @@ class BagelRunStats:
     def record_sale(self, coins: int | None) -> None:
         """记录一次出售所得；读不到时只计次数。"""
         self.sale_count += 1
+        if self.current is not None:
+            self.current.sold = True
         if coins is None:
             self.sale_unknown += 1
             log.info('贝果出售统计：本次出售获得未读到；累计出售 %s 次', self.sale_count)

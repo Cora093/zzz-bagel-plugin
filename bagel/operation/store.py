@@ -133,6 +133,8 @@ class BagelStoreSafe(BagelOperation):
         self.low_yield_max: int | None = low_yield_max
         """还没决定是否按格数跳过时为上限；数清格数或已经拖过一件后为 None。"""
         self.low_yield_first_item: tuple[int, str, str] | None = low_yield_first_item
+        self.safe_capacity: int | None = None
+        """本次识别到的安全箱可用格数（不含挂锁格）；没识别到安全箱时为 None。"""
         """还没决定是否按第 1 格跳过时为规则；判定结束或已经拖过一件后为 None。"""
         self._first_item_wait_since: float | None = None
         """格数符合额外规则、开始等第 1 格确认的时刻（operation_usage_time）；未开始为 None。"""
@@ -438,14 +440,17 @@ class BagelStoreSafe(BagelOperation):
         if low_yield is not None:
             return low_yield
         if not results:
-            if inspect_safe_slots(screen) is None:
+            empty_safe = inspect_safe_slots(screen)
+            if empty_safe is None:
                 return self._wait_for_safe_slots()
+            self.safe_capacity = empty_safe.capacity
             self._safe_unknown_rounds = 0
             status = self.STATUS_DONE if self.moved or self.acted else self.STATUS_EMPTY
             return self._finish_collection(status)
         safe = inspect_safe_slots(screen)
         if safe is None:
             return self._wait_for_safe_slots()
+        self.safe_capacity = safe.capacity
         safes = inspect_occupied(screen, SAFE_SLOT_CENTERS, safe.occupied)
         self._log_recognized_items('安全箱', safes)
         choice = choose_store_action(
