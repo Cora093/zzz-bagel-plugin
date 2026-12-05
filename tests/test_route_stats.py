@@ -51,12 +51,19 @@ def _record(
     )
 
 
-def test_keycard_history_with_bad_line(tmp_path: Path) -> None:
-    """同一出生点跑两个房间，中间一条坏记录不影响两条路线的局数。"""
+def test_keycard_history_skips_bad_bytes_and_v1_records(tmp_path: Path) -> None:
+    """损坏字节和旧 v1 记录均被忽略并在 prune 时清理，不影响同出生点多房间汇总。"""
     ctx = Mock()
     catalog = BagelRouteStore(ctx, tmp_path).load_catalog()
     history = BagelRouteRecorder(ctx, tmp_path / 'records.jsonl')
     now = datetime.now().astimezone()
+    old_v1 = {
+        'version': 1, 'ended_at': now.isoformat(), 'instance': 1, 'map_id': '城郊幻境', 'spawn_id': None,
+        'route_source': None, 'route_id': None, 'route_name': None, 'route_version': None,
+        'outcome': OUTCOME_UNSUPPORTED, 'seconds': 60, 'income': 0, 'red': {},
+    }
+    history.path().write_text(json.dumps(old_v1, ensure_ascii=False) + '\n', encoding='utf-8')
+
     names = []
     for room_id in ('bunless_zhibangbang', 'bunless_storage_2f'):
         route = catalog.keycard_route(room_id, 'bunless_bae_town_east')
@@ -71,18 +78,19 @@ def test_keycard_history_with_bad_line(tmp_path: Path) -> None:
                 file.write(b'\xff\n')
 
     records = history.load(now)
+    assert len(records) == 2
     history.prune(now)
-    assert b'\xff' not in history.path().read_bytes()
+    raw = history.path().read_bytes()
+    assert b'\xff' not in raw and len(raw.decode('utf-8').splitlines()) == 2
     assert history.load(now) == records
     lines = report_lines(records, catalog)
-    assert lines[0].startswith('城郊幻境 · 开房卡 · 高危 · ')
-    assert '2 局' in lines[0]
+    assert lines[0].startswith('城郊幻境 · 开房卡 · 高危 · ') and '2 局' in lines[0]
     for name in names:
         assert any(name in line and '1 局 · 成功率 100%' in line for line in lines)
 
 
-def test_groups_split_by_mode_and_difficulty(tmp_path: Path) -> None:
-    """同一地图的跑刀与开房卡、不同难度各成一组，直接重开用时只在组内平均。"""
+def test_groups_split_by_mode_difficulty_and_spawn_visibility(tmp_path: Path) -> None:
+    """按地图/模式/难度分组并独立统计重开均值；困难组仅列困难可见出生点。"""
     catalog = BagelRouteStore(Mock(), tmp_path).load_catalog()
     now = datetime.now().astimezone()
     records = [
@@ -98,32 +106,12 @@ def test_groups_split_by_mode_and_difficulty(tmp_path: Path) -> None:
     assert '直接重开平均 1m40s（1 局）' in headers[0]
     assert '直接重开平均 3m20s（1 局）' in headers[1]
 
-
-def test_hard_group_skips_spawns_absent_in_difficulty(tmp_path: Path) -> None:
-    """黑水基地困难组只列困难会出现的出生点。"""
-    catalog = BagelRouteStore(Mock(), tmp_path).load_catalog()
-    now = datetime.now().astimezone()
-    lines = report_lines([_record(now, '黑水基地', MODE_RUN, DIFFICULTY_HARD, None, OUTCOME_FAILED)], catalog)
+    hard_lines = report_lines([_record(now, '黑水基地', MODE_RUN, DIFFICULTY_HARD, None, OUTCOME_FAILED)], catalog)
     hard = {spawn.name for spawn in catalog.spawns if spawn.map_id == '黑水基地' and spawn.appears_in(DIFFICULTY_HARD)}
     absent = {spawn.name for spawn in catalog.spawns if spawn.map_id == '黑水基地'} - hard
     assert absent
-    listed = {line.split(' · ')[0] for line in lines[1:]}
-    assert listed <= hard
-    assert not listed & absent
-
-
-def test_v1_records_dropped(tmp_path: Path) -> None:
-    """升级后旧版本记录读不到，清理时删掉。"""
-    history = BagelRouteRecorder(Mock(), tmp_path / 'records.jsonl')
-    now = datetime.now().astimezone()
-    old = {'version': 1, 'ended_at': now.isoformat(), 'instance': 1, 'map_id': '城郊幻境', 'spawn_id': None,
-           'route_source': None, 'route_id': None, 'route_name': None, 'route_version': None,
-           'outcome': OUTCOME_UNSUPPORTED, 'seconds': 60, 'income': 0, 'red': {}}
-    history.path().write_text(json.dumps(old, ensure_ascii=False) + '\n', encoding='utf-8')
-    history.append(_record(now, '城郊幻境', MODE_RUN, DIFFICULTY_HAZARD, None, OUTCOME_UNSUPPORTED))
-    assert len(history.load(now)) == 1
-    history.prune(now)
-    assert len(history.path().read_text(encoding='utf-8').splitlines()) == 1
+    listed = {line.split(' · ')[0] for line in hard_lines[1:]}
+    assert listed <= hard and not (listed & absent)
 
 
 def test_run_stats_keycard_lines() -> None:
@@ -148,8 +136,7 @@ def test_run_stats_keycard_lines() -> None:
     assert ' · 失败局 · 无力野人镇芝邦邦餐厅 · 未刷门 · ' in rounds[2]
     run.record_cards_bought(3)
     summary = run.summary(None)
-    assert summary is not None
-    assert '开房卡：用卡 1 张 · 买卡 3 张' in summary
+    assert summary is not None and '开房卡：用卡 1 张 · 买卡 3 张' in summary
 
 
 def test_failures_and_containers_in_route_row(tmp_path: Path) -> None:
