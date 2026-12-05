@@ -239,12 +239,16 @@ class BagelApp(ZApplication):
             self._route_recorder.append(BagelRouteRecord(
                 ended_at=now_iso(),
                 instance=self.ctx.current_instance_idx,
+                mode=self.config.mode,
+                difficulty=self.config.run_difficulty,
                 map_id=self._round_map_id,
                 spawn_id=self._round_spawn.spawn_id if self._round_spawn is not None else None,
                 route_source=route.source if route is not None else None,
                 route_id=route.route_id if route is not None else None,
                 route_name=route.name if route is not None else None,
                 route_version=route_stats.route_version(route) if route is not None else None,
+                room_id=self._round_room,
+                card_used=self._round_room is not None and self._round_card_swiped,
                 outcome=finished.outcome,
                 seconds=round(finished.seconds, 1),
                 income=finished.income,
@@ -692,6 +696,7 @@ class BagelApp(ZApplication):
                 continue
             self._buy_pending[room_id] = self._held_before_buy(room_id)
             self._cards_bought += count
+            self._stats.record_cards_bought(count)
             self._swipe_disabled.discard(room_id)
             self._card_stocks[room_id] = None
         self._stock_known = False
@@ -776,6 +781,8 @@ class BagelApp(ZApplication):
         self._round_map_id = walker.spawn.map_id if walker.spawn is not None else walker.last_map_id
         self._round_card_swiped = walker.card_swiped
         self._round_room = walker.keycard_room_id
+        if self._round_room is not None:
+            self._stats.set_keycard(self._room_names.get(self._round_room, self._round_room), walker.card_swiped)
         if self._round_room is not None and walker.card_swiped:
             self._room_swipes[self._round_room] = self._room_swipes.get(self._round_room, 0) + 1
         self._round_pickup_presses = walker.pickup_presses

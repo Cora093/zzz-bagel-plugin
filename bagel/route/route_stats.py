@@ -1,4 +1,4 @@
-"""贝果路线数据记录：每局一行写入本地文件，任务结束按出生点输出汇总表，不参与流程判断。
+"""贝果路线数据记录：每局一行写入本地文件，任务结束按地图、模式、难度分组，组内按出生点输出汇总表，不参与流程判断。
 
 记录放在 ``plugin_data/<APP_ID>/route_records.jsonl``，所有实例写同一个文件，只保留近 7 天。
 汇总表判断每个出生点跑路线好还是直接重开好，判据见 ``extra_hourly``。
@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 from one_dragon.utils.log_utils import log
 
-from ..defs import get_plugin_data_dir
+from ..defs import DIFFICULTIES, MODE_KEYCARD, MODE_RUN, get_plugin_data_dir
 from ..stats import (
     OUTCOME_SUCCESS,
     OUTCOME_UNSUPPORTED,
@@ -31,8 +31,11 @@ if TYPE_CHECKING:
     from .route_model import BagelRoute
     from .route_store import BagelRouteCatalog
 
-RECORD_VERSION: int = 1
-"""记录格式版本；字段含义变化时递增。"""
+RECORD_VERSION: int = 2
+"""记录格式版本；字段含义变化时递增。v2 加了模式、难度、房间和是否用卡。"""
+
+MODE_LABELS: dict[str, str] = {MODE_RUN: '跑刀', MODE_KEYCARD: '开房卡'}
+"""汇总表里模式的显示名。"""
 
 RETENTION_DAYS: int = 7
 """记录保留天数，也是汇总表的统计范围。"""
@@ -66,6 +69,10 @@ class BagelRouteRecord:
     ended_at: str
     """局结束的本地时间，ISO 格式。"""
     instance: int
+    mode: str
+    """本局的模式：``run`` 跑刀、``keycard`` 开房卡。"""
+    difficulty: str
+    """本局进入的难度。"""
     map_id: str | None
     """地图；入场后没定位成功时为 None。"""
     spawn_id: str | None
@@ -75,6 +82,10 @@ class BagelRouteRecord:
     route_id: str | None
     route_name: str | None
     route_version: str | None
+    room_id: str | None
+    """开房卡本局去的房间；跑刀、没选到房间的局为 None。"""
+    card_used: bool
+    """本局刷卡完成，用掉了一张门禁卡。"""
     outcome: str
     seconds: float
     """从零携带入场到返回入口的用时，已扣除暂停，含出售。"""
@@ -208,21 +219,43 @@ def extra_hourly(income: float, seconds: float, restart_seconds: float | None) -
 
 
 def report_lines(records: list[BagelRouteRecord], catalog: BagelRouteCatalog) -> list[str]:
-    """按地图、出生点生成汇总表，每行一条日志。
+    """按「地图 × 模式 × 难度」分组，组内按出生点生成汇总表，每行一条日志。
+
+    跑刀和开房卡、不同难度的收益和用时差别大，全局每小时和直接重开用时都在组内算。
 
     Args:
         records: 保留期内的记录。
         catalog: 当前路线设置；只统计各出生点当前开启路线的当前版本。
     """
+    groups = sorted(
+        {(record.map_id, record.mode, record.difficulty) for record in records if record.map_id is not None},
+        key=_group_order,
+    )
     lines: list[str] = []
-    map_ids = sorted({record.map_id for record in records if record.map_id is not None})
-    for map_id in map_ids:
-        lines.extend(_map_lines(map_id, [record for record in records if record.map_id == map_id], catalog))
+    for map_id, mode, difficulty in groups:
+        rows = [
+            record for record in records
+            if (record.map_id, record.mode, record.difficulty) == (map_id, mode, difficulty)
+        ]
+        lines.extend(_group_lines(map_id, mode, difficulty, rows, catalog))
     return lines
 
 
-def _map_lines(map_id: str, records: list[BagelRouteRecord], catalog: BagelRouteCatalog) -> list[str]:
-    """先汇总全图，再按出生点和实际开启的路线分别统计。"""
+def _group_order(group: tuple[str | None, str, str]) -> tuple[str, int, int]:
+    """组的顺序：地图名，再跑刀在前，难度从低到高。"""
+    map_id, mode, difficulty = group
+    modes = list(MODE_LABELS)
+    return (
+        map_id or '',
+        modes.index(mode) if mode in modes else len(modes),
+        DIFFICULTIES.index(difficulty) if difficulty in DIFFICULTIES else len(DIFFICULTIES),
+    )
+
+
+def _group_lines(
+    map_id: str, mode: str, difficulty: str, records: list[BagelRouteRecord], catalog: BagelRouteCatalog,
+) -> list[str]:
+    """先汇总整组，再按出生点和本模式开启的路线分别统计。"""
     known = [record for record in records if record.income is not None]
     known_seconds = sum(record.seconds for record in known)
     global_hourly = (
@@ -235,12 +268,19 @@ def _map_lines(map_id: str, records: list[BagelRouteRecord], catalog: BagelRoute
         if restart_seconds is not None else '直接重开暂无记录'
     )
     hourly_text = format_value(None if global_hourly is None else round(global_hourly))
-    lines = [f'{map_id} · 近 {RETENTION_DAYS} 天 {len(records)} 局 · 全局每小时 {hourly_text} · {restart_text}']
+    mode_text = MODE_LABELS.get(mode, mode)
+    lines = [
+        f'{map_id} · {mode_text} · {difficulty} · 近 {RETENTION_DAYS} 天 {len(records)} 局 · '
+        f'全局每小时 {hourly_text} · {restart_text}'
+    ]
 
     for spawn in catalog.spawns:
         if spawn.map_id != map_id:
             continue
-        routes = _spawn_routes(catalog, spawn.spawn_id)
+        own = [record for record in restarts if record.spawn_id == spawn.spawn_id]
+        if not spawn.appears_in(difficulty) and not own:
+            continue
+        routes = _spawn_routes(catalog, spawn.spawn_id, mode)
         for route in routes:
             version = route_version(route)
             rows = [
@@ -250,7 +290,6 @@ def _map_lines(map_id: str, records: list[BagelRouteRecord], catalog: BagelRoute
             ]
             summary = _route_text(rows, restart_seconds, global_hourly) if rows else '暂无记录'
             lines.append(f'{spawn.name} · {route.name}（{version}） · {summary}')
-        own = [record for record in restarts if record.spawn_id == spawn.spawn_id]
         if own or not routes:
             lines.append(f'{spawn.name} · 直接重开 · {_restart_text(own)}')
 
@@ -260,11 +299,13 @@ def _map_lines(map_id: str, records: list[BagelRouteRecord], catalog: BagelRoute
     return lines
 
 
-def _spawn_routes(catalog: BagelRouteCatalog, spawn_id: str) -> list[BagelRoute]:
-    """列出出生点开启的跑刀路线及各房间可执行的组合路线。"""
-    ref = catalog.active_ref(spawn_id)
-    route = catalog.route(ref) if ref is not None else None
-    routes = [route] if route is not None and catalog.selection_problem(spawn_id) is None else []
+def _spawn_routes(catalog: BagelRouteCatalog, spawn_id: str, mode: str) -> list[BagelRoute]:
+    """列出出生点在本模式下开启的路线：跑刀是开启的跑刀路线，开房卡是各房间可执行的组合路线。"""
+    if mode != MODE_KEYCARD:
+        ref = catalog.active_ref(spawn_id)
+        route = catalog.route(ref) if ref is not None else None
+        return [route] if route is not None and catalog.selection_problem(spawn_id) is None else []
+    routes: list[BagelRoute] = []
     for room_id, selection in catalog.keycard.items():
         if selection.entries.get(spawn_id) is None:
             continue

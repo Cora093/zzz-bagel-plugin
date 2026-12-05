@@ -1,9 +1,12 @@
 """检查路线历史从写入到按出生点汇总的结果。"""
 
+import json
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from bagel.defs import DIFFICULTY_HARD, DIFFICULTY_HAZARD, MODE_KEYCARD, MODE_RUN
+from bagel.route.route_model import BagelRoute
 from bagel.route.route_stats import (
     BagelRouteRecord,
     BagelRouteRecorder,
@@ -11,7 +14,29 @@ from bagel.route.route_stats import (
     route_version,
 )
 from bagel.route.route_store import BagelRouteStore
-from bagel.stats import OUTCOME_SUCCESS
+from bagel.stats import (
+    OUTCOME_FAILED,
+    OUTCOME_SUCCESS,
+    OUTCOME_UNSUPPORTED,
+    BagelRunStats,
+)
+
+
+def _record(
+    now: datetime, map_id: str, mode: str, difficulty: str, spawn_id: str | None, outcome: str,
+    route: BagelRoute | None = None, room_id: str | None = None, card_used: bool = False,
+    seconds: float = 60, income: int | None = 1000,
+) -> BagelRouteRecord:
+    """按需填字段的一局记录。"""
+    return BagelRouteRecord(
+        ended_at=now.isoformat(), instance=1, mode=mode, difficulty=difficulty, map_id=map_id,
+        spawn_id=spawn_id,
+        route_source=route.source if route is not None else None,
+        route_id=route.route_id if route is not None else None,
+        route_name=route.name if route is not None else None,
+        route_version=route_version(route) if route is not None else None,
+        room_id=room_id, card_used=card_used, outcome=outcome, seconds=seconds, income=income,
+    )
 
 
 def test_keycard_history_with_bad_line(tmp_path: Path) -> None:
@@ -24,9 +49,9 @@ def test_keycard_history_with_bad_line(tmp_path: Path) -> None:
     for room_id in ('bunless_zhibangbang', 'bunless_storage_2f'):
         route = catalog.keycard_route(room_id, 'bunless_bae_town_east')
         assert route is not None
-        history.append(BagelRouteRecord(
-            now.isoformat(), 1, '城郊幻境', route.spawn_id, route.source, route.route_id, route.name,
-            route_version(route), OUTCOME_SUCCESS, 60, 1000,
+        history.append(_record(
+            now, '城郊幻境', MODE_KEYCARD, DIFFICULTY_HAZARD, route.spawn_id, OUTCOME_SUCCESS,
+            route=route, room_id=room_id, card_used=True,
         ))
         names.append(route.name)
         if len(names) == 1:
@@ -38,6 +63,78 @@ def test_keycard_history_with_bad_line(tmp_path: Path) -> None:
     assert b'\xff' not in history.path().read_bytes()
     assert history.load(now) == records
     lines = report_lines(records, catalog)
+    assert lines[0].startswith('城郊幻境 · 开房卡 · 高危 · ')
     assert '2 局' in lines[0]
     for name in names:
         assert any(name in line and '1 局 · 成功率 100%' in line for line in lines)
+
+
+def test_groups_split_by_mode_and_difficulty(tmp_path: Path) -> None:
+    """同一地图的跑刀与开房卡、不同难度各成一组，直接重开用时只在组内平均。"""
+    catalog = BagelRouteStore(Mock(), tmp_path).load_catalog()
+    now = datetime.now().astimezone()
+    records = [
+        _record(now, '城郊幻境', MODE_RUN, DIFFICULTY_HAZARD, None, OUTCOME_UNSUPPORTED, seconds=100, income=0),
+        _record(now, '城郊幻境', MODE_KEYCARD, DIFFICULTY_HAZARD, None, OUTCOME_UNSUPPORTED, seconds=200, income=0),
+        _record(now, '黑水基地', MODE_RUN, DIFFICULTY_HAZARD, None, OUTCOME_FAILED),
+        _record(now, '黑水基地', MODE_RUN, DIFFICULTY_HARD, None, OUTCOME_FAILED),
+    ]
+    headers = [line for line in report_lines(records, catalog) if ' · 近 ' in line]
+    assert [line.split(' · 近 ')[0] for line in headers] == [
+        '城郊幻境 · 跑刀 · 高危', '城郊幻境 · 开房卡 · 高危', '黑水基地 · 跑刀 · 困难', '黑水基地 · 跑刀 · 高危',
+    ]
+    assert '直接重开平均 1m40s（1 局）' in headers[0]
+    assert '直接重开平均 3m20s（1 局）' in headers[1]
+
+
+def test_hard_group_skips_spawns_absent_in_difficulty(tmp_path: Path) -> None:
+    """黑水基地困难组只列困难会出现的出生点。"""
+    catalog = BagelRouteStore(Mock(), tmp_path).load_catalog()
+    now = datetime.now().astimezone()
+    lines = report_lines([_record(now, '黑水基地', MODE_RUN, DIFFICULTY_HARD, None, OUTCOME_FAILED)], catalog)
+    hard = {spawn.name for spawn in catalog.spawns if spawn.map_id == '黑水基地' and spawn.appears_in(DIFFICULTY_HARD)}
+    absent = {spawn.name for spawn in catalog.spawns if spawn.map_id == '黑水基地'} - hard
+    assert absent
+    listed = {line.split(' · ')[0] for line in lines[1:]}
+    assert listed <= hard
+    assert not listed & absent
+
+
+def test_v1_records_dropped(tmp_path: Path) -> None:
+    """升级后旧版本记录读不到，清理时删掉。"""
+    history = BagelRouteRecorder(Mock(), tmp_path / 'records.jsonl')
+    now = datetime.now().astimezone()
+    old = {'version': 1, 'ended_at': now.isoformat(), 'instance': 1, 'map_id': '城郊幻境', 'spawn_id': None,
+           'route_source': None, 'route_id': None, 'route_name': None, 'route_version': None,
+           'outcome': OUTCOME_UNSUPPORTED, 'seconds': 60, 'income': 0, 'red': {}}
+    history.path().write_text(json.dumps(old, ensure_ascii=False) + '\n', encoding='utf-8')
+    history.append(_record(now, '城郊幻境', MODE_RUN, DIFFICULTY_HAZARD, None, OUTCOME_UNSUPPORTED))
+    assert len(history.load(now)) == 1
+    history.prune(now)
+    assert len(history.path().read_text(encoding='utf-8').splitlines()) == 1
+
+
+def test_run_stats_keycard_lines() -> None:
+    """开房卡局的日志写房间和是否用卡，摘要写用卡和买卡张数；跑刀局不写。"""
+    run = BagelRunStats()
+    with patch('bagel.stats.log') as log:
+        run.start_round(1)
+        run.set_outcome(OUTCOME_SUCCESS)
+        run.finish_round()
+        assert '开房卡' not in (run.summary(None) or '')
+        run.start_round(2)
+        run.set_keycard('风蚀公路汽车旅馆二层', True)
+        run.set_outcome(OUTCOME_SUCCESS)
+        run.finish_round()
+        run.start_round(3)
+        run.set_keycard('无力野人镇芝邦邦餐厅', False)
+        run.set_outcome(OUTCOME_FAILED)
+        run.finish_round()
+    rounds = [call.args[0] % call.args[1:] for call in log.info.call_args_list]
+    assert ' · 成功 · 调查收益' in rounds[0]
+    assert ' · 成功 · 风蚀公路汽车旅馆二层 · 用卡 1 · ' in rounds[1]
+    assert ' · 失败局 · 无力野人镇芝邦邦餐厅 · 未刷门 · ' in rounds[2]
+    run.record_cards_bought(3)
+    summary = run.summary(None)
+    assert summary is not None
+    assert '开房卡：用卡 1 张 · 买卡 3 张' in summary
