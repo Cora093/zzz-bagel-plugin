@@ -2,7 +2,6 @@
 
 from datetime import datetime
 
-import pytest
 from one_dragon.base.config.notify_config import NotifyDetailMode, NotifyLifecycleMode
 
 from bagel.defs import DIFFICULTY_HAZARD, MODE_KEYCARD, MODE_RUN
@@ -33,20 +32,26 @@ ALL = NotifyDetailMode.ALL.value.value
 MERGE = NotifyDetailMode.MERGE.value.value
 
 
-@pytest.mark.parametrize(('mode', 'failed', 'immediate', 'expected'), [
-    (OFF, False, True, (False, False)),
-    (OFF, True, True, (False, False)),
-    (ERROR_ONLY, False, True, (False, False)),
-    (ERROR_ONLY, True, False, (True, True)),
-    (ALL, False, False, (True, True)),
-    (ALL, True, False, (True, True)),
-    (MERGE, False, True, (True, False)),
-    (MERGE, True, True, (True, True)),
-    (MERGE, True, False, (True, False)),
-])
-def test_round_plan(mode: str, failed: bool, immediate: bool, expected: tuple[bool, bool]) -> None:
-    """节点设置决定每局通知：仅失败只发失败局，合并时失败局看立即通知开关。"""
-    assert round_plan(mode, failed, immediate) == expected
+def test_round_and_outcome_plan() -> None:
+    """节点设置决定每局通知：仅失败只发失败局，合并时失败局看立即通知开关；跳过未完成/重开局。"""
+    cases = (
+        (OFF, False, True, (False, False)),
+        (OFF, True, True, (False, False)),
+        (ERROR_ONLY, False, True, (False, False)),
+        (ERROR_ONLY, True, False, (True, True)),
+        (ALL, False, False, (True, True)),
+        (ALL, True, False, (True, True)),
+        (MERGE, False, True, (True, False)),
+        (MERGE, True, True, (True, True)),
+        (MERGE, True, False, (True, False)),
+    )
+    for mode, failed, immediate, expected in cases:
+        assert round_plan(mode, failed, immediate) == expected, (mode, failed, immediate)
+
+    assert is_notified_outcome(OUTCOME_SUCCESS)
+    assert is_notified_outcome(OUTCOME_FAILED)
+    assert not is_notified_outcome(OUTCOME_UNSUPPORTED)
+    assert not is_notified_outcome(OUTCOME_UNFINISHED)
 
 
 def test_summary_plan() -> None:
@@ -57,14 +62,6 @@ def test_summary_plan() -> None:
         assert summary_plan(lifecycle, OFF) == SUMMARY_PUSH
         assert summary_plan(lifecycle, ERROR_ONLY) == SUMMARY_PUSH
         assert summary_plan(lifecycle, MERGE) == SUMMARY_POOL
-
-
-def test_notified_outcomes() -> None:
-    """直接重开和未完成的局不发每局通知。"""
-    assert is_notified_outcome(OUTCOME_SUCCESS)
-    assert is_notified_outcome(OUTCOME_FAILED)
-    assert not is_notified_outcome(OUTCOME_UNSUPPORTED)
-    assert not is_notified_outcome(OUTCOME_UNFINISHED)
 
 
 def _record(mode: str, outcome: str, fail: tuple[str, int | None, str | None, str] | None = None) -> BagelRouteRecord:
@@ -101,14 +98,13 @@ def test_success_text_keycard() -> None:
     ]
 
 
-def test_failure_text_run() -> None:
-    """失败局写失败分类与停下的点、原因第一段和连续失败；跑刀没有房间行。"""
+def test_failure_text_with_and_without_record() -> None:
+    """失败局写失败分类、点位、原因首段和连续失败；缺记录时省略地图与失败位置仍可发出。"""
     finished = BagelRound(attempt=38, started=0, income=0, outcome=OUTCOME_FAILED, seconds=112)
     record = _record(MODE_RUN, OUTCOME_FAILED, (
         BagelOperation.STATUS_ROUND_FAILED, 6, 'beacon', '贝果局内流程失败：定位丢失超过 10 秒；坐标 (1,2)',
     ))
-    text = round_text(finished, record, None, [], 1, 3)
-    assert text.splitlines() == [
+    assert round_text(finished, record, None, [], 1, 3).splitlines() == [
         '贝果计划 · 第 38 次入场 · 失败',
         '城郊幻境 · 跑刀 · 高危 · 未识别出生点',
         '失败：导航，停在第 7 点（途径点）',
@@ -116,11 +112,8 @@ def test_failure_text_run() -> None:
         '连续失败 1/3 · 本局用时 1m52s',
     ]
 
-
-def test_failure_text_without_record() -> None:
-    """写记录出错时正文少写地图和失败位置，仍能发出。"""
-    finished = BagelRound(attempt=3, started=0, outcome=OUTCOME_FAILED, seconds=30, room='无力野人镇芝邦邦餐厅')
-    assert round_text(finished, None, None, [], 2, 3).splitlines() == [
+    no_record = BagelRound(attempt=3, started=0, outcome=OUTCOME_FAILED, seconds=30, room='无力野人镇芝邦邦餐厅')
+    assert round_text(no_record, None, None, [], 2, 3).splitlines() == [
         '贝果计划 · 第 3 次入场 · 失败',
         '房间：无力野人镇芝邦邦餐厅 · 未刷门',
         '连续失败 2/3 · 本局用时 30s',

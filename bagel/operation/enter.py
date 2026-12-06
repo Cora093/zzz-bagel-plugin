@@ -40,7 +40,7 @@ from .store_carried import read_carried_backpack
 from .transfer import carried_slot_state
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
@@ -68,6 +68,7 @@ class BagelEnter(BagelOperation):
         difficulty: str = DEFAULT_DIFFICULTY, map_name: str = MAP_JANUS,
         check_card_stock: bool = False, card_rooms: Sequence[tuple[str, str]] = (), card_reserve: int = 0,
         card_unavailable: Collection[str] = (), card_need_groups: Sequence[Collection[str]] = (),
+        card_buy_pending: Mapping[str, int] | None = None,
     ) -> None:
         """正式应用首次入场允许清空并重建快捷手册入口；独立工具默认复用现有贝果页。
 
@@ -78,6 +79,7 @@ class BagelEnter(BagelOperation):
             card_reserve: 保留张数；持有张数不多于它就按没有可用的卡处理。全部房间都没有可用的卡时不入场。
             card_unavailable: 照常读张数、但不算作可用的房间。
             card_need_groups: 各出生点能去的房间；某组都没有可用的卡时不入场，由调用方先买卡。
+            card_buy_pending: 已自动买卡、尚未核验到账的房间 -> 买前张数；入场前必须读清并确认增加。
         """
         timeout = 660 if allow_clear_loadout else 240
         super().__init__(ctx, op_name='贝果-入场', timeout_seconds=timeout + (120 if check_card_stock else 0))
@@ -85,6 +87,7 @@ class BagelEnter(BagelOperation):
         self.card_reserve: int = card_reserve
         self.card_unavailable: frozenset[str] = frozenset(card_unavailable)
         self.card_need_groups: tuple[frozenset[str], ...] = tuple(frozenset(group) for group in card_need_groups)
+        self.card_buy_pending: dict[str, int] = dict(card_buy_pending) if card_buy_pending else {}
         self.check_card_stock: bool = check_card_stock
         self.card_stock: KeycardStock | None = None
         """本次入场核对到的各房间门禁卡张数；没核对或一个房间都没读到为 None。"""
@@ -466,6 +469,7 @@ class BagelEnter(BagelOperation):
         result = BagelCheckKeycard(
             self.ctx, self.map_name, self.card_rooms, from_prepare=True,
             reserve=self.card_reserve, unavailable=self.card_unavailable, need_groups=self.card_need_groups,
+            buy_pending=self.card_buy_pending,
         ).execute()
         self.screenshot()
         if isinstance(result.data, KeycardStock):

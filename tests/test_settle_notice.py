@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 import yaml
 from one_dragon.utils import str_utils
 
@@ -38,36 +37,26 @@ def _areas() -> dict[tuple[str, str], dict]:
 AREAS = _areas()
 
 
-@pytest.mark.parametrize('screen', SETTLE_NOTICE_SCREENS)
-def test_notice_screen_has_title_and_confirm(screen: str) -> None:
-    """每个结算提示都要有可识别的标题和可点击的确认按钮。"""
-    for name in ('标题', '确认'):
-        area = AREAS[(screen, name)]
-        assert area.get('text'), (screen, name)
-    assert AREAS[(screen, '标题')].get('id_mark')
+def test_notice_screens_structure_and_mutual_exclusion() -> None:
+    """每个结算提示都有可识别标题与确认按钮，且两套提示标题互不误匹配。"""
+    for screen in SETTLE_NOTICE_SCREENS:
+        for name in ('标题', '确认'):
+            assert AREAS[(screen, name)].get('text'), (screen, name)
+        assert AREAS[(screen, '标题')].get('id_mark'), screen
 
-
-@pytest.mark.parametrize('key', list(OBSERVED), ids=lambda key: '/'.join(key))
-def test_observed_text_inside_area(key: tuple[str, str]) -> None:
-    """实机画面上的文字框完整落在区域内，并按区域的 LCS 门槛命中。"""
-    area = AREAS[(key[0], key[1].split('-')[0])]
-    text, (x1, y1, x2, y2) = OBSERVED[key]
-    left, top, right, bottom = area['pc_rect']
-    assert left <= x1 and top <= y1 and x2 <= right and y2 <= bottom, (key, area['pc_rect'])
-    assert str_utils.find_by_lcs(area['text'], text, percent=area.get('lcs_percent', 0.7))
-
-
-def test_notice_titles_do_not_match_each_other() -> None:
-    """两个提示的标题文字互不命中，免得点错画面的确认按钮。"""
     first, second = SETTLE_NOTICE_SCREENS[0], SETTLE_NOTICE_SCREENS[1]
-    a = AREAS[(first, '标题')]
-    b = AREAS[(second, '标题')]
+    a, b = AREAS[(first, '标题')], AREAS[(second, '标题')]
     assert not str_utils.find_by_lcs(a['text'], b['text'], percent=a.get('lcs_percent', 0.7))
     assert not str_utils.find_by_lcs(b['text'], a['text'], percent=b.get('lcs_percent', 0.7))
 
 
-def test_auction_confirm_excludes_go_to_auction() -> None:
-    """双按钮样式下，确认区域不能盖到左边的「前往竞拍」，免得点进拍卖玩法。"""
+def test_notice_observed_rects_and_button_separation() -> None:
+    """实机文字框落在区域内且按 LCS 命中；双按钮下确认区域不覆盖左侧「前往竞拍」。"""
+    for key, (text, (x1, y1, x2, y2)) in OBSERVED.items():
+        area = AREAS[(key[0], key[1].split('-')[0])]
+        left, top, right, bottom = area['pc_rect']
+        assert left <= x1 and top <= y1 and x2 <= right and y2 <= bottom, (key, area['pc_rect'])
+        assert str_utils.find_by_lcs(area['text'], text, percent=area.get('lcs_percent', 0.7)), key
+
     left, _top, _right, _bottom = AREAS[('贝果-竞拍卡转化提示', '确认')]['pc_rect']
-    go_right = 882  # settle_auction_coin_notice_two_buttons.webp 里「前往竞拍」文字框右界
-    assert go_right < left
+    assert left > 882  # settle_auction_coin_notice_two_buttons.webp 里「前往竞拍」右界

@@ -43,27 +43,19 @@ def _wait(predicate, timeout: float = 2.0) -> None:
         time.sleep(0.002)
 
 
-def test_back_to_back_steps_keep_rest(worker: tuple[BagelInputWorker, _Keys]) -> None:
-    """上一步一松键就请求下一步，按下也要等停顿满。"""
-    w, keys = worker
-    for _ in range(4):
-        _wait(lambda: not w.forward_step_active())
-        assert w.step_forward(0.03)
-    _wait(lambda: not w.forward_step_active())
-    rests = keys.rests()
-    assert len(rests) == 3
-    assert min(rests) >= STEP_REST_SECONDS
-
-
-def test_hold_then_step_releases_and_rests(worker: tuple[BagelInputWorker, _Keys]) -> None:
-    """持续前进中改为短按：先松键，停顿满了才按下这一步。"""
+def test_forward_steps_and_hold_transition_keep_rest(worker: tuple[BagelInputWorker, _Keys]) -> None:
+    """持续前进切短按以及连续短按，每次松键后都等停顿满才再次按下。"""
     w, keys = worker
     w.hold_forward()
     _wait(lambda: w.forward_held_seconds() is not None)
-    assert w.step_forward(0.03)
+    for _ in range(3):
+        _wait(lambda: not w.forward_step_active())
+        assert w.step_forward(0.03)
     _wait(lambda: not w.forward_step_active())
-    assert [e[0] for e in keys.events] == ['down', 'up', 'down', 'up']
-    assert keys.rests()[0] >= STEP_REST_SECONDS
+    assert [e[0] for e in keys.events] == ['down', 'up'] * 4
+    rests = keys.rests()
+    assert len(rests) == 3
+    assert min(rests) >= STEP_REST_SECONDS
 
 
 def test_trusted_initial_ratio_lifts_warmup_cap_and_chunks_large_turn(
@@ -405,36 +397,38 @@ def test_worker_uses_shared_samples_then_falls_back(monkeypatch: pytest.MonkeyPa
     worker._loop()
 
 
-@pytest.mark.parametrize('stop', [False, True], ids=['暂停恢复', '停止'])
-def test_inflight_capture_invalidated_on_pause_or_stop(stop: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_inflight_capture_invalidated_on_pause_or_stop(monkeypatch: pytest.MonkeyPatch) -> None:
     """第三次读数即将判稳时暂停或停止，即使截图随后成功也不能下发。"""
     monkeypatch.setattr(input_worker.threading.Thread, 'start', lambda self: None)
-    now = [100.0]
-    monkeypatch.setattr(input_worker, 'time', Mock(perf_counter=lambda: now[0]))
-    sent = Mock()
-    sampler = Mock()
-    worker = input_worker._TurnWorker(sent, sampler)
-    monkeypatch.setattr(worker._thread, 'join', lambda timeout: None)
-    worker.submit(90.0)
-    worker._history.extend([0.0, 0.0])
-    now[0] += 0.06
+    for stop in (False, True):
+        now = [100.0]
+        monkeypatch.setattr(input_worker, 'time', Mock(perf_counter=lambda cur=now: cur[0]))
+        sent = Mock()
+        sampler = Mock()
+        worker = input_worker._TurnWorker(sent, sampler)
+        monkeypatch.setattr(worker._thread, 'join', lambda timeout: None)
+        worker.submit(90.0)
+        worker._history.extend([0.0, 0.0])
+        now[0] += 0.06
 
-    def capture() -> float:
-        if stop:
-            worker.stop()
-        else:
-            worker.set_paused(True)
-            worker.submit(90.0)
-            assert worker._target is None
-            worker.set_paused(False)
-            worker.submit(90.0, sample=input_worker.HeadingSample(100.0, 0.0))
-            assert worker._target is None
-        return 0.0
+        def capture(is_stop: bool = stop, cur_worker=worker) -> float:
+            if is_stop:
+                cur_worker.stop()
+            else:
+                cur_worker.set_paused(True)
+                cur_worker.submit(90.0)
+                assert cur_worker._target is None
+                cur_worker.set_paused(False)
+                cur_worker.submit(90.0, sample=input_worker.HeadingSample(100.0, 0.0))
+                assert cur_worker._target is None
+            return 0.0
 
-    sampler.side_effect = capture
-    worker._wake = Mock()
-    worker._wake.wait.side_effect = (lambda _: worker.stop() if sampler.called else None)
-    worker._loop()
-    sampler.assert_called_once()
-    sent.assert_not_called()
-    assert not worker._history
+        sampler.side_effect = capture
+        worker._wake = Mock()
+        worker._wake.wait.side_effect = lambda _, cur_worker=worker, cur_sampler=sampler: (
+            cur_worker.stop() if cur_sampler.called else None
+        )
+        worker._loop()
+        sampler.assert_called_once()
+        sent.assert_not_called()
+        assert not worker._history

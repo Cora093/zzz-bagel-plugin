@@ -2,8 +2,6 @@
 
 import re
 
-import pytest
-
 from bagel.defs import PLUGIN_DIR
 from bagel.route.route_model import (
     KIND_COLORS,
@@ -13,23 +11,20 @@ from bagel.route.route_model import (
 )
 
 
-def test_data_chassis_point_round_trip() -> None:
-    """数据机箱点能读写，中文名是「数据机箱」。"""
+def test_point_round_trip_and_interaction_kind() -> None:
+    """数据机箱点能读写并显示中文名；具体容器归到所属交互类别，其余原样返回。"""
     point = BagelRoutePoint.from_dict({'x': 225, 'y': 226, 'layer': '黑水基地/Layer01_4', 'kind': 'data_chassis'})
     assert point.to_dict()['kind'] == 'data_chassis'
     assert KIND_LABELS['data_chassis'] == '数据机箱'
 
-
-@pytest.mark.parametrize(('kind', 'expected'), [
-    ('data_chassis', 'mechanical_safe'),
-    ('mechanical_safe', 'mechanical_safe'),
-    ('briefcase', 'box'),
-    ('box', 'box'),
-    ('door', 'door'),
-])
-def test_interaction_kind(kind: str, expected: str) -> None:
-    """具体类别归到所属容器，其余类型原样返回。"""
-    assert interaction_kind(kind) == expected
+    for kind, expected in (
+        ('data_chassis', 'mechanical_safe'),
+        ('mechanical_safe', 'mechanical_safe'),
+        ('briefcase', 'box'),
+        ('box', 'box'),
+        ('door', 'door'),
+    ):
+        assert interaction_kind(kind) == expected, kind
 
 
 def _js_object_keys(html: str, name: str) -> set[str]:

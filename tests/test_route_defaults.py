@@ -3,9 +3,11 @@
 from pathlib import Path
 from unittest.mock import Mock
 
+import pytest
 import yaml
 
-from bagel.route.route_store import BagelRouteStore
+from bagel import app as bagel_app
+from bagel.route.route_store import BagelRouteConfigError, BagelRouteStore
 
 BLACKWATER_ENABLED: dict[str, str] = {
     'blackwater_maintenance_sewer': '设备检修站下水道-默认',
@@ -47,3 +49,28 @@ def test_upgrade_enables_defaults_only_for_unrecorded_spawns(tmp_path: Path) -> 
     written = yaml.safe_load((tmp_path / 'route_settings.yml').read_text(encoding='utf-8'))
     assert written['active_routes']['blackwater_warehouse_ne']['route_id'] == '仓储区右上角-默认'
     assert written['active_routes']['blackwater_warehouse_sw'] is None
+
+
+def test_blackwater_hard_rejects_when_only_hazard_spawns_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """黑水困难只开启两个仓储区高危路线时，按地图与难度计数为 0，启动检查拒绝开始。"""
+    store = BagelRouteStore(Mock(), data_dir=tmp_path)
+    store.load_catalog()
+    for spawn_id in ('blackwater_maintenance_tops', 'blackwater_maintenance_sewer', 'blackwater_maintenance_d23'):
+        store.set_active_route(spawn_id, None)
+    catalog = store.load_catalog()
+    assert catalog.active_count('黑水基地', '高危') == 2
+    assert catalog.active_count('黑水基地', '困难') == 0
+    assert catalog.validate_run_selection('黑水基地', '高危') == 2
+    with pytest.raises(BagelRouteConfigError, match='黑水基地困难没有开启的跑刀路线'):
+        catalog.validate_run_selection('黑水基地', '困难')
+
+    app = bagel_app.BagelApp(Mock(), Mock(), Mock())
+    app.config = Mock(
+        is_keycard=False, map_name='黑水基地', run_difficulty='困难',
+        validate=Mock(),
+    )
+    monkeypatch.setattr(bagel_app, 'BagelRouteStore', Mock(return_value=store))
+    result = app.check_ready()
+    assert result.is_fail and '黑水基地困难没有开启的跑刀路线' in (result.status or '')
