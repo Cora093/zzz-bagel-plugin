@@ -1,0 +1,16 @@
+name: 功能建议
+description: 希望新增或调整的功能
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: 想解决什么问题
+      description: 现在遇到的不便，或想做到的事。
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: 期望的做法
+      description: 有想法就写，没有可留空。

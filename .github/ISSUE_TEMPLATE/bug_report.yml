@@ -1,0 +1,47 @@
+name: 问题反馈
+description: 运行中卡住、报错或结果不对
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 卡在哪一步，应该是什么结果。
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 插件版本
+      description: 在插件商店或 plugin.json 里查看。
+      placeholder: 例如 0.6.6
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 玩法
+      options:
+        - 跑刀
+        - 开房卡
+        - 其他
+  - type: input
+    id: role
+    attributes:
+      label: 所用角色
+      placeholder: 例如 安比
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: 日志
+      description: 日志默认在程序目录的 `.log/` 下。把出问题前后的部分贴在这里，或拖入文件。
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: 截图
+      description: 日志里提示的现场截图，以及设置页截图。有就附上，可直接拖入。
