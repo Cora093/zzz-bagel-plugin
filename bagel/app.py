@@ -634,7 +634,7 @@ class BagelApp(ZApplication):
             return True, self.STATUS_CONTINUE
         if self._buy_unconfirmed:
             names = '、'.join(self._room_names.get(room_id, room_id) for room_id in self._buy_unconfirmed)
-            return False, f'自动买卡后「{names}」的门禁卡张数没有增加，停止任务；请到仓库核对门禁卡和金币'
+            return False, f'自动买卡后「{names}」的门禁卡张数没有增加，停止任务；请到仓库核对门禁卡和齿轮硬币'
         orders = self._purchase_orders()
         if orders:
             log.info('贝果开房卡：%s 能去的房间都没有可用的卡，准备去商店给 %s 补卡',
