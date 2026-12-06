@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from html import escape
 from typing import TYPE_CHECKING
 
@@ -125,10 +126,14 @@ NON_HAZARD_ROUTE_HINT: str = '雅努斯幻境打困难和常规要换路线。�
 """雅努斯幻境非高危换路线提醒：弹窗和启动检查共用。其他地图没有非高危默认路线，不提醒。"""
 
 
+_BOLD_PATTERN = re.compile(r'\*\*(.+?)\*\*')
+
+
 def _linked(body: str) -> str:
-    """转义使用说明正文，并把反馈入口网址做成可点击的链接。"""
+    """转义使用说明正文，把 `**…**` 渲染为粗体，并把反馈入口网址做成可点击的链接。"""
     url = usage.ISSUES_URL
-    return escape(body).replace(url, f'<a href="{url}">{url}</a>')
+    html = _BOLD_PATTERN.sub(r'<b>\1</b>', escape(body))
+    return html.replace(url, f'<a href="{url}">{url}</a>')
 
 
 class _UsageDialog(MessageBoxBase):
