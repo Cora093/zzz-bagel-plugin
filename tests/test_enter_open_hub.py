@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from unittest.mock import Mock
 
-import pytest
-
 from bagel.operation.enter import BagelEnter
 
 
@@ -28,23 +26,20 @@ def _enter(*, prepare_shortcut_entry: bool = True, allow_world_recovery: bool = 
     return enter
 
 
-@pytest.mark.parametrize('page', ['prepare', 'map', 'main'])
-def test_prepare_shortcut_exits_bagel_pages_before_transport(page: str) -> None:
+def test_prepare_shortcut_exits_bagel_pages_before_transport() -> None:
     """需要快捷手册入口时，停在备战/选图/主页面应先点返回退出，不直接进传送。"""
-    enter = _enter(prepare_shortcut_entry=True)
-    enter._at_main_page = Mock(return_value=(page == 'main'))
-    enter._has = Mock(
-        side_effect=lambda area, screen=None: (
-            (page == 'prepare' and area == '预设组合' and screen == '贝果-备战')
-            or (page == 'map' and area == '前往备战' and screen == '贝果-选图')
-        ),
-    )
-
-    result = enter.open_hub()
-
-    assert result == ('wait', '退出贝果页面以准备快捷手册入口')
-    enter.round_by_click_area.assert_called_once_with('菜单', '返回')
-    enter.round_success.assert_not_called()
+    for page in ('prepare', 'map', 'main'):
+        enter = _enter(prepare_shortcut_entry=True)
+        enter._at_main_page = Mock(return_value=(page == 'main'))
+        enter._has = Mock(
+            side_effect=lambda area, screen=None, cur=page: (
+                (cur == 'prepare' and area == '预设组合' and screen == '贝果-备战')
+                or (cur == 'map' and area == '前往备战' and screen == '贝果-选图')
+            ),
+        )
+        assert enter.open_hub() == ('wait', '退出贝果页面以准备快捷手册入口'), page
+        enter.round_by_click_area.assert_called_once_with('菜单', '返回')
+        enter.round_success.assert_not_called()
 
 
 def test_prepare_shortcut_accepts_compendium_fallback_after_exit() -> None:

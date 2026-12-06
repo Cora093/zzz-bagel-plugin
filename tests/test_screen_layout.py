@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 import yaml
 from one_dragon.utils import str_utils
 
@@ -55,19 +54,18 @@ def _areas() -> dict[tuple[str, str], dict]:
 AREAS = _areas()
 
 
-@pytest.mark.parametrize('key', list(OBSERVED), ids=lambda key: '/'.join(key))
-def test_observed_text_inside_area(key: tuple[str, str]) -> None:
+def test_observed_text_inside_area() -> None:
     """3.4 画面上的文字框完整落在区域内；有区域文字的按区域的 LCS 门槛命中。"""
-    area = AREAS[key]
-    text, (x1, y1, x2, y2) = OBSERVED[key]
-    left, top, right, bottom = area['pc_rect']
-    assert left <= x1 and top <= y1 and x2 <= right and y2 <= bottom, (key, area['pc_rect'])
-    if area.get('text') and key != ('贝果-选图', '选中地图'):
-        assert str_utils.find_by_lcs(area['text'], text, percent=area.get('lcs_percent', 0.7))
+    for key, (text, (x1, y1, x2, y2)) in OBSERVED.items():
+        area = AREAS[key]
+        left, top, right, bottom = area['pc_rect']
+        assert left <= x1 and top <= y1 and x2 <= right and y2 <= bottom, (key, area['pc_rect'])
+        if area.get('text') and key != ('贝果-选图', '选中地图'):
+            assert str_utils.find_by_lcs(area['text'], text, percent=area.get('lcs_percent', 0.7)), key
 
 
-@pytest.mark.parametrize(('screen', 'name', 'text'), NOT_MATCH)
-def test_area_rejects_other_text(screen: str, name: str, text: str) -> None:
+def test_area_rejects_other_text() -> None:
     """区域文字不会被同位置的其他文字命中。"""
-    area = AREAS[(screen, name)]
-    assert not str_utils.find_by_lcs(area['text'], text, percent=area.get('lcs_percent', 0.7))
+    for screen, name, text in NOT_MATCH:
+        area = AREAS[(screen, name)]
+        assert not str_utils.find_by_lcs(area['text'], text, percent=area.get('lcs_percent', 0.7)), (screen, name, text)
