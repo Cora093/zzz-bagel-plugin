@@ -142,7 +142,7 @@ class BagelDeposit(BagelOperation):
             if safe_after < self.safe_before:
                 return self.round_fail(
                     f'仅部分入仓，安全箱 {self.safe_before} -> {safe_after} 格，'
-                    '停止并保留现场核对物资去向',
+                    '停止并保留现场核对物品去向',
                 )
             if pair is not None and pair[0] >= pair[1]:
                 self._full_waits += 1
@@ -178,7 +178,7 @@ class BagelDeposit(BagelOperation):
                 return self.round_fail('入仓后无法核对仓库容量，停止并保留现场')
             # 正式结算允许满仓合并堆叠；独立入仓工具保留原保护。
             if pair[0] >= pair[1] and not self.return_on_remaining:
-                return self.round_fail('满仓后安全箱清空但仓库占用未变，不能证明物资已入仓')
+                return self.round_fail('满仓后安全箱清空但仓库占用未变，不能证明物品已入仓')
         log.info(
             '贝果入仓确认：安全箱 %s -> 0 格，仓库占用 %s -> %s',
             self.safe_before, self.warehouse_before, warehouse_after,

@@ -1141,7 +1141,7 @@ function spawnOptions(selectedId) {
 }
 
 // 路线用途：'' 跑刀路线；'entry:<房间>' 开房卡入口段；'room:<房间>' 开房卡房间段。
-// 表单里先选大类（跑刀／开房卡），开房卡再选段和卡房，提交时拼回这个字符串。
+// 表单里先选大类（跑刀／开房卡），开房卡再选段和房间，提交时拼回这个字符串。
 function selectOptions(options, selected) {
   return options.map(([value, label]) => '<option value="' + escapeHtml(value) + '"' + (value === selected ? ' selected' : '')
     + '>' + escapeHtml(label) + '</option>').join('');
@@ -1155,7 +1155,7 @@ function purposeFields(purpose) {
     + '<div id="formKeycardFields">'
     + '<label class="field">段<select id="formSegment">'
     + selectOptions([['entry', '入口段'], ['room', '房间段']], keycard ? keycard.segment : 'entry') + '</select></label>'
-    + '<label class="field">卡房<select id="formRoom">'
+    + '<label class="field">房间<select id="formRoom">'
     + selectOptions(rooms.map(r => [r.room_id, r.name]), keycard ? keycard.room : '') + '</select></label>'
     + '</div>';
 }
@@ -2084,7 +2084,7 @@ function renderHud() {
   const focus = focusedLayer();
   const cursor = state.hoverMap ? ' · 光标 (' + state.hoverMap[0] + ', ' + state.hoverMap[1] + ')' : '';
   if (state.recording) {
-    hud.textContent = '录制中 · 1 途径点 2 电子箱 3 机械箱 4 普通箱 5 门 6 电梯 7 房卡门 · 退格 删上一个点';
+    hud.textContent = '录制中 · 1 途径点 2 电子保险箱 3 机械保险箱 4 普通箱子 5 门 6 电梯 7 房卡门 · 退格 删上一个点';
   } else if (state.dragPoint >= 0 && state.dragMoved && route && route.points[state.dragPoint]) {
     const p = route.points[state.dragPoint];
     hud.textContent = '拖动第 ' + (state.dragPoint + 1) + ' 点 → (' + p.x + ', ' + p.y + ')';

@@ -138,7 +138,7 @@ class BagelCleanWarehouse(BagelOperation):
             if self._safe_before is None:
                 return self.round_fail('安全箱格子状态不明，不能批量出售，停止并保留现场')
             if self._safe_before and not self.allow_safe_items:
-                return self.round_fail('安全箱仍有物资，不能批量出售，停止并保留现场')
+                return self.round_fail('安全箱里仍有物品，不能批量出售，停止并保留现场')
             self._safe_was_clear = not self._safe_before
             self._warehouse_before = self._warehouse_count()
             if self._warehouse_before is None:
@@ -287,7 +287,7 @@ class BagelCleanWarehouse(BagelOperation):
             if safe_after is None:
                 return self.round_fail('出售后安全箱状态不明，停止并保留现场')
             if not self.allow_safe_items and safe_after:
-                return self.round_fail('出售后安全箱出现物资，停止并保留现场')
+                return self.round_fail('出售后安全箱里出现物品，停止并保留现场')
             if self.allow_safe_items and (
                 self._safe_before is None or not set(safe_after).issubset(self._safe_before)
             ):

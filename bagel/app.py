@@ -72,6 +72,11 @@ def collect_round_garbage() -> None:
     log.info('贝果局间垃圾回收：回收 %s 个对象，用时 %.0f ms', collected, (time.perf_counter() - started) * 1000)
 
 
+def _yes_no(value: bool) -> str:
+    """日志里的是否。"""
+    return '是' if value else '否'
+
+
 class BagelApp(ZApplication):
     """支持出生点收集并按成功局数循环。"""
 
@@ -189,8 +194,8 @@ class BagelApp(ZApplication):
                         'stop_detail': str(result.data) if result.data is not None else None,
                     })
                 log.info(
-                    '贝果任务结束：%s；入场=%s，成功=%s，失败结算=%s；'
-                    '连续失败=%s/%s；最近正常结算返回=%s；耗时=%.1f秒',
+                    '贝果任务结束：%s。入场 %s 次，成功 %s 局，失败 %s 局，'
+                    '连续失败 %s/%s，最后一次返回：%s，用时 %.1f 秒',
                     result.status, self.attempts, self.success_rounds, self.defeat_rounds,
                     self.consecutive_failures, self.config.max_consecutive_failures,
                     self.last_return_status or '未记录', self.operation_usage_time,
@@ -213,10 +218,10 @@ class BagelApp(ZApplication):
                 path = screenshot.save_screenshot(self.ctx, self.last_screenshot, 'BagelApp')
                 usage.log_screenshot(path)
             elif not result.success:
-                log.warning('没有可保存的现场截图。请查看相关日志。')
+                log.warning('没有可保存的现场截图。')
         except Exception:
             log.error('保存贝果任务停止截图时发生异常', exc_info=True)
-            log.warning('本次未确认保存现场截图。请查看相关日志。')
+            log.warning('现场截图没有保存成功。')
         finally:
             if not result.success:
                 log.error('停止原因：%s；详情：%s', result.status, result.data)
@@ -602,7 +607,7 @@ class BagelApp(ZApplication):
         quota = self.config.buy_keycard_limit - self._cards_bought
         if quota <= 0:
             if not self._buy_limit_logged:
-                log.info('贝果开房卡：本次已买 %s 张，达到购买上限，不再买卡', self._cards_bought)
+                log.info('贝果开房卡：本次已买 %s 张，达到「本次最多买」，不再买卡', self._cards_bought)
                 self._buy_limit_logged = True
             return []
         reserve = self.config.keycard_reserve
@@ -637,7 +642,7 @@ class BagelApp(ZApplication):
             return True, self.STATUS_CONTINUE
         if self._buy_unconfirmed:
             names = '、'.join(self._room_names.get(room_id, room_id) for room_id in self._buy_unconfirmed)
-            return False, f'自动买卡后「{names}」的门禁卡张数没有增加，停止任务；请到仓库核对门禁卡和金币'
+            return False, f'自动买卡后「{names}」的门禁卡张数没有增加，停止任务；请到仓库核对门禁卡和齿轮硬币'
         orders = self._purchase_orders()
         if orders:
             log.info('贝果开房卡：%s 能去的房间都没有可用的卡，准备去商店给 %s 补卡',
@@ -656,7 +661,7 @@ class BagelApp(ZApplication):
             return True, self.STATUS_CONTINUE
         if full:
             used, total = self._warehouse_capacity
-            return False, f'仓库已满（{used}/{total}），买的门禁卡放不下；请先清理仓库再启动'
+            return False, f'仓库已满（{used}/{total}），买的门禁卡放不下；请先腾出仓库空位再启动'
         return True, self.STATUS_CARDS_OUT
 
     @node_from(from_name='检查贝果运行条件')
@@ -680,7 +685,7 @@ class BagelApp(ZApplication):
             if occupied is None:
                 return self.round_fail('结算仓库安全箱格子状态不明，禁止开始新局')
             if occupied:
-                return self.round_fail('结算仓库安全箱仍有物资，先核对去向，禁止开始新局')
+                return self.round_fail('结算仓库的安全箱里仍有物品，先核对去向，不开始新局')
         keycard = self.config.is_keycard
         if keycard and self._stock_known and (self._cards_out() or self._purchase_orders()):
             return self.round_success(self.STATUS_CARDS_OUT)
@@ -689,7 +694,7 @@ class BagelApp(ZApplication):
         if retrying_failure:
             self.failure_retry_pending = False
             log.warning('贝果失败重开：%s；%s', self.failure_reason, self._failure_progress())
-        log.info('贝果收集：准备第 %s 次入场', self.attempts + 1)
+        log.info('贝果：准备第 %s 次入场', self.attempts + 1)
         self._stats.start_round(self.attempts + 1)
         self._round_ledger = None
         self._round_survey = 0
@@ -719,7 +724,7 @@ class BagelApp(ZApplication):
             self._apply_stock(operation.card_stock)
         if keycard and self._buy_unconfirmed:
             names = '、'.join(self._room_names.get(room_id, room_id) for room_id in self._buy_unconfirmed)
-            return self.round_fail(f'自动买卡后「{names}」的门禁卡张数没有增加，停止任务；请到仓库核对门禁卡和金币')
+            return self.round_fail(f'自动买卡后「{names}」的门禁卡张数没有增加，停止任务；请到仓库核对门禁卡和齿轮硬币')
         if keycard and not result.success and result.status in BagelCheckKeycard.STOP_STATUSES:
             return self.round_success(self.STATUS_CARDS_OUT)
         if retrying_failure and not result.success:
@@ -743,7 +748,7 @@ class BagelApp(ZApplication):
             self._apply_stock(result.data)
         else:
             self._stock_known = False
-            log.warning('贝果开房卡：结算仓库核对库存未完成（%s），下一局在备战再核对', result.status)
+            log.warning('贝果开房卡：结算后读卡包未完成（%s），下一局入场前再读', result.status)
 
     @node_from(from_name='零携带入场', status=STATUS_CARDS_OUT, ignore_status=False)
     @node_from(from_name='没有门禁卡退出', status=STATUS_CARDS_OUT, ignore_status=False)
@@ -772,7 +777,7 @@ class BagelApp(ZApplication):
             return self.round_fail('没有需要购买门禁卡的房间')
         if self._warehouse_capacity is None:
             log.warning('贝果开房卡：没读到仓库空位，只给第一个房间买 1 张，以免放不下的卡进背包')
-        log.info('贝果开房卡：自动购买房卡，%s；本次已买 %s/%s 张',
+        log.info('贝果开房卡：自动购买门禁卡，%s；本次已买 %s/%s 张',
                  '、'.join(f'「{self._room_names[room_id]}」{count} 张' for room_id, count in orders),
                  self._cards_bought, self.config.buy_keycard_limit)
         op = BagelBuyKeycard(self.ctx, [(self._room_names[room_id], count) for room_id, count in orders])
@@ -790,9 +795,9 @@ class BagelApp(ZApplication):
             self._card_stocks[room_id] = None
         self._stock_known = False
         if not result.success:
-            log.error('贝果自动购买房卡失败：%s (%s)', result.status, result.data)
-            return self.round_fail(f'自动购买房卡失败：{result.status}')
-        log.info('贝果自动购买房卡成功，继续入场')
+            log.error('贝果自动购买门禁卡失败：%s (%s)', result.status, result.data)
+            return self.round_fail(f'自动购买门禁卡失败：{result.status}')
+        log.info('贝果自动购买门禁卡成功，继续入场')
         return self.round_success('购买房卡成功')
 
     @node_from(from_name='零携带入场')
@@ -813,7 +818,7 @@ class BagelApp(ZApplication):
         if area is None:
             return self.round_fail('缺少贝果定位小地图区域')
         # 出生点识别由路线执行器完成：这里只确认画面是贝果局内并可以开始。
-        log.info('第 %s 次入场成功，交给路线执行器识别出生点', self.attempts)
+        log.info('贝果：第 %s 次入场成功，开始识别出生点', self.attempts)
         return self.round_success(self.STATUS_A)
 
     @node_from(from_name='执行局内流程', status=STATUS_ANCHOR_SKIP)
@@ -1016,7 +1021,7 @@ class BagelApp(ZApplication):
             # 本局之后达到成功上限就要结束，不再核对库存。
             if not finishing:
                 self._read_card_stock()
-            log.info('贝果单局结算：第 %s 次入场，入仓=%s；成功=%s，出售累计=%s/%s',
+            log.info('贝果本局结算：第 %s 次入场，%s；已成功 %s 局，出售间隔 %s/%s',
                      self.attempts, result.status,
                      self.success_rounds, self.rounds_since_sell, self.config.sell_interval)
         return self.round_by_op_result(result)
@@ -1024,9 +1029,9 @@ class BagelApp(ZApplication):
     def _settle_warehouse(self, finishing: bool = False) -> OperationResult:
         """应用持有本任务出售计数，结算成功后再更新；失败局也复用。"""
         due = self.rounds_since_sell + 1 >= self.config.sell_interval
-        log.info('贝果出售计划：自动清理=%s，累计入仓=%s/%s，本局非空入仓后到期=%s，正常结束补卖=%s',
-                 self.config.auto_clean_warehouse, self.rounds_since_sell,
-                 self.config.sell_interval, due, finishing)
+        log.info('贝果出售计划：自动出售 %s，出售间隔 %s/%s，本局有物品入仓就出售 %s，结束补卖 %s',
+                 _yes_no(self.config.auto_clean_warehouse), self.rounds_since_sell,
+                 self.config.sell_interval, _yes_no(due), _yes_no(finishing))
         op = BagelSettleWarehouse(
             self.ctx, self.config.auto_clean_warehouse,
             filter_groups=self.config.clean_filter_groups(),
@@ -1064,9 +1069,9 @@ class BagelApp(ZApplication):
         if self.config.max_success_rounds > 0 and self.success_rounds >= self.config.max_success_rounds:
             location = {'已返回贝果入口': '贝果入口', '已返回大世界': '大世界'}.get(self.last_return_status)
             if location is not None:
-                log.info('已达到成功局数上限。已成功 %s 局。程序已完成结算检查，并返回%s。本次任务已结束。', self.success_rounds, location)
+                log.info('已达到成功局数上限：成功 %s 局，已结算并返回%s，任务结束。', self.success_rounds, location)
             else:
-                log.info('已达到成功局数上限。已成功 %s 局。返回结果：%s。本次任务已结束。', self.success_rounds, self.last_return_status or '位置未确认')
+                log.info('已达到成功局数上限：成功 %s 局，返回结果：%s，任务结束。', self.success_rounds, self.last_return_status or '位置未确认')
             return self.round_success(f'已成功 {self.success_rounds} 局')
         ok, decision = self._card_decision()
         if not ok:
@@ -1106,7 +1111,7 @@ class BagelApp(ZApplication):
             'consecutive_failures': self.consecutive_failures,
             'route': str(self._round_route.ref) if self._round_route is not None else None,
         })
-        log.error('本局失败：%s。程序正在退出并处理仓库结算。本局不计成功。%s。',
+        log.error('本局失败：%s。正在退出并结算，本局不计成功。%s。',
                   self.failure_reason, self._failure_progress())
         usage.log_screenshot(path)
         return self._finish_failed_round(BagelExit(self.ctx).execute(), '退出')
@@ -1124,16 +1129,12 @@ class BagelApp(ZApplication):
     @operation_node(name='失败局结算仓库', screenshot_before_round=False)
     def settle_after_defeat(self) -> OperationRoundResult:
         """失败局同样入仓清理；清理失败则保留其错误，不改口成撤离失败。"""
-        if self.config.auto_clean_warehouse:
-            log.info('失败局有物入仓计入出售间隔，不补卖；满仓或残留允许提前出售并重试一次入仓。')
-        else:
-            log.info('清理仓库已关闭。失败局只入仓，不出售物品。')
         result = self._settle_warehouse()
         if result.success:
             if self._defeat_limit_subject() is None:
                 self._read_card_stock()
             self.defeat_rounds += 1
-            log.info('贝果失败局结算：第 %s 次入场，结果=%s；累计失败结算=%s，不计成功；出售累计=%s/%s',
+            log.info('贝果失败局结算：第 %s 次入场，%s；累计失败 %s 局，出售间隔 %s/%s',
                      self.attempts, result.status, self.defeat_rounds,
                      self.rounds_since_sell, self.config.sell_interval)
         return self._finish_failed_round(result, '入仓或清理')

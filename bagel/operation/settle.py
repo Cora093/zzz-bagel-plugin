@@ -82,7 +82,7 @@ class BagelSettleWarehouse(BagelOperation):
             return self.round_by_op_result(result)
         if result.status == BagelDeposit.STATUS_FULL:
             if not self.auto_clean:
-                return self.round_fail('安全箱仍有物资且自动清理关闭，停止并保留现场')
+                return self.round_fail('安全箱里仍有物品且自动出售关闭，停止并保留现场')
             self.retry_deposit = True
         self.deposit_status = result.status
         return self.round_success('已入仓')
@@ -113,8 +113,8 @@ class BagelSettleWarehouse(BagelOperation):
             log.info('贝果结算：当前模式没有可执行的出售步骤，跳过出售')
             return self.round_success(self.deposit_status)
         if any(not areas for areas in self.filter_groups):
-            return self.round_fail('自定义清理每一步都要同时选择类型和品质')
-        reason = '残留物资' if self.retry_deposit else '仓库已满' if pair[0] >= pair[1] else '到期或正常结束'
+            return self.round_fail('自定义出售每一步都要同时选择类型和品质')
+        reason = '有残留' if self.retry_deposit else '仓库已满' if pair[0] >= pair[1] else '到期或正常结束'
         log.info('贝果结算：出售原因=%s，步骤=%s；安全箱占用=%s，仓库=%s/%s，需重试入仓=%s',
                  reason, len(self.filter_groups), occupied, pair[0], pair[1], self.retry_deposit)
         self.sale_coins = 0
@@ -128,7 +128,7 @@ class BagelSettleWarehouse(BagelOperation):
                 return self.round_by_op_result(result)
             if result.status not in (BagelCleanWarehouse.STATUS_DONE, BagelCleanWarehouse.STATUS_SKIPPED):
                 return self.round_fail(f'第 {index} 步出售未完成确认（{result.status}），停止并保留现场')
-            log.info('贝果仓库清理第 %s 步完成：%s', index, result.status)
+            log.info('贝果出售第 %s 步完成：%s', index, result.status)
             if result.status == BagelCleanWarehouse.STATUS_DONE:
                 coins = result.data.get('sale_coins') if isinstance(result.data, dict) else None
                 self.sale_coins = None if coins is None or self.sale_coins is None else self.sale_coins + coins
@@ -160,7 +160,7 @@ class BagelSettleWarehouse(BagelOperation):
         if occupied is None:
             return self.round_fail('结算后安全箱格子状态不明，停止并保留现场')
         if occupied:
-            return self.round_fail('结算后安全箱仍有物资，停止并保留现场')
+            return self.round_fail('结算后安全箱里仍有物品，停止并保留现场')
         header = screen.read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量')
         pair = screen.parse_capacity_pair(header)
         if pair is None:
