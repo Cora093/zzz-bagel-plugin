@@ -1,6 +1,6 @@
 # 分享路线
 
-录出一条又快又稳的路线，欢迎提 PR，让它成为其他人的默认路线。改代码前先读 [AGENTS.md](AGENTS.md) 和[开发文档](docs/README.md)。
+录出一条又快又稳的路线，欢迎提 PR，让它成为其他人的默认路线。改代码前先读 [AGENTS.md](AGENTS.md) 和[开发文档](docs/README.md)。反馈问题和功能建议请提 [issue](https://github.com/Cora093/zzz-bagel-plugin/issues)。
 
 ## 提交什么
 

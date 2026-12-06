@@ -25,7 +25,10 @@ LOADOUT_HINT: str = (
     '从贝果局内启动时，程序先退出本局，只保留安全箱里的物品。'
 )
 INCOMPLETE_SALE_HINT: str = '自定义出售范围没选全，任务无法启动。请在设置页重新点选品质，或改用默认范围。'
-FEEDBACK_HINT: str = '反馈问题时，请附上日志、现场截图、所用角色和设置页截图。'
+ISSUES_URL: str = 'https://github.com/Cora093/zzz-bagel-plugin/issues'
+"""反馈问题和功能建议的入口。"""
+FEEDBACK_HINT: str = f'反馈问题或提功能建议，请到 GitHub 提 issue：{ISSUES_URL}'
+FEEDBACK_ATTACH_HINT: str = '反馈问题时，请附上日志、现场截图、所用角色和设置页截图。'
 
 # 每节由标题和若干「短标题，正文」组成。第一节「开始前」用有序列表并默认展开，其余按需展开。
 HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
@@ -142,10 +145,11 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ),
     ),
     (
-        '停止后',
+        '停止与反馈',
         (
             ('看原因', '日志里写了停止原因和处理建议。失败时程序会保存现场截图，日志里有截图路径。'),
-            ('反馈', FEEDBACK_HINT),
+            ('反馈问题', f'到 GitHub 提 issue：{ISSUES_URL}。{FEEDBACK_ATTACH_HINT}'),
+            ('功能建议', f'同样到 GitHub 提 issue：{ISSUES_URL}。'),
         ),
     ),
 )
@@ -247,6 +251,7 @@ def log_screenshot(path: Path | None) -> None:
 def log_feedback() -> None:
     """从实际日志处理器读取路径，兼容自定义日志位置。"""
     log.info(FEEDBACK_HINT)
+    log.info(FEEDBACK_ATTACH_HINT)
     paths = {
         str(handler.baseFilename)
         for handler in log.handlers

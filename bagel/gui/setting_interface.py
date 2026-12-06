@@ -125,6 +125,12 @@ NON_HAZARD_ROUTE_HINT: str = '雅努斯幻境打困难和常规要换路线。�
 """雅努斯幻境非高危换路线提醒：弹窗和启动检查共用。其他地图没有非高危默认路线，不提醒。"""
 
 
+def _linked(body: str) -> str:
+    """转义使用说明正文，并把反馈入口网址做成可点击的链接。"""
+    url = usage.ISSUES_URL
+    return escape(body).replace(url, f'<a href="{url}">{url}</a>')
+
+
 class _UsageDialog(MessageBoxBase):
     """按主题折叠的使用说明，不增加启动或保存操作。"""
 
@@ -159,7 +165,7 @@ class _UsageDialog(MessageBoxBase):
             heading.setChecked(index == 0)
             list_tag = 'ol' if index == 0 else 'ul'
             items = ''.join(
-                f'<li style="margin-bottom: 8px;"><b>{escape(label)}</b>：{escape(body)}</li>'
+                f'<li style="margin-bottom: 8px;"><b>{escape(label)}</b>：{_linked(body)}</li>'
                 for label, body in entries
             )
             text = BodyLabel(
@@ -167,6 +173,7 @@ class _UsageDialog(MessageBoxBase):
                 card,
             )
             text.setTextFormat(Qt.TextFormat.RichText)
+            text.setOpenExternalLinks(True)
             text.setWordWrap(True)
             text.setVisible(index == 0)
             heading.toggled.connect(text.setVisible)
@@ -471,6 +478,9 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         help_button = TransparentPushButton('使用说明', card)
         help_button.clicked.connect(self._show_usage)
         row.addWidget(help_button, 0, Qt.AlignmentFlag.AlignTop)
+        feedback_button = HyperlinkButton(usage.ISSUES_URL, '反馈与建议', card)
+        feedback_button.setToolTip('到 GitHub 提 issue，反馈问题或提功能建议')
+        row.addWidget(feedback_button, 0, Qt.AlignmentFlag.AlignTop)
         # 路线编辑器依赖源码目录与网页资源，打包运行时没有这些文件，只在源码模式提供入口。
         if os_utils.run_in_exe():
             hint_row = QHBoxLayout()
