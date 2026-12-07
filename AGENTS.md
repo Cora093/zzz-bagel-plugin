@@ -76,6 +76,11 @@
 
 - 命令：`PYTHONPATH=<主仓>/src uv run pytest <本仓库>/tests/`
 - 测试随插件走，不放主项目测试仓 `zzz-od-test`。
+- 批量回归评测集（小地图定位与镜头朝向）存放在本仓预发布 Release 附件（tag `dataset-<专题>-<序号>`，不是 Latest），登记表在 `tests/datasets.json`。
+  - 查看与下载：`python tests/tools/dataset.py list` / `python tests/tools/dataset.py download minimap`，默认解压到 `.dataset/`（已入 `.gitignore`，可用环境变量 `BAGEL_DATASET_DIR` 改路径）。
+  - 跑评估报告：`PYTHONPATH=<主仓>/src uv run python tests/tools/eval_minimap.py`。
+  - 未下载评测集时，`pytest` 中的评测测试自动跳过；默认测试与 CI 不依赖评测集。
+  - 何时更新评测集：新增地图或分层、改动识别算法遇到现评测集未覆盖的误判场景、或实机抽取规则变化需要补充样本时，用 `tests/tools/build_minimap_dataset.py` 从实机录像和日志重新生成，发布递增序号的预发布 Release，并更新 `tests/datasets.json` 中的 tag、SHA256、样本数与基线。
 
 ## 校验与打包
 

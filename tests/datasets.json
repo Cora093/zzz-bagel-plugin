@@ -1,0 +1,43 @@
+{
+  "minimap": {
+    "tag": "dataset-minimap-1",
+    "file": "minimap-1.zip",
+    "sha256": "382663f3984b36d870a6ef4cf1f5430a0a92f9866bb80b99b18be1bf524fa3ab",
+    "samples": 831,
+    "baseline": {
+      "城郊幻境": {
+        "locate": 16,
+        "track_hit": 0.9375,
+        "global_hit": 0.9375,
+        "hard": 2,
+        "hard_track_hit": 1.0,
+        "heading": 133,
+        "heading_mean": 2.68,
+        "heading_p95": 7.26,
+        "heading_none": 0.0
+      },
+      "雅努斯幻境": {
+        "locate": 17,
+        "track_hit": 1.0,
+        "global_hit": 1.0,
+        "hard": 0,
+        "hard_track_hit": null,
+        "heading": 131,
+        "heading_mean": 3.1,
+        "heading_p95": 9.07,
+        "heading_none": 0.0
+      },
+      "黑水基地": {
+        "locate": 44,
+        "track_hit": 1.0,
+        "global_hit": 1.0,
+        "hard": 11,
+        "hard_track_hit": 0.9091,
+        "heading": 477,
+        "heading_mean": 3.22,
+        "heading_p95": 8.92,
+        "heading_none": 0.0
+      }
+    }
+  }
+}
