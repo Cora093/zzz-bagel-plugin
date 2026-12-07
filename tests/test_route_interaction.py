@@ -460,6 +460,61 @@ def test_data_chassis_interacts_as_mechanical_safe(scene: Scene, monkeypatch: py
     scene.worker.release_interact.assert_called_once_with()
 
 
+def test_low_yield_tail_container_not_reopened_at_route_end(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#189：路线最后一个容器按低出货跳过后，路线末尾现场交互不再打开它，旁边的其他容器照常接手。"""
+    walker = scene.walker
+    walker.skip_low_yield = True
+    monkeypatch.setattr(walker, '_interact_key_rows', lambda: ())
+    chassis = PromptRow(555, 'mechanical_safe', '数据机箱')
+    crate = PromptRow(634, 'box', '板条箱')
+    walker.routes = [BagelRoute('r', '测试', 's', points=[
+        BagelRoutePoint(0, 0, '测试/L', 'box'),
+        BagelRoutePoint(10, 0, '测试/L', 'data_chassis'),
+        BagelRoutePoint(20, 0, '测试/L', 'beacon'),
+    ])]
+
+    def fake_store(ctx, **kwargs):
+        op = Mock()
+        op.last_screenshot = None
+        op.result_centers = ()
+        op.execute.return_value = OperationResult(True, BagelStoreSafe.STATUS_LOW_YIELD)
+        return op
+
+    fake_store.STATUS_LOW_YIELD = BagelStoreSafe.STATUS_LOW_YIELD
+    monkeypatch.setattr(route_walker, 'BagelStoreSafe', fake_store)
+
+    # 中途容器按低出货跳过：不记，路线末尾仍可打开同名容器
+    walker._enter_point(0, 0)
+    walker._target_row = PromptRow(555, 'box', '板条箱')
+    assert walker.collect().status == '已入箱'
+    assert walker._skipped_tail_row is None
+
+    # 最后一个容器：选中并长按时记下目标行，按低出货跳过后记为末尾已跳过
+    walker._enter_point(0, 1)
+    walker.current_kind = 'mechanical_safe'
+    scene.show(100.1, chassis)
+    walker.interact()
+    scene.show(100.2, chassis)
+    walker.interact()
+    scene.worker.hold_interact.assert_called_once_with()
+    assert walker._target_row == chassis
+    assert walker.collect().status == '已入箱'
+    assert walker._skipped_tail_row == chassis
+
+    # 路线走完：同一个数据机箱不再算交互物，旁边的板条箱照常接手
+    walker._enter_point(0, 3)
+    scene.show(101, chassis)
+    assert walker._nearby_kind() is None
+    scene.show(101.1, PromptRow(555, 'mechanical_safe', '数据机'))
+    assert walker._nearby_kind() is None
+    scene.show(101.2, chassis, crate)
+    assert walker._nearby_kind() == 'box'
+    scene.show(101.3, MECHANICAL)
+    assert walker._nearby_kind() == 'mechanical_safe'
+
+
 def test_low_yield_briefcase_two_slots_first_purple_material(monkeypatch: pytest.MonkeyPatch) -> None:
     """公文包出货 2 格且第 1 格确认为紫色材料时跳过；只按两帧确认结果判断，限时内确认不了照常搜查。"""
     from bagel.defs import LOW_YIELD_FIRST_ITEM_WAIT_SECONDS

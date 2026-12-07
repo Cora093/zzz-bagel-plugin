@@ -60,7 +60,7 @@ from ..vision.map_locator import (
     load_map_locators,
 )
 from ..vision.minimap_angle import analyze
-from ..vision.prompt_list import PromptFrame, PromptSelection
+from ..vision.prompt_list import PromptFrame, PromptRow, PromptSelection
 from ..vision.slots import slot_occupied
 from ..vision.template import load_template
 from .capture_stats import CaptureStats, movement_stage
@@ -733,6 +733,10 @@ class BagelRouteWalker(BagelOperation):
         """上一个容器关闭（或出生点识别完成）时的路线时钟与 HUD 调查收益读数。"""
         self._container_low_yield: bool = False
         """当前容器按低出货跳过；关闭面板记下明细后清掉。"""
+        self._target_row: PromptRow | None = None
+        """最近一次按 F 前选中的目标行，用于记下按低出货跳过的是哪一行。"""
+        self._skipped_tail_row: PromptRow | None = None
+        """路线最后一个容器按低出货跳过时的提示行；路线末尾的现场交互不再打开它。"""
         """本次「全部拾取」点按 F 的时刻（monotonic）；等待生效期间不为 None。"""
         self._last_pick_all_at: float | None = None
         """最近一次「全部拾取」点按 F 的时刻，供容器内整理空包复核使用。"""
@@ -1179,13 +1183,25 @@ class BagelRouteWalker(BagelOperation):
         return self.round_success('现场无交互物')
 
     def _nearby_kind(self) -> str | None:
-        """路线只接当前点对应的类型；路线末尾可处理可见的新容器或门。"""
+        """路线只接当前点对应的类型；路线末尾可处理可见的新容器或门，但跳过按低出货放弃的最后一个容器。"""
         point = self._current_point()
         if point is None:
             kinds = ('box', 'door', 'mechanical_safe', 'electronic_safe')
         else:
             kinds = ('card_reader' if point.kind == KEYCARD_DOOR else interaction_kind(point.kind),)
-        return next((row.kind for row in self._prompts().rows if row.kind in kinds), None)
+        return next((
+            row.kind for row in self._prompts().rows
+            if row.kind in kinds and not (point is None and self._is_skipped_tail(row))
+        ), None)
+
+    def _is_skipped_tail(self, row: PromptRow) -> bool:
+        """提示行是否就是路线最后一个按低出货跳过的容器；同类型且名称近似即算。
+
+        提示列表不带位置，同名的另一个容器也会被当成它。
+        """
+        tail = self._skipped_tail_row
+        return (tail is not None and row.kind == tail.kind
+                and str_utils.find_by_lcs(tail.text, row.text, 0.7))
 
     @node_from(from_name='现场交互判断', status='现场有交互物')
     @operation_node(name='现场交互')
@@ -1940,6 +1956,7 @@ class BagelRouteWalker(BagelOperation):
         if step == 0:
             self.pickup_pending = False
             self.select_since = None
+            self._target_row = frame.selected
             return None
         if step is None:
             return self.round_wait('等待目标条目', wait=0.1)
@@ -2179,6 +2196,10 @@ class BagelRouteWalker(BagelOperation):
         self._pick_all_sent_at = None
         self._low_yield_skipped = result.success and result.status == BagelStoreSafe.STATUS_LOW_YIELD
         self._container_low_yield = self._low_yield_skipped
+        if self._low_yield_skipped and self._current_point() is not None and self._is_last_container():
+            self._skipped_tail_row = self._target_row
+            if self._target_row is not None:
+                log.info('贝果低出货：路线最后一个容器「%s」已跳过，路线末尾不再打开', self._target_row.text)
         if op.safe_capacity is not None:
             self.safe_capacity = op.safe_capacity
         if result.success:
