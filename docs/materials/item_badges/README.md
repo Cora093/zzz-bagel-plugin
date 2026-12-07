@@ -4,16 +4,26 @@
 
 整屏归档图均为 1920×1080，不缩放；右下 `[1780,1050,1920,1080)` 涂黑遮挡账号标识（UID），物品格保持原样。局部图在对应章节注明裁剪矩形。来源和裁剪参数统一记录在本文，不另建清单。
 
+## 归档源图
+
+「仓库源图」「局内录像帧」两节的 10 张整屏图不在仓内，已移入本仓库 Release [`dataset-materials-archive-1`](https://github.com/Cora093/zzz-bagel-plugin/releases/tag/dataset-materials-archive-1) 的附件 `item_badges_sources.zip`。zip 内是原文件（无损 WebP，字节未改）和 `SHA256SUMS`。重建模板或人工复核时下载解压：
+
+```bash
+gh release download dataset-materials-archive-1 -R Cora093/zzz-bagel-plugin -p item_badges_sources.zip
+```
+
+仓内保留的是局部裁图（`search_result_badge_top.webp`、`result_panel_y245.webp`、`result_panel_y256.webp`）和品质取样图册（`quality_samples.webp`）。
+
 ## 仓库源图
 
 仓库图的来源为上传 PNG，归档格式为无损 WebP。遮挡区域以外的像素与源文件一致。上传前的采集与压缩历史未知，不能仅凭 PNG 扩展名认定为原始采集像素。
 
 | 文件 | 画面 | 用途 |
 | --- | --- | --- |
-| [warehouse_blueprint.webp](warehouse_blueprint.webp) | 详情显示「[蓝图]骸影·太初梦魔」；选中格左上是白色卷页 | 核对蓝图类型与真实格子角标 |
-| [warehouse_anticorrosion.webp](warehouse_anticorrosion.webp) | 详情显示「高阶抗蚀器」；蓝图所在行没有选中边框 | 蓝图模板裁剪源、非蓝图对照 |
-| [warehouse_backpack.webp](warehouse_backpack.webp) | 详情显示「邦邦大背包」 | 背包模板裁剪源、非蓝图对照 |
-| [warehouse_blade.webp](warehouse_blade.webp) | 详情显示「高阶异体刃·强斩」 | 非蓝图对照 |
+| `warehouse_blueprint.webp` | 详情显示「[蓝图]骸影·太初梦魔」；选中格左上是白色卷页 | 核对蓝图类型与真实格子角标 |
+| `warehouse_anticorrosion.webp` | 详情显示「高阶抗蚀器」；蓝图所在行没有选中边框 | 蓝图模板裁剪源、非蓝图对照 |
+| `warehouse_backpack.webp` | 详情显示「邦邦大背包」 | 背包模板裁剪源、非蓝图对照 |
+| `warehouse_blade.webp` | 详情显示「高阶异体刃·强斩」 | 非蓝图对照 |
 
 仓库非蓝图详情图的右侧仍显示蓝图。`warehouse_blueprint.webp` 中蓝图位于第三可见行，其余图中位于第二可见行。顶部一行角标被标题遮挡，不作为完整角标样本。
 
@@ -25,12 +35,12 @@
 
 | 文件 | 相对录像时间 | 可核对范围 |
 | --- | --- | --- |
-| [search_result_valuable_reward.webp](search_result_valuable_reward.webp) | 00:38:00 | 电子保险箱搜索结果第 5 格为 Z 品质，使用第二种钻石角标；安全箱第 3 格使用原有钻石角标 |
-| [search_safe_valuable_reward.webp](search_safe_valuable_reward.webp) | 00:38:02 | 同一物品在安全箱第 5 格，角标完整；第 3 格仍有原有钻石角标 |
-| [search_safe_blueprint.webp](search_safe_blueprint.webp) | 01:06:30 | 电子保险箱搜查中；安全箱第 3 格显示 Z 蓝图，格心 `(461,899)`；相邻格为非蓝图 |
-| [search_result_blueprint.webp](search_result_blueprint.webp) | 01:42:30 | 武备箱搜查中；搜索结果第 2 格显示 S 蓝图，格心 `(1443,330)`；第 1 格为 Z 非蓝图，第 3 格正在揭示 |
-| [search_result_backpack.webp](search_result_backpack.webp) | 03:05:25 | 武备箱搜索结果第 4 格为 A 品质背包，左上为背包角标 |
-| [search_safe_backpack.webp](search_safe_backpack.webp) | 03:05:29 | A 品质背包位于安全箱第 4 格；相邻第 2 格为蓝图，第 3 格为普通战术道具 |
+| `search_result_valuable_reward.webp` | 00:38:00 | 电子保险箱搜索结果第 5 格为 Z 品质，使用第二种钻石角标；安全箱第 3 格使用原有钻石角标 |
+| `search_safe_valuable_reward.webp` | 00:38:02 | 同一物品在安全箱第 5 格，角标完整；第 3 格仍有原有钻石角标 |
+| `search_safe_blueprint.webp` | 01:06:30 | 电子保险箱搜查中；安全箱第 3 格显示 Z 蓝图，格心 `(461,899)`；相邻格为非蓝图 |
+| `search_result_blueprint.webp` | 01:42:30 | 武备箱搜查中；搜索结果第 2 格显示 S 蓝图，格心 `(1443,330)`；第 1 格为 Z 非蓝图，第 3 格正在揭示 |
+| `search_result_backpack.webp` | 03:05:25 | 武备箱搜索结果第 4 格为 A 品质背包，左上为背包角标 |
+| `search_safe_backpack.webp` | 03:05:29 | A 品质背包位于安全箱第 4 格；相邻第 2 格为蓝图，第 3 格为普通战术道具 |
 
 第二种钻石角标对应菲林／零号业绩，类型含义来自维护者说明。局内帧包含菲林外观，但未打开详情；零号业绩的独立物品格样本尚未归档。
 
@@ -84,7 +94,7 @@
 
 ## 模板重建
 
-下表源图均位于本目录。裁剪矩形包含左上边界，不包含右下边界。三个模板均为 24×26 像素，保留完整白色图案和接近对称的留白。
+下表源图在[归档源图](#归档源图)的附件中。裁剪矩形包含左上边界，不包含右下边界。三个模板均为 24×26 像素，保留完整白色图案和接近对称的留白。
 
 | 模板 | 源图 | 裁剪矩形 |
 | --- | --- | --- |
