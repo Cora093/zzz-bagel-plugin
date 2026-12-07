@@ -4,13 +4,15 @@
 
 整屏归档图均为 1920×1080，不缩放；右下 `[1780,1050,1920,1080)` 涂黑遮挡账号标识（UID），物品格保持原样。局部图在对应章节注明裁剪矩形。来源和裁剪参数统一记录在本文，不另建清单。
 
-## 归档源图
+## 已移出仓库的源图
 
-「仓库源图」「局内录像帧」两节的 10 张整屏图不在仓内，已移入本仓库 Release [`dataset-materials-archive-1`](https://github.com/Cora093/zzz-bagel-plugin/releases/tag/dataset-materials-archive-1) 的附件 `item_badges_sources.zip`。zip 内是原文件（无损 WebP，字节未改）和 `SHA256SUMS`。重建模板或人工复核时下载解压：
+「仓库源图」「局内录像帧」两节的 10 张整屏图已从仓内删除，原文件保留在 git 历史中，可以从 tag `v1.0.0` 取回。重建模板或人工复核时，在仓库根目录取回到工作区，用完删掉，不要再次提交：
 
 ```bash
-gh release download dataset-materials-archive-1 -R Cora093/zzz-bagel-plugin -p item_badges_sources.zip
+git restore --source=v1.0.0 -- docs/materials/item_badges/warehouse_anticorrosion.webp
 ```
+
+不要用 `git show v1.0.0:<路径> > 文件` 导出：PowerShell 的重定向会改写二进制内容。
 
 仓内保留的是局部裁图（`search_result_badge_top.webp`、`result_panel_y245.webp`、`result_panel_y256.webp`）和品质取样图册（`quality_samples.webp`）。
 
@@ -94,7 +96,7 @@ gh release download dataset-materials-archive-1 -R Cora093/zzz-bagel-plugin -p i
 
 ## 模板重建
 
-下表源图在[归档源图](#归档源图)的附件中。裁剪矩形包含左上边界，不包含右下边界。三个模板均为 24×26 像素，保留完整白色图案和接近对称的留白。
+下表源图已移出仓库，取回方式见[已移出仓库的源图](#已移出仓库的源图)。裁剪矩形包含左上边界，不包含右下边界。三个模板均为 24×26 像素，保留完整白色图案和接近对称的留白。
 
 | 模板 | 源图 | 裁剪矩形 |
 | --- | --- | --- |
