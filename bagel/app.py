@@ -355,14 +355,14 @@ class BagelApp(ZApplication):
                      self._room_swipes.get(room_id, 0), self._room_successes.get(room_id, 0))
 
     def _push_summary(self, result: OperationResult) -> None:
-        """任务结束推送收益摘要，按本应用的「应用」通知设置发送；用户手动停止不推送。
+        """任务结束推送收益摘要，按本应用的「应用」通知设置发送。
 
         摘要是应用结束时的通知，所以归「应用」下拉框管：关闭不发；「节点」为合并时放进通知池，
-        由框架在应用结束时和结束通知一起发出，否则立即发。正常结束和异常停止都可能发生在任一节点，
-        所以在 ``after_operation_done`` 里统一发送。
+        由框架在应用结束时和结束通知一起发出，否则立即发。正常结束、异常停止和人工停止都可能
+        发生在任一节点，所以在 ``after_operation_done`` 里统一发送。
+
+        人工停止也发：按下停止键后人通常已经离开，收益是这次任务的实际成果。
         """
-        if self.ctx.run_context.is_context_stop:
-            return
         if not self.ctx.notify_config.enable_notify or not self.ctx.run_context.is_app_need_notify(self.app_id):
             return
         plan = notify.summary_plan(
