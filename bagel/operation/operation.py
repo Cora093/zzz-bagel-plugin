@@ -83,6 +83,31 @@ def release_inputs_safely(ctx: ZContext) -> None:
         log.error('释放流程输入失败', exc_info=True)
 
 
+@contextmanager
+def foreground_input_mode(ctx: ZContext) -> Iterator[None]:
+    """贝果只支持前台键鼠：开着后台模式时，本次运行临时改用前台模式，结束后恢复后台模式。
+
+    后台模式把按键换成虚拟手柄，手柄没有绑定 esc，插件按 esc 时会抛异常（#169）。
+    运行开始时框架按游戏设置切换模式，所以要在执行内切换，不能只在启动前检查。
+
+    Args:
+        ctx: 运行上下文；``ctx.controller`` 须是真实控制器，不能是试跑包装。
+    """
+    controller = ctx.controller
+    if not controller.background_mode:
+        yield
+        return
+    log.info('贝果运行期间改用前台键鼠，结束后恢复后台模式')
+    controller.enable_foreground_mode()
+    try:
+        yield
+    finally:
+        try:
+            controller.enable_background_mode(ctx.game_config.background_gamepad_type)
+        except Exception:
+            log.error('恢复后台模式失败', exc_info=True)
+
+
 def register_release_at_exit(ctx: ZContext) -> None:
     """注册进程退出时的松键兜底，同一模块实例只注册一次；回调退出时才取 ctx.controller。"""
     global _EXIT_HOOK_REGISTERED

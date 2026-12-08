@@ -23,6 +23,7 @@ from .operation.operation import (
     BagelRecoverableFailure,
     bagel_run_events,
     execute_bagel_round,
+    foreground_input_mode,
     is_bagel_result,
     release_flow_inputs,
 )
@@ -181,7 +182,7 @@ class BagelApp(ZApplication):
 
     def execute(self) -> OperationResult:
         """正式应用返回前完成本次运行的事件收尾。"""
-        with bagel_run_events(self):
+        with bagel_run_events(self), foreground_input_mode(self.ctx):
             try:
                 result = super().execute()
                 if self.run_record is not None:
