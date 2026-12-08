@@ -8,6 +8,7 @@ from one_dragon.utils import os_utils
 from one_dragon.utils.log_utils import log
 from one_dragon_qt.services.app_setting.app_setting_provider import GroupIdMixin
 from one_dragon_qt.utils.config_utils import get_prop_adapter
+from one_dragon_qt.widgets.fast_scroll_area import FastScrollArea
 from one_dragon_qt.widgets.setting_card.expand_setting_card_group import (
     ExpandSettingCardGroup,
 )
@@ -33,6 +34,7 @@ from qfluentwidgets import (
     InfoBarIcon,
     MessageBox,
     MessageBoxBase,
+    PopUpAniStackedWidget,
     PushButton,
     ScrollArea,
     SimpleCardWidget,
@@ -74,6 +76,7 @@ from ..defs import (
     MODE_RUN,
     PLUGIN_DIR,
 )
+from ..radar.setting_section import RadarSettingSection
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
 from .setting_widgets import (
     AutoSaleSwitch,
@@ -97,6 +100,7 @@ if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
 
     from ..config import BagelConfig
+    from ..radar.kinds_subpage import RadarKindsSubPage
     from ..route.route_model import BagelKeycardRoom
 
 
@@ -411,6 +415,74 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self._reset_buttons: list[tuple[HyperlinkButton, tuple[str, ...]]] = []
         """各处「恢复默认」按钮和它负责的配置键；有改动时才显示。"""
 
+    def _init_layout(self) -> None:
+        """用 ``PopUpAniStackedWidget`` 承载主设置页与二级推入页，风格与主程序 ``PageStackWrapper`` 一致。"""
+        if self._init:
+            return
+
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        self._page_stack: PopUpAniStackedWidget = PopUpAniStackedWidget(self)
+        self._page_stack.setContentsMargins(0, 0, 0, 0)
+        root_layout.addWidget(self._page_stack)
+
+        # 页 0：主设置页（沿用 VerticalScrollInterface 的滚动区与边缘留白规格）
+        self._main_page: QWidget = QWidget(self._page_stack)
+        self._main_page.setStyleSheet('QWidget { background-color: transparent; }')
+        main_layout = QVBoxLayout(self._main_page)
+        main_layout.setContentsMargins(0, 11, 0, 0)
+        main_layout.setSpacing(0)
+
+        content_widget = self._param_content_widget
+        if content_widget is None:
+            content_widget = self.get_content_widget()
+
+        self._main_scroll: FastScrollArea = FastScrollArea(
+            orient=Qt.Orientation.Vertical, parent=self._main_page,
+        )
+        self._main_scroll.setViewportMargins(11, 0, 11, 0)
+        main_layout.addWidget(self._main_scroll, stretch=1)
+
+        wrapper = QWidget()
+        wrapper.setStyleSheet('QWidget { background-color: transparent; }')
+        wrapper_layout = QVBoxLayout(wrapper)
+        wrapper_layout.setContentsMargins(0, 0, 0, 11)
+        wrapper_layout.setSpacing(0)
+        content_widget.setStyleSheet('QWidget { background-color: transparent; }')
+        wrapper_layout.addWidget(content_widget)
+        self._main_scroll.setWidget(wrapper)
+        self._page_stack.addWidget(self._main_page, deltaX=-40, deltaY=0)
+
+        # 页 1：宝箱雷达「显示点位与图例」推入式二级页面（固定顶栏 + 独立滚动区）
+        self.radar_kinds_subpage: RadarKindsSubPage = self.radar_section.kinds_subpage
+        self.radar_kinds_subpage.back_requested.connect(self.pop_subpage)
+        self.radar_section.open_kinds_requested.connect(self.open_radar_kinds_subpage)
+        self._page_stack.addWidget(self.radar_kinds_subpage, deltaX=80, deltaY=0)
+
+        self._init = True
+
+    def is_subpage_shown(self) -> bool:
+        """当前是否停留在二级推入子页。"""
+        return self._init and self._page_stack.currentWidget() is not self._main_page
+
+    def open_radar_kinds_subpage(self) -> None:
+        """平滑推入宝箱雷达「显示点位与图例」二级页面，并把子页滚动位置复位到顶部。"""
+        if not self._init:
+            return
+        self.radar_kinds_subpage.reset_scroll()
+        self.radar_kinds_subpage.move(0, 0)
+        self._page_stack.setCurrentWidget(self.radar_kinds_subpage, duration=200)
+
+    def pop_subpage(self, animate: bool = True) -> None:
+        """返回主设置页，并复位二级页滚动条。"""
+        if not self._init or not self.is_subpage_shown():
+            return
+        self.radar_kinds_subpage.reset_scroll()
+        self._main_page.move(0, 0)
+        self._page_stack.setCurrentWidget(self._main_page, duration=200 if animate else 0)
+
     def get_content_widget(self) -> QWidget:
         """从上到下：页头卡、启动检查、目标、开房卡、运行、折叠的高级设置。"""
         widget = QWidget(self)
@@ -448,6 +520,13 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         advanced.addWidget(self.stop_group)
         self.advanced_body.setVisible(False)
         layout.addWidget(self.advanced_body)
+        layout.addWidget(_group_title(
+            '宝箱雷达', '手动游玩时的实时点位浮层，自动运行开始时会自动关闭', widget,
+        ))
+        self.radar_section: RadarSettingSection = RadarSettingSection(
+            self.ctx, widget, host_interface=self,
+        )
+        layout.addWidget(self.radar_section)
         layout.addStretch(1)
         self._refresh_clean_options()
         return widget
@@ -1216,12 +1295,25 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self._refresh_status()
 
     def on_interface_shown(self) -> None:
-        """进入页面后绑定当前账号和应用组。"""
+        """进入页面后安全回到主设置页，再绑定当前账号和应用组。"""
         super().on_interface_shown()
+        self.pop_subpage(animate=False)
         self.init_config()
+
+    def on_interface_hidden(self) -> None:
+        """离开页面时复位到主设置页，避免下次进入滞留在二级子页。"""
+        self.pop_subpage(animate=False)
+        super().on_interface_hidden()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """关闭页面时断开宝箱雷达管理器信号，避免残留回调。"""
+        if self._init:
+            self.radar_section.disconnect_manager()
+        super().closeEvent(event)
 
     def init_config(self) -> None:
         """加载时阻断保存信号，旧的异步加载由适配器代次机制丢弃。"""
+        self.pop_subpage(animate=False)
         self._config_loaded = False
         self.config = self.ctx.run_context.get_config(
             app_id=APP_ID,
@@ -1261,6 +1353,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             control.init_with_adapter(get_prop_adapter(self.config, field))
         self._refresh_target()
         self._refresh_low_priority()
+        self.radar_section.load_config(self.config)
         self._config_loaded = True
         if (
             self.config.auto_clean_warehouse

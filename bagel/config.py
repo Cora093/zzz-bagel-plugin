@@ -36,6 +36,23 @@ from .defs import (
     MODE_RUN,
     MODES,
 )
+from .radar.settings import (
+    DEFAULT_BIG_MAP_ENABLED,
+    DEFAULT_FOOTPRINT_ENABLED,
+    DEFAULT_FOOTPRINT_OPACITY,
+    DEFAULT_FOOTPRINT_RADIUS,
+    DEFAULT_HIDE_FROM_CAPTURE,
+    DEFAULT_RADAR_OPACITY,
+    FOOTPRINT_OPACITY_MAX,
+    FOOTPRINT_OPACITY_MIN,
+    FOOTPRINT_RADIUS_MAX,
+    FOOTPRINT_RADIUS_MIN,
+    RADAR_OPACITY_MAX,
+    RADAR_OPACITY_MIN,
+    RadarSettings,
+    clamp_radar_int,
+    normalize_radar_kinds,
+)
 
 STRATEGY_DEFAULTS: dict[str, object] = {
     'max_consecutive_failures': 5,
@@ -433,6 +450,119 @@ class BagelConfig(ApplicationConfig):
             raise ValueError(f'{label}只能从规定名单里选择')
         if len(set(value)) != len(value):
             raise ValueError(f'{label}不能重复')
+
+    @property
+    def radar_opacity(self) -> int:
+        """宝箱雷达标注整体不透明度，百分比（20 至 100）。"""
+        return clamp_radar_int(
+            self.get('radar_opacity', DEFAULT_RADAR_OPACITY),
+            DEFAULT_RADAR_OPACITY,
+            RADAR_OPACITY_MIN,
+            RADAR_OPACITY_MAX,
+        )
+
+    @radar_opacity.setter
+    def radar_opacity(self, value: int) -> None:
+        """保存宝箱雷达标注不透明度，越界或坏值自动钳位回合法范围。"""
+        self.update(
+            'radar_opacity',
+            clamp_radar_int(value, DEFAULT_RADAR_OPACITY, RADAR_OPACITY_MIN, RADAR_OPACITY_MAX),
+        )
+
+    @property
+    def radar_show_kinds(self) -> list[str]:
+        """宝箱雷达显示的点位类型键列表，自动过滤未知类型并去重。"""
+        return normalize_radar_kinds(self.get('radar_show_kinds', None))
+
+    @radar_show_kinds.setter
+    def radar_show_kinds(self, value: list[str]) -> None:
+        """保存宝箱雷达显示的点位类型键列表。"""
+        self.update('radar_show_kinds', normalize_radar_kinds(value))
+
+    @property
+    def radar_hide_from_capture(self) -> bool:
+        """宝箱雷达浮层是否排除在截图之外；坏值回退默认值。"""
+        value = self.get('radar_hide_from_capture', DEFAULT_HIDE_FROM_CAPTURE)
+        return value if type(value) is bool else DEFAULT_HIDE_FROM_CAPTURE
+
+    @radar_hide_from_capture.setter
+    def radar_hide_from_capture(self, value: bool) -> None:
+        """保存宝箱雷达防截屏开关。"""
+        self.update('radar_hide_from_capture', bool(value))
+
+    @property
+    def radar_footprint_enabled(self) -> bool:
+        """宝箱雷达是否记录足迹（走近过的点位自动变淡）；坏值回退默认值。"""
+        value = self.get('radar_footprint_enabled', DEFAULT_FOOTPRINT_ENABLED)
+        return value if type(value) is bool else DEFAULT_FOOTPRINT_ENABLED
+
+    @radar_footprint_enabled.setter
+    def radar_footprint_enabled(self, value: bool) -> None:
+        """保存宝箱雷达足迹记录开关。"""
+        self.update('radar_footprint_enabled', bool(value))
+
+    @property
+    def radar_footprint_radius(self) -> int:
+        """宝箱雷达足迹判定距离，贝果画布像素（3 至 20）。"""
+        return clamp_radar_int(
+            self.get('radar_footprint_radius', DEFAULT_FOOTPRINT_RADIUS),
+            DEFAULT_FOOTPRINT_RADIUS,
+            FOOTPRINT_RADIUS_MIN,
+            FOOTPRINT_RADIUS_MAX,
+        )
+
+    @radar_footprint_radius.setter
+    def radar_footprint_radius(self, value: int) -> None:
+        """保存宝箱雷达足迹判定距离。"""
+        self.update(
+            'radar_footprint_radius',
+            clamp_radar_int(
+                value, DEFAULT_FOOTPRINT_RADIUS, FOOTPRINT_RADIUS_MIN, FOOTPRINT_RADIUS_MAX,
+            ),
+        )
+
+    @property
+    def radar_footprint_opacity(self) -> int:
+        """宝箱雷达已走过点位相对正常点位的不透明度，百分比（5 至 100）。"""
+        return clamp_radar_int(
+            self.get('radar_footprint_opacity', DEFAULT_FOOTPRINT_OPACITY),
+            DEFAULT_FOOTPRINT_OPACITY,
+            FOOTPRINT_OPACITY_MIN,
+            FOOTPRINT_OPACITY_MAX,
+        )
+
+    @radar_footprint_opacity.setter
+    def radar_footprint_opacity(self, value: int) -> None:
+        """保存宝箱雷达已走过点位的不透明度。"""
+        self.update(
+            'radar_footprint_opacity',
+            clamp_radar_int(
+                value, DEFAULT_FOOTPRINT_OPACITY, FOOTPRINT_OPACITY_MIN, FOOTPRINT_OPACITY_MAX,
+            ),
+        )
+
+    @property
+    def radar_big_map_enabled(self) -> bool:
+        """宝箱雷达是否在局内大地图上叠加标注；坏值回退默认值。"""
+        value = self.get('radar_big_map_enabled', DEFAULT_BIG_MAP_ENABLED)
+        return value if type(value) is bool else DEFAULT_BIG_MAP_ENABLED
+
+    @radar_big_map_enabled.setter
+    def radar_big_map_enabled(self, value: bool) -> None:
+        """保存宝箱雷达大地图叠加开关。"""
+        self.update('radar_big_map_enabled', bool(value))
+
+    def to_radar_settings(self) -> RadarSettings:
+        """生成当前宝箱雷达设置的只读快照，供管理线程与浮层窗口使用。"""
+        return RadarSettings(
+            opacity=self.radar_opacity,
+            kinds=frozenset(self.radar_show_kinds),
+            hide_from_capture=self.radar_hide_from_capture,
+            footprint_enabled=self.radar_footprint_enabled,
+            footprint_radius=self.radar_footprint_radius,
+            footprint_opacity=self.radar_footprint_opacity,
+            big_map_enabled=self.radar_big_map_enabled,
+        )
 
     def validate(self) -> None:
         """启动前校验配置。房间是否已登记、房间与地图是否一致、是否开启了路线由启动检查对照路线配置确认。"""

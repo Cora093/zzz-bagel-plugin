@@ -28,6 +28,7 @@ from .operation.operation import (
 )
 from .operation.organize_backpack import BagelOrganizeBackpack
 from .operation.settle import BagelSettleWarehouse
+from .radar.radar_manager import stop_radar_if_running
 from .route import route_stats
 from .route.input_worker import TurnRatioMemory
 from .route.route_model import now_iso
@@ -179,8 +180,14 @@ class BagelApp(ZApplication):
         self._warehouse_capacity: tuple[int, int] | None = None
         """开房卡模式：最近一次核对库存读到的仓库 (占用, 容量)，读不到为 None；自动买卡按它定张数。"""
 
+    def _stop_radar(self) -> None:
+        """自动任务开始或恢复前彻底关闭运行中的宝箱雷达，未运行时零副作用。"""
+        if stop_radar_if_running(self.ctx):
+            log.info('贝果自动任务启动，已关闭正在运行的宝箱雷达')
+
     def execute(self) -> OperationResult:
         """正式应用返回前完成本次运行的事件收尾。"""
+        self._stop_radar()
         with bagel_run_events(self):
             try:
                 result = super().execute()
@@ -394,13 +401,15 @@ class BagelApp(ZApplication):
         super().handle_pause()
 
     def handle_resume(self) -> None:
-        """恢复后统计继续计时。"""
+        """恢复后关闭可能重开的宝箱雷达，并让统计继续计时。"""
+        self._stop_radar()
         self._stats.resume()
         super().handle_resume()
 
     def handle_init(self) -> None:
         """新任务重置计数；子操作切换和暂停恢复不调用此初始化。"""
         super().handle_init()
+        self._stop_radar()
         ensure_screens(self.ctx.screen_loader)
         self.attempts = 0
         self.success_rounds = 0
