@@ -13,6 +13,7 @@
 | [spawn_points](spawn_points/README.md) | 出生位置代表帧与小地图定位对照 |
 | [minimap_locate](minimap_locate/README.md) | 小地图定位难例裁图 |
 | [keycard](keycard/README.md) | 门禁卡浮窗与房卡门刷卡提示 |
+| [energy_barrier](energy_barrier/README.md) | 能量屏障识别的受阻画面裁图 |
 | [misc](misc/README.md) | 不成专题的单张画面 |
 
 ## 素材规范

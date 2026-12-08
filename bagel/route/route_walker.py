@@ -38,6 +38,7 @@ from ..defs import (
     INTERACT_TAP_SECONDS,
     LOW_YIELD_FIRST_ITEM_SKIP,
     LOW_YIELD_SKIP_MAX,
+    MAP_BLACKWATER,
     MAP_JANUS,
 )
 from ..diag import diag
@@ -54,6 +55,7 @@ from ..stats import (
     format_value,
     parse_value,
 )
+from ..vision.energy_barrier import BARRIER_RATIO_MIN, barrier_ratio
 from ..vision.map_locator import (
     MapLocator,
     MultiMapLocator,
@@ -3094,6 +3096,9 @@ class BagelRouteWalker(BagelOperation):
         if door is not None:
             self.stuck_since = None
             return door
+        barrier = self._fail_if_energy_barrier()
+        if barrier is not None:
+            return barrier
         if self.stuck_steps >= STUCK_STEP_LIMIT:
             return self._blocked('持续前进但位置未变化，侧移多次仍无法脱离')
         direction = self._path_side(position, point, angle)
@@ -3127,6 +3132,9 @@ class BagelRouteWalker(BagelOperation):
                 if door is not None:
                     self.slow_stuck_since = None
                     return door
+                barrier = self._fail_if_energy_barrier()
+                if barrier is not None:
+                    return barrier
                 return self._blocked('慢步前进但位置未变化')
         self.slow_stuck_since = (position, now)
         return None
@@ -3153,6 +3161,26 @@ class BagelRouteWalker(BagelOperation):
         self._record_input()
         self.selection.reset(self.last_input_frame or self.last_screenshot_time)
         return self.round_wait('前进受阻，点按 F 开门', wait=BLOCKED_DOOR_WAIT_SECONDS)
+
+    def _fail_if_energy_barrier(self) -> OperationRoundResult | None:
+        """卡住时前方是能量屏障就判本局失败。
+
+        屏障这一局不会消失，侧移和退回上一个点重走都过不去，直接退出重开。
+        随机屏障只在黑水基地出现，其他地图不做这项识别。
+        """
+        frame = self.last_screenshot
+        if self.last_map_id != MAP_BLACKWATER or not isinstance(frame, np.ndarray):
+            return None
+        with self.perf.measure('屏障'):
+            ratio = barrier_ratio(frame)
+        if ratio < BARRIER_RATIO_MIN:
+            return None
+        self._release_forward()
+        log.warning(
+            '贝果第 %s 点前方有能量屏障挡路（青色占比 %.3f），位置 %s，本局退出重开',
+            self.cursor + 1, ratio, self.last_position,
+        )
+        return self.round_recoverable_fail('前方有能量屏障挡路')
 
     def _blocked(self, reason: str) -> OperationRoundResult:
         """当前点走不通：先退回上一个点再重走，次数用完或退回途中受阻才判失败。

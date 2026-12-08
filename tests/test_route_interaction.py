@@ -11,7 +11,7 @@ from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
 
-from bagel.defs import INTERACT_TAP_SECONDS
+from bagel.defs import INTERACT_TAP_SECONDS, MAP_BLACKWATER, MAP_JANUS
 from bagel.operation import container, organize_backpack
 from bagel.operation.container import ContainerRecovery
 from bagel.operation.operation import BagelOperation
@@ -1280,3 +1280,56 @@ def test_container_defeat_preserves_defeated_status_and_classifies_as_defeat(
     assert record is not None
     assert record.fail_status == BagelOperation.STATUS_DEFEATED
     assert failure_category(record) == '阵亡'
+
+
+def _barrier_scene(scene: Scene, barrier: bool, map_id: str = MAP_BLACKWATER) -> BagelRouteWalker:
+    """两点路线停在第 2 点；画面中央铺满屏障青色或保持黑屏。"""
+    walker = scene.walker
+    walker.last_map_id = map_id
+    points = [BagelRoutePoint(308, 232, '测试层', BEACON), BagelRoutePoint(308, 195, '测试层', BEACON)]
+    walker.routes = [BagelRoute('test', '测试路线', 'spawn', points=points)]
+    walker._enter_point(0, 1)
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    if barrier:
+        frame[300:500, 860:1060] = (60, 220, 200)
+    walker.last_screenshot = frame
+    walker.last_position = (308.0, 203.0)
+    scene.show(scene.now, None)
+    return walker
+
+
+@pytest.mark.parametrize('barrier', [True, False])
+def test_slow_stuck_barrier_fails_without_retreat(scene: Scene, barrier: bool) -> None:
+    """慢步卡住时前方是能量屏障就直接判失败，不退回上一个点；没有屏障照常退回。"""
+    walker = _barrier_scene(scene, barrier)
+    assert walker._check_slow_stuck((308.0, 203.0)) is None
+    scene.show(scene.now + route_walker.SLOW_STUCK_SECONDS, None)
+    result = walker._check_slow_stuck((308.0, 203.0))
+    if barrier:
+        assert result.result == OperationRoundResultEnum.FAIL
+        assert result.status == '前方有能量屏障挡路'
+        assert walker.retreats == 0
+    else:
+        assert result.result == OperationRoundResultEnum.WAIT
+        assert walker.retreats == 1
+
+
+def test_hold_stuck_barrier_fails_before_side_step(scene: Scene) -> None:
+    """按住前进卡住时，前方是能量屏障就不侧移，直接判失败。"""
+    walker = _barrier_scene(scene, True)
+    assert walker._check_stuck((308.0, 203.0), walker.routes[0].points[1], 90.0) is None
+    scene.show(scene.now + route_walker.STUCK_SECONDS, None)
+    result = walker._check_stuck((308.0, 203.0), walker.routes[0].points[1], 90.0)
+    assert result.status == '前方有能量屏障挡路'
+    assert walker.stuck_steps == 0
+    assert not any(c[0] == 'side_step' for c in scene.worker.method_calls)
+
+
+def test_barrier_ignored_outside_blackwater(scene: Scene) -> None:
+    """随机屏障只在黑水基地出现；其他地图画面再青也照常退回上一个点。"""
+    walker = _barrier_scene(scene, True, MAP_JANUS)
+    assert walker._check_slow_stuck((308.0, 203.0)) is None
+    scene.show(scene.now + route_walker.SLOW_STUCK_SECONDS, None)
+    result = walker._check_slow_stuck((308.0, 203.0))
+    assert result.result == OperationRoundResultEnum.WAIT
+    assert walker.retreats == 1
