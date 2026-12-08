@@ -1,0 +1,113 @@
+"""大地图标注浮层：盖满游戏画面，把宝箱点位画在局内大地图的对应位置，点击穿透。"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QPointF, QRectF
+from PySide6.QtGui import QPainter, QPainterPath, QPaintEvent
+
+from .bigmap_registration import SCREEN_HEIGHT, SCREEN_WIDTH, UI_RECTS
+from .duke_data import KIND_STYLES
+from .markers import draw_marker
+from .overlay_window import GameOverlayWindow
+
+if TYPE_CHECKING:
+    from one_dragon.base.geometry.rectangle import Rect
+    from zzz_od.context.zzz_context import ZContext
+
+    from .bigmap_registration import BigMapPose
+    from .duke_data import TreasurePoint
+    from .footprints import FootprintTracker
+    from .settings import RadarSettings
+
+BIG_MARKER_RADIUS: float = 8.0
+"""大地图上标记的基准半径（1080p 像素）；大地图画面大，比小地图上的标记画得大一些。"""
+
+
+def _map_area_clip() -> QPainterPath:
+    """整个画面扣掉界面面板：点位只画在地图上，不盖住面板。"""
+    clip = QPainterPath()
+    clip.addRect(QRectF(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT))
+    for left, top, right, bottom in UI_RECTS:
+        panel = QPainterPath()
+        panel.addRect(QRectF(left, top, right - left, bottom - top))
+        clip = clip.subtracted(panel)
+    return clip
+
+
+class BigMapWindow(GameOverlayWindow):
+    """与游戏画面重合的透明窗口，只在大地图打开并配准成功时显示。
+
+    配准给出 ``(map_id, floor)`` 统一画布到大地图 1080p 屏幕坐标的变换，
+    点位按楼层筛选后直接投影，再按游戏画面实际宽度缩放。
+    """
+
+    def __init__(self, ctx: ZContext, settings: RadarSettings, footprints: FootprintTracker) -> None:
+        """
+        Args:
+            ctx: 运行上下文，用来取游戏窗口。
+            settings: 初始显示参数。
+            footprints: 小地图雷达记录的足迹，用来淡化走近过的点位。
+        """
+        super().__init__(ctx, settings)
+        self._footprints: FootprintTracker = footprints
+        self._points: dict[str, list[TreasurePoint]] = {}
+        self._pose: BigMapPose | None = None
+        self._clip: QPainterPath = _map_area_clip()
+
+    def set_points(self, points: dict[str, list[TreasurePoint]]) -> None:
+        """设置各地图的点位，键是贝果地图标识。"""
+        self._points = points
+        self.update()
+
+    def set_pose(self, pose: BigMapPose | None) -> None:
+        """更新大地图配准结果；None 表示大地图已关闭或没配准上。"""
+        self._pose = pose
+        # 窗口位置由定时器跟随；只在需要显示或隐藏时才立刻处理，省掉高频帧里的窗口查询
+        if pose is None or not self.isVisible():
+            self._follow_game_window()
+        self.update()
+
+    def _wants_visible(self, game_active: bool) -> bool:
+        """游戏在前台、开关打开且大地图已配准才显示。"""
+        return game_active and self._pose is not None and self._settings.big_map_enabled
+
+    def _target_geometry(self, game: Rect) -> tuple[int, int, int, int]:
+        """盖满整个游戏画面。"""
+        return game.x1, game.y1, game.width, game.height
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        """把当前楼层被选中类型的点位投影到大地图上画出来。"""
+        pose = self._pose
+        if pose is None:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        ratio = self.width() / SCREEN_WIDTH
+        painter.scale(ratio, ratio)
+        painter.setClipPath(self._clip)
+
+        settings = self._settings
+        normal_opacity = settings.opacity / 100.0
+        visited_opacity = normal_opacity * settings.footprint_opacity / 100.0
+        # 点位 ID 只在同一张地图里唯一，足迹属于别的地图时不能拿来判断
+        footprints = (
+            self._footprints
+            if settings.footprint_enabled and self._footprints.map_id == pose.map_id
+            else None
+        )
+        margin = BIG_MARKER_RADIUS * 2
+        for point in self._points.get(pose.map_id, ()):
+            if point.floor != pose.floor or point.kind not in settings.kinds:
+                continue
+            x, y = pose.project(point.x, point.y)
+            if not -margin <= x <= SCREEN_WIDTH + margin or not -margin <= y <= SCREEN_HEIGHT + margin:
+                continue
+            visited = footprints is not None and footprints.is_visited(point.point_id)
+            painter.setOpacity(visited_opacity if visited else normal_opacity)
+            style = KIND_STYLES[point.kind]
+            draw_marker(
+                painter, style.shape, style.color, QPointF(x, y), BIG_MARKER_RADIUS,
+                dashed=point.random_spawn,
+            )

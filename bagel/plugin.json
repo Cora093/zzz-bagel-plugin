@@ -12,7 +12,8 @@
   "risk": [
     "automation",
     "ocr",
-    "filesystem"
+    "filesystem",
+    "network"
   ],
   "compatibility": {
     "minAppVersion": "0.0.0",
