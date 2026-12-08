@@ -33,6 +33,7 @@ import sys
 import zipfile
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -347,7 +348,7 @@ def _encode(rgb: np.ndarray) -> bytes:
     return data.tobytes()
 
 
-def _frames(video: str):
+def _frames(video: str) -> Iterator[tuple[int, np.ndarray]]:
     """逐帧产出 (序号, 小地图 RGB)，第 k 帧对应录像开始后 k/10 秒。"""
     left, top, right, bottom = MINIMAP_RECT
     # 先按偶数边界粗裁缩小画面，再转 rgb24 精裁奇数宽高，像素与直接转 rgb24 一致且更快。
