@@ -6,7 +6,28 @@
 <style>
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; }
-  body { display: flex; background: #eef1f6; color: #202a36; font-size: 14px; }
+  body { display: flex; flex-direction: column; background: #eef1f6; color: #202a36; font-size: 14px; }
+  #topBar {
+    flex: 0 0 auto; min-height: 52px; display: flex; align-items: center; gap: 8px;
+    padding: 8px 16px; background: #ffffff; border-bottom: 1px solid #cfd8e3;
+  }
+  .top-status {
+    flex: 1 1 0; min-width: 0; margin-left: 8px; color: #304359; font-size: 13px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .top-status.error { color: #b83838; }
+  .key-hints { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+  .key-hint-item { display: inline-flex; align-items: center; gap: 4px; }
+  .key-cap {
+    display: inline-flex; align-items: center; justify-content: center; height: 24px;
+    padding: 0 7px; color: #3b3b3b; background: #ffffff;
+    border: 1px solid #c8ccd2; border-bottom: 2px solid #a8adb5; border-radius: 4px;
+    font-size: 12px; line-height: 1;
+  }
+  .kind-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .key-name { color: #4a4a4a; font-size: 12px; white-space: nowrap; }
+  @media (max-width: 1200px) { .key-hints { display: none; } }
+  #workspace { flex: 1 1 auto; display: flex; min-height: 0; }
   button, input, select { font: inherit; }
   button {
     border: 1px solid #cfd8e3; background: #fff; color: #304359; border-radius: 6px;
@@ -137,6 +158,16 @@
 </style>
 </head>
 <body>
+<header id="topBar">
+  <button id="btnCreate" class="primary">新增路线</button>
+  <button id="btnRecord">录制路线</button>
+  <button id="btnManage">路线管理</button>
+  <button id="btnStopRecord" disabled>停止录制</button>
+  <button id="btnStopTrial" class="danger" hidden>停止试跑</button>
+  <span id="topStatus" class="top-status" title="载入中…">载入中…</span>
+  <div id="keyHints" class="key-hints"></div>
+</header>
+<div id="workspace">
 <div id="left">
   <div id="mapTabs"></div>
   <div id="canvasWrap"><canvas id="map"></canvas></div>
@@ -155,10 +186,10 @@
     <div class="save-bar"><span id="saveStatus"></span><button id="undoButton" class="small" title="撤销（Ctrl+Z）" disabled>撤销</button><button id="redoButton" class="small" title="重做（Ctrl+Y 或 Ctrl+Shift+Z）" disabled>重做</button><button id="saveButton" class="primary" disabled>保存</button></div>
   </div>
 </div>
+</div>
 <div id="pointMenu"></div>
 <div id="modalBackdrop" class="modal-backdrop" hidden><div class="modal" id="modal" role="dialog" aria-modal="true"></div></div>
 <div id="toast" class="toast" role="status" hidden></div>
-<script src="qrc:///qtwebchannel/qwebchannel.js"></script>
 <script>
 // 每类点一个固定色相，浅底上取深一档保证对比度。
 // 电子=橙、机械=紫、普通箱=绿，是用户指定的语义色，不要随意换。
@@ -311,28 +342,118 @@ const ctx = canvas.getContext('2d');
 const wrap = document.getElementById('canvasWrap');
 const hud = document.getElementById('hud');
 
-let bridge = null;
-new QWebChannel(qt.webChannelTransport, (channel) => {
-  bridge = channel.objects.bagelBridge;
-});
+// ---------- 与本机 HTTP / SSE 服务通信 ----------
 
-// ---------- 与 Python 通信 ----------
+const AUTH_TOKEN = new URLSearchParams(window.location.search).get('token') || '';
+const CMD_ENDPOINTS = {
+  create: '/api/routes',
+  save: '/api/routes/save',
+  copy: '/api/routes/copy',
+  rename: '/api/routes/rename',
+  delete: '/api/routes/delete',
+  activate: '/api/routes/activate',
+  activate_keycard: '/api/routes/activate-keycard',
+  record: '/api/record/start',
+  record_stop: '/api/record/stop',
+  test: '/api/trial/start',
+  test_stop: '/api/trial/stop',
+  locate: '/api/locate',
+  track_start: '/api/track/start',
+  track_stop: '/api/track/stop',
+  copy_text: '/api/clipboard'
+};
+const DEFAULT_KEY_HINTS = [
+  { key: '1', kind: 'beacon', label: '途径点', color: KIND_COLORS.beacon },
+  { key: '2', kind: 'electronic_safe', label: '电子保险箱', color: KIND_COLORS.electronic_safe },
+  { key: '3', kind: 'mechanical_safe', label: '机械保险箱', color: KIND_COLORS.mechanical_safe },
+  { key: '4', kind: 'box', label: '普通箱子', color: KIND_COLORS.box },
+  { key: '5', kind: 'door', label: '门', color: KIND_COLORS.door },
+  { key: '6', kind: 'elevator', label: '电梯', color: KIND_COLORS.elevator },
+  { key: '7', kind: 'keycard_door', label: '房卡门', color: KIND_COLORS.keycard_door },
+  { key: '退格', kind: '', label: '删上一个点', color: '' }
+];
 
-let nextRequestId = 1;
-const pendingRequests = {};
+let eventSource = null;
+let serverClosed = false;
+let initialSynced = false;
+let stoppingRecord = false;
 
-// 发一条命令给 Python，结果由 onResult 回传。
-function call(cmd, payload) {
-  return new Promise((resolve) => {
-    if (!bridge) {
-      notify('编辑器通道未就绪，请重启编辑器再试。', true);
-      resolve({ ok: false, message: '通道未就绪', data: null });
-      return;
+function setTopStatus(text, isError) {
+  const el = document.getElementById('topStatus');
+  if (!el) return;
+  const content = text || '就绪';
+  el.textContent = content;
+  el.title = content;
+  el.classList.toggle('error', !!isError);
+}
+
+function renderKeyHints(hints) {
+  const box = document.getElementById('keyHints');
+  if (!box) return;
+  const items = Array.isArray(hints) && hints.length ? hints : DEFAULT_KEY_HINTS;
+  box.innerHTML = items.map(item => (
+    '<span class="key-hint-item">'
+    + '<span class="key-cap">' + escapeHtml(item.key) + '</span>'
+    + (item.color ? '<span class="kind-dot" style="background:' + escapeHtml(item.color) + '"></span>' : '')
+    + '<span class="key-name">' + escapeHtml(item.label) + '</span>'
+    + '</span>'
+  )).join('');
+}
+
+function syncTopBar() {
+  const busy = serverClosed || state.recording || state.trial;
+  document.getElementById('btnCreate').disabled = busy;
+  document.getElementById('btnRecord').disabled = busy;
+  document.getElementById('btnManage').disabled = busy;
+  document.getElementById('btnStopRecord').disabled = serverClosed || !state.recording || stoppingRecord;
+  document.getElementById('btnStopTrial').hidden = serverClosed || !state.trial;
+}
+
+// 发一条命令给本机 HTTP 接口，同步应用返回快照后再把结果交给调用方。
+async function call(cmd, payload) {
+  if (!AUTH_TOKEN) {
+    notify('缺少访问令牌，请从设置页重新打开路线编辑器。', true);
+    return { ok: false, message: '缺少访问令牌', data: null };
+  }
+  if (serverClosed) {
+    notify('主程序已关闭路线编辑器服务，请从设置页重新打开。', true);
+    return { ok: false, message: '服务已关闭', data: null };
+  }
+  const endpoint = CMD_ENDPOINTS[cmd];
+  if (!endpoint) {
+    notify('不支持的命令：' + cmd, true);
+    return { ok: false, message: '不支持的命令', data: null };
+  }
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Bagel-Token': AUTH_TOKEN
+      },
+      body: JSON.stringify(payload || {})
+    });
+    const result = await resp.json().catch(() => ({
+      ok: false,
+      message: '服务返回异常（HTTP ' + resp.status + '）',
+      data: null
+    }));
+    if (result && result.snapshot) {
+      window.bagelEditor.setData(result.snapshot);
     }
-    const id = nextRequestId++;
-    pendingRequests[id] = resolve;
-    bridge.send(cmd, JSON.stringify(Object.assign({ request_id: id }, payload || {})));
-  });
+    const ok = !!(resp.ok && result && result.ok);
+    const message = (result && result.message) || '';
+    if (message) {
+      setTopStatus(message, !ok);
+      notify(message, !ok);
+    }
+    return { ok, message, data: result && result.data !== undefined ? result.data : null };
+  } catch (error) {
+    const message = '无法连接本机路线编辑器服务，请确认一条龙仍在运行';
+    setTopStatus(message, true);
+    notify(message, true);
+    return { ok: false, message, data: null };
+  }
 }
 
 let toastTimer = null;
@@ -934,7 +1055,13 @@ function renderMapTabs() {
     copy.className = 'small';
     copy.textContent = '复制';
     copy.title = '把坐标与分层复制到剪贴板';
-    copy.onclick = () => call('copy_text', { text: locatedText() });
+    copy.onclick = () => {
+      const text = locatedText();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => {});
+      }
+      call('copy_text', { text });
+    };
     tools.appendChild(copy);
   }
   if (layers.length > 1) {
@@ -1640,6 +1767,7 @@ function afterEdit() {
 
 function renderAll() {
   syncFloor();
+  syncTopBar();
   if (mapsReady) renderMapTabs();
   renderRouteList();
   renderDetail();
@@ -2310,11 +2438,31 @@ wrap.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 window.addEventListener('resize', resizeCanvas);
+window.addEventListener('beforeunload', (e) => {
+  if (hasUnsavedEdits()) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
 document.getElementById('saveButton').onclick = () => saveDraft();
 document.getElementById('undoButton').onclick = () => undoEdit();
 document.getElementById('redoButton').onclick = () => redoEdit();
+document.getElementById('btnCreate').onclick = () => openCreateRoute();
+document.getElementById('btnRecord').onclick = () => openRecordDialog();
+document.getElementById('btnManage').onclick = () => openManage();
+document.getElementById('btnStopRecord').onclick = async () => {
+  if (!state.recording || stoppingRecord) return;
+  stoppingRecord = true;
+  syncTopBar();
+  const res = await call('record_stop', {});
+  if (!res.ok) {
+    stoppingRecord = false;
+    syncTopBar();
+  }
+};
+document.getElementById('btnStopTrial').onclick = () => call('test_stop', {});
 
-// ---------- 供 Python 侧调用 ----------
+// ---------- 供事件流与内部调用 ----------
 window.bagelEditor = {
   // 推送全部出生点与路线；保住当前选择和未保存的草稿。
   setData(data) {
@@ -2345,30 +2493,20 @@ window.bagelEditor = {
     }
     renderAll();
   },
-  onResult(requestId, ok, message, data) {
-    const resolve = pendingRequests[requestId];
-    delete pendingRequests[requestId];
-    if (message) notify(message, !ok);
-    if (resolve) resolve({ ok, message, data });
-  },
   setBusy(busy) {
     state.trial = !!busy.trial;
+    if (busy.recording !== undefined) state.recording = !!busy.recording;
     cancelInsert();
     renderAll();
   },
   isDirty() { return hasUnsavedEdits(); },
-  // 关闭编辑器前由 Python 调用：有未保存修改时让用户选择。
-  requestClose() {
-    closeModal();
-    guardUnsaved(() => call('close', {}));
-    return true;
-  },
   openCreate() { openCreateRoute(); },
   openRecord() { openRecordDialog(); },
   openManage() { openManage(); },
   startRecording(name) {
+    const already = state.recording;
     state.recording = true;
-    state.livePoints = [];
+    if (!already) state.livePoints = [];
     state.insertAfter = -1;
     hidePointMenu();
     notify('开始录制「' + name + '」');
@@ -2378,6 +2516,7 @@ window.bagelEditor = {
     // 录制态必须连同点与角色位置一起清掉：draw() 只看 livePoints
     // 非空就画，残留下来会在图上留一圈点不掉的「死点」。
     state.recording = false;
+    stoppingRecord = false;
     state.livePoints = [];
     state.livePosition = null;
     if (select && routeByKey(routeKey(select))) selectRoute(routeKey(select));
@@ -2442,8 +2581,148 @@ window.bagelEditor = {
   }
 };
 
-resizeCanvas();
-boot();
+function applyFullState(snapshot) {
+  if (!snapshot) return;
+  if (snapshot.key_hints) renderKeyHints(snapshot.key_hints);
+  setTopStatus(snapshot.status || '就绪', !!snapshot.status_error);
+  state.recording = !!snapshot.recording;
+  state.trial = !!snapshot.trial;
+  state.tracking = !!snapshot.tracking;
+  const pos = state.recording ? snapshot.live_position : null;
+  let recLayerName = '';
+  if (state.recording) {
+    state.livePoints = Array.isArray(snapshot.live_points) ? snapshot.live_points : [];
+    if (pos && pos.layer && state.byName[pos.layer]) {
+      recLayerName = pos.layer;
+    } else if (state.livePoints.length) {
+      const lastPt = state.livePoints[state.livePoints.length - 1];
+      if (lastPt && lastPt.layer && state.byName[lastPt.layer]) recLayerName = lastPt.layer;
+    }
+    if (recLayerName) {
+      const recLayer = state.byName[recLayerName];
+      if (recLayer && state.maps[recLayer.map_id]) state.activeMap = recLayer.map_id;
+    }
+  } else {
+    stoppingRecord = false;
+    state.livePoints = [];
+    state.livePosition = null;
+  }
+  if (snapshot.located) state.located = snapshot.located;
+  window.bagelEditor.setData(snapshot);
+  if (state.recording && recLayerName) {
+    const recLayer = state.byName[recLayerName];
+    if (recLayer && state.maps[recLayer.map_id]) {
+      state.activeMap = recLayer.map_id;
+      state.activeFloor = floorOf(recLayerName);
+    }
+    if (pos && pos.layer && pos.local_xy && state.byName[pos.layer]) {
+      const posLayer = state.byName[pos.layer];
+      state.livePosition = toMapCanvas(pos.local_xy[0] + posLayer.origin[0], pos.local_xy[1] + posLayer.origin[1]);
+    } else {
+      state.livePosition = null;
+    }
+    if (!initialSynced) {
+      state.autoFit = true;
+      fitMap();
+    }
+    renderAll();
+  }
+  if (!initialSynced) {
+    initialSynced = true;
+    if (!state.recording) focusRoute();
+  }
+}
+
+function connectEvents() {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  const url = '/api/events?token=' + encodeURIComponent(AUTH_TOKEN);
+  eventSource = new EventSource(url);
+  eventSource.addEventListener('state', (ev) => {
+    applyFullState(JSON.parse(ev.data));
+  });
+  eventSource.addEventListener('data', (ev) => {
+    window.bagelEditor.setData(JSON.parse(ev.data));
+  });
+  eventSource.addEventListener('status', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (d && d.message) setTopStatus(d.message, !!d.error);
+  });
+  eventSource.addEventListener('busy', (ev) => {
+    window.bagelEditor.setBusy(JSON.parse(ev.data));
+  });
+  eventSource.addEventListener('recording_started', (ev) => {
+    const d = JSON.parse(ev.data);
+    stoppingRecord = false;
+    window.bagelEditor.startRecording((d && d.name) || '');
+  });
+  eventSource.addEventListener('recording_stopped', (ev) => {
+    const d = JSON.parse(ev.data);
+    window.bagelEditor.stopRecording((d && d.select) || null);
+    if (d && d.message) {
+      setTopStatus(d.message, !d.ok);
+      notify(d.message, !d.ok);
+    }
+  });
+  eventSource.addEventListener('point_added', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (d && d.point) window.bagelEditor.addPoint(d.point);
+  });
+  eventSource.addEventListener('point_popped', () => {
+    window.bagelEditor.popPoint();
+  });
+  eventSource.addEventListener('position', (ev) => {
+    const d = JSON.parse(ev.data);
+    window.bagelEditor.setPosition(d ? d.layer : null, d ? d.local_xy : null);
+  });
+  eventSource.addEventListener('located', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (d) window.bagelEditor.updateLocated(d.layer, d.xy);
+  });
+  eventSource.addEventListener('track_stopped', (ev) => {
+    const d = JSON.parse(ev.data);
+    window.bagelEditor.trackStopped(!!(d && d.ok), (d && d.message) || '');
+  });
+  eventSource.addEventListener('server_closing', (ev) => {
+    serverClosed = true;
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    const d = JSON.parse(ev.data || '{}');
+    setTopStatus((d && d.message) || '主程序已关闭路线编辑器，可关闭此标签页', true);
+    syncTopBar();
+  });
+  eventSource.onerror = () => {
+    if (!serverClosed) setTopStatus('与主程序连接断开，正在重连…', true);
+  };
+}
+
+async function startEditor() {
+  renderKeyHints(DEFAULT_KEY_HINTS);
+  syncTopBar();
+  resizeCanvas();
+  if (!AUTH_TOKEN) {
+    setTopStatus('缺少访问令牌，请从绝区零一条龙设置页重新打开路线编辑器', true);
+    hud.textContent = '缺少访问令牌，请从设置页重新打开';
+    serverClosed = true;
+    syncTopBar();
+    return;
+  }
+  try {
+    await boot();
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    setTopStatus('地图底图载入失败：' + msg, true);
+    hud.textContent = '地图底图载入失败';
+    return;
+  }
+  connectEvents();
+}
+
+startEditor();
 </script>
 </body>
 </html>
