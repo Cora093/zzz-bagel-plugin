@@ -439,10 +439,9 @@ def test_low_yield_skip_by_point_kind(scene: Scene, monkeypatch: pytest.MonkeyPa
     assert received == [(3, None), (1, (2, 'A', '材料'))]
 
 
-def test_data_chassis_interacts_as_mechanical_safe(scene: Scene, monkeypatch: pytest.MonkeyPatch) -> None:
-    """数据机箱点找机械保险箱提示并长按，长按中提示消失同样回碎步移动重新靠近。"""
+def test_data_chassis_interacts_as_mechanical_safe(scene: Scene) -> None:
+    """数据机箱点找机械保险箱提示并长按；长按中选中框仍在时不误松手，消失满 0.5 秒才回碎步重靠。"""
     walker = scene.walker
-    monkeypatch.setattr(walker, '_interact_key_rows', lambda: ())
     scene.target('data_chassis')
     walker._enter_point(0, 0)
     scene.show(100, MECHANICAL, DOOR)
@@ -453,9 +452,15 @@ def test_data_chassis_interacts_as_mechanical_safe(scene: Scene, monkeypatch: py
     scene.show(100.2, MECHANICAL)
     walker.interact()
     scene.worker.hold_interact.assert_called_once_with()
-    scene.show(100.3, None)
+    # 进度圈盖住图标时选中框仍在，即使持续超过 0.5 秒也不触发提示消失
+    holding = PromptRow(555, 'unknown', '数据机箱')
+    for stamp in (100.4, 100.8, 101.2):
+        scene.show(stamp, holding)
+        assert walker.interact().status == '长按F等待面板'
+    scene.worker.release_interact.assert_not_called()
+    scene.show(101.3, None)
     assert walker.interact().status == '长按F等待面板'
-    scene.show(100.9, None)
+    scene.show(101.9, None)
     assert walker.interact().status == '机械保险箱提示消失'
     scene.worker.release_interact.assert_called_once_with()
 
@@ -466,7 +471,6 @@ def test_low_yield_tail_container_not_reopened_at_route_end(
     """#189：路线最后一个容器按低出货跳过后，路线末尾现场交互不再打开它，旁边的其他容器照常接手。"""
     walker = scene.walker
     walker.skip_low_yield = True
-    monkeypatch.setattr(walker, '_interact_key_rows', lambda: ())
     chassis = PromptRow(555, 'mechanical_safe', '数据机箱')
     crate = PromptRow(634, 'box', '板条箱')
     walker.routes = [BagelRoute('r', '测试', 's', points=[
@@ -1333,3 +1337,104 @@ def test_barrier_ignored_outside_blackwater(scene: Scene) -> None:
     result = walker._check_slow_stuck((308.0, 203.0))
     assert result.result == OperationRoundResultEnum.WAIT
     assert walker.retreats == 1
+
+
+def _start_card_hold(scene: Scene, row: PromptRow = READER, base: float = 100.0) -> BagelRouteWalker:
+    """把刷卡节点推进到刚按下长按的状态。"""
+    walker = scene.walker
+    scene.target(KEYCARD_DOOR)
+    walker._enter_point(0, 0)
+    walker.current_kind = 'card_reader'
+    for offset in (0.0, 0.1, 0.5, 0.7):
+        scene.show(base + offset, row)
+        walker.interact()
+    scene.worker.hold_interact.assert_called_once_with()
+    return walker
+
+
+def test_card_hold_completes_by_highlight_without_f_key_template(scene: Scene) -> None:
+    """#192：长按期间进度圈盖住钥匙图标（含漏读计数与单帧漏字）时凭选中框持续按住；刷完选中框消失即松手确认。"""
+    walker = _start_card_hold(scene)
+    # 进度圈盖住钥匙图标：card_key_icon 匹配不到，仅外侧选中框与房间名文字可见
+    for stamp, row in (
+        (100.9, PromptRow(634, 'unknown', '芝邦邦餐厅1/1')),
+        (101.2, PromptRow(634, 'pickup', '芝邦邦餐厅')),
+        (101.5, PromptRow(634, 'pickup', '芝邦邦餐')),
+        (101.9, None),  # 单帧 OCR 漏字但选中框仍在
+    ):
+        scene.show(stamp, row)
+        if row is None:
+            walker.prompt_frame.center = 634
+        assert walker.interact().status == '长按F刷卡中'
+    scene.worker.release_interact.assert_not_called()
+
+    # 长按满 1.5 秒后刷完（类似 prompt_done_zero：选中框消失、条目暂留 0/1 或漏读计数）
+    done_row = PromptRow(634, 'card_reader', '芝邦邦餐厅')
+    scene.show(102.3, None, done_row)
+    assert walker.interact().status == '松手确认刷卡结果'
+    scene.worker.release_interact.assert_called_once_with()
+
+    # 松手 0.5 秒后条目仍在但选中框已消失：判定刷卡完成
+    scene.show(102.8, None, done_row)
+    result = walker.interact()
+    assert result.is_success and result.status == '已完成'
+    assert walker.card_swiped is True
+
+
+def test_card_hold_lost_and_switch_to_other_prompt(scene: Scene) -> None:
+    """长按未满 1.5 秒时提示消失或切到门/无关拾取物，持续 0.5 秒松手回试探；满 1.5 秒后切到门直接判刷完。"""
+    # 未满 1.5 秒整条消失 → 回试探
+    walker = _start_card_hold(scene, base=100.0)
+    scene.show(101.0, None)
+    assert walker.interact().status == '长按F刷卡中：刷卡提示消失'
+    scene.show(101.5, None)
+    lost = walker.interact()
+    assert lost.is_success and lost.status == '刷卡提示消失'
+    scene.worker.release_interact.assert_called_once_with()
+    assert walker.card_probe_step == 0
+
+    # 未满 1.5 秒滑出刷卡范围、选中框切到旁边的单开门或无关拾取物 → 同样松手回试探，不卡满 4 秒
+    for base, other in ((200.0, DOOR), (300.0, POWDER)):
+        scene.worker.reset_mock()
+        walker = _start_card_hold(scene, base=base)
+        scene.show(base + 1.0, other)
+        assert walker.interact().status == '长按F刷卡中：刷卡提示消失'
+        scene.show(base + 1.5, other)
+        lost_other = walker.interact()
+        assert lost_other.is_success and lost_other.status == '刷卡提示消失'
+        scene.worker.release_interact.assert_called_once_with()
+
+    # 满 1.5 秒刷完后刷卡提示消失、旁边的单开门顶上来高亮 → 直接判刷完松手
+    scene.worker.reset_mock()
+    walker = _start_card_hold(scene, base=400.0)
+    scene.show(402.3, DOOR)
+    assert walker.interact().status == '松手确认刷卡结果'
+    scene.worker.release_interact.assert_called_once_with()
+    scene.show(402.8, DOOR)
+    done = walker.interact()
+    assert done.is_success and done.status == '已完成'
+    assert walker.card_swiped is True
+
+
+def test_card_verify_retries_when_still_selected_and_fails_after_retry(scene: Scene) -> None:
+    """松手确认靠选中框是否仍落在刷卡条目上：满 2 秒仍选中则重按一次，重按后仍选中判失败。"""
+    walker = _start_card_hold(scene)
+    walker.card_hold_started = None
+    walker.card_verify_since = 102.0
+
+    # 松手后 1.0 秒仍选中：继续等待提示消失
+    scene.show(103.0, READER)
+    assert walker.interact().status == '松手后刷卡条目仍处于选中状态，等提示消失'
+    assert walker.card_retried is False
+
+    # 满 2.0 秒仍选中：判没刷上、标记重按
+    scene.show(104.0, READER)
+    assert walker.interact().status == '刷卡没刷上，重按'
+    assert walker.card_retried is True
+
+    # 重按后松手确认，满 2.0 秒仍选中：按失败局收尾
+    walker.card_verify_since = 106.0
+    scene.show(108.0, READER)
+    failed = walker.interact()
+    assert failed.is_fail
+    assert '刷卡条目仍处于选中状态' in failed.status
