@@ -135,6 +135,20 @@ ELEVATOR_EXIT_CONFIRM_FRAMES: int = 2
 认成扇形；只看朝向会在电梯还没到时判成已出梯。
 """
 
+ELEVATOR_EXIT_RELOCATE_RADIUS: int = 40
+"""出梯时定位层与下一点不同，就在下一点所在层、下一点附近这个半径（地图像素）内重新定位。
+
+出梯第一帧小地图还在淡入，全层搜索可能锁到别的分块；之后追踪只在当前层附近找，
+错层分数过了追踪门槛就不会再比较其它层，出梯判定会一直等下去。
+电梯出口离下一点不远，40 是推断值，尚未标定。
+"""
+
+ELEVATOR_EXIT_STUCK_TIMEOUT: float = 20.0
+"""小地图回来（读到朝向且定位成功）后，多久还没确认离开电梯就判失败（秒）。
+
+小地图回来说明已经不在电梯里，判失败后能正常退出游戏；读不到朝向时清零重计。
+"""
+
 ELEVATOR_PHASE_ENTER: str = 'enter'
 ELEVATOR_PHASE_WAIT_OPTION: str = 'wait_option'
 ELEVATOR_PHASE_CLICK_OPTION: str = 'click_option'
@@ -805,9 +819,11 @@ class BagelRouteWalker(BagelOperation):
         self.elevator_near_since: float | None = None
         """进门阶段首次进入电梯点 SPRINT_DISTANCE 范围的时刻，用于门口超时。"""
         self.elevator_last_tap: float = 0.0
+        """上次为推进对话而点按的时刻，控制每秒一次。"""
         self.elevator_exit_streak: int = 0
         """出梯阶段连续确认已离开电梯的截图数。"""
-        """上次为推进对话而点按的时刻，控制每秒一次。"""
+        self.elevator_minimap_since: float | None = None
+        """出梯阶段小地图回来的时刻，用于出梯超时；读不到朝向时清空。"""
         self.capture_stats: CaptureStats = CaptureStats(ctx.controller.game_win.get_hwnd)
         self._captured_frame: MatLike | None = None
         self._capture_start: float = 0.0
@@ -971,13 +987,7 @@ class BagelRouteWalker(BagelOperation):
         """定位一次并更新所在地图。"""
         with self.perf.measure('定位'):
             result = self.locator.locate(self.minimap())
-        if result is None:
-            return None
-        locator, _score, center = result
-        self.last_map_id = locator.map_id
-        self.position_layer = locator.name
-        self.position = (float(center[0]), float(center[1]))
-        return self.position
+        return self._apply_located(result)
 
     def spawn_candidates(self) -> list[BagelSpawnPoint]:
         """出生点识别参与比较的出生点：本局难度会出现的那些；试跑只比较路线所在地图。"""
@@ -1008,6 +1018,27 @@ class BagelRouteWalker(BagelOperation):
             return None
         with self.perf.measure('定位'):
             result = self.locator.locate_at(self.minimap(), anchors)
+        return self._apply_located(result)
+
+    def locate_near(self, point: BagelRoutePoint, radius: int) -> tuple[float, float] | None:
+        """只在指定点所在分层、该点附近定位同一帧小地图，命中后从该层继续追踪。
+
+        Args:
+            point: 期望角色附近的路线点。
+            radius: 搜索半径（地图像素）。
+
+        Returns:
+            命中时的全局坐标；该点附近达不到定位门槛时返回 None。
+        """
+        anchors = [(point.layer, (round(point.x), round(point.y)), radius)]
+        with self.perf.measure('定位'):
+            result = self.locator.locate_at(self.minimap(), anchors)
+        return self._apply_located(result)
+
+    def _apply_located(
+        self, result: tuple[MapLocator, float, tuple[int, int]] | None,
+    ) -> tuple[float, float] | None:
+        """把定位结果写入所在地图、所在层和位置；没有结果时不改动。"""
         if result is None:
             return None
         locator, _score, center = result
@@ -1308,6 +1339,7 @@ class BagelRouteWalker(BagelOperation):
                 return self.round_wait('小地图已消失，视为进入电梯', wait=0.2)
             self.elevator_phase = ELEVATOR_PHASE_EXIT
             self.elevator_exit_streak = 0
+            self.elevator_minimap_since = None
             return self.round_wait('小地图已消失，这电梯没有楼层选项', wait=0.2)
         now = self._route_time()
         if self.elevator_since is None:
@@ -1377,6 +1409,7 @@ class BagelRouteWalker(BagelOperation):
         if found is None:
             self.elevator_phase = ELEVATOR_PHASE_EXIT
             self.elevator_exit_streak = 0
+            self.elevator_minimap_since = None
             return self.round_wait('楼层选项已消失，准备出梯', wait=0.1)
         self.ctx.controller.click(found.rect.center)
         return self.round_wait(f'点选楼层：{found.data}', wait=0.2)
@@ -1403,38 +1436,70 @@ class BagelRouteWalker(BagelOperation):
         return None
 
     def _elevator_exit(self, point: BagelRoutePoint) -> OperationRoundResult:
-        """一直按住配置的方向往前走，直到小地图回来。不设超时。
+        """一直按住配置的方向往前走，直到确认离开电梯。
 
-        小地图回来以 `_elevator_left` 为准：只读到朝向不算，电梯里的场景可能被认成扇形。
+        离开电梯以 `_elevator_left` 为准：只读到朝向不算，电梯里的场景可能被认成扇形。
+        还在电梯里时不设超时；小地图回来后满 `ELEVATOR_EXIT_STUCK_TIMEOUT` 秒仍未确认，
+        按可恢复失败结束，此时已在场景里，能正常退出游戏。
         """
         if self._elevator_left():
             self._release_forward()
             self._release_backward()
             self.elevator_phase = None
             self.elevator_since = None
+            self.elevator_minimap_since = None
             self._enter_point(self.route_index, self.cursor + 1)
             return self.round_success('已离开电梯')
+        now = self._route_time()
         if self.elevator_since is None:
-            self.elevator_since = self._route_time()
+            self.elevator_since = now
+        if (
+            self.elevator_minimap_since is not None
+            and now - self.elevator_minimap_since >= ELEVATOR_EXIT_STUCK_TIMEOUT
+        ):
+            self._release_forward()
+            self._release_backward()
+            self.elevator_phase = None
+            self.elevator_since = None
+            self.elevator_minimap_since = None
+            return self.round_recoverable_fail(
+                f'出电梯后 {ELEVATOR_EXIT_STUCK_TIMEOUT:.0f} 秒仍没定位到下一点所在层',
+            )
         if point.elevator_exit == ELEVATOR_EXIT_BACKWARD:
             self.input_worker.hold_backward()
         else:
             self.input_worker.hold_forward()
-        elapsed = self._route_time() - self.elevator_since
+        elapsed = now - self.elevator_since
         return self.round_wait(f'出电梯 {elapsed:.1f}s', wait=0.15)
 
     def _elevator_left(self) -> bool:
         """本帧是否确认已离开电梯；连续 `ELEVATOR_EXIT_CONFIRM_FRAMES` 帧确认才返回 True。
 
         一帧确认要同时满足：读到朝向；定位成功；有下一点时，定位所在层与下一点相同。
+        定位成功但层与下一点不同时，在下一点附近重新定位一次：出梯第一帧可能锁到错层，
+        之后的追踪不会自己换回来。读到朝向且定位成功时开始计出梯超时。
         """
-        if self.player_angle() is None or self.locate() is None:
+        if self.player_angle() is None:
+            self.elevator_exit_streak = 0
+            self.elevator_minimap_since = None
+            return False
+        if self.locate() is None:
             self.elevator_exit_streak = 0
             return False
+        if self.elevator_minimap_since is None:
+            self.elevator_minimap_since = self._route_time()
         points = self.routes[self.route_index].points
-        if self.cursor + 1 < len(points) and points[self.cursor + 1].layer != self.position_layer:
-            self.elevator_exit_streak = 0
-            return False
+        following = points[self.cursor + 1] if self.cursor + 1 < len(points) else None
+        if following is not None and following.layer != self.position_layer:
+            wrong_layer = self.position_layer
+            relocated = self.locate_near(following, ELEVATOR_EXIT_RELOCATE_RADIUS)
+            if relocated is None:
+                self.elevator_exit_streak = 0
+                return False
+            log.info(
+                '贝果出梯：定位在 %s，与下一点所在层 %s 不同，在下一点附近重新定位到 (%.0f,%.0f)',
+                wrong_layer, following.layer, relocated[0], relocated[1],
+            )
         self.elevator_exit_streak += 1
         return self.elevator_exit_streak >= ELEVATOR_EXIT_CONFIRM_FRAMES
 

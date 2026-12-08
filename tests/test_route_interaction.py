@@ -1119,10 +1119,90 @@ def test_elevator_exit_needs_minimap_on_next_layer_for_two_frames(
 
     monkeypatch.setattr(walker, 'player_angle', angle)
     monkeypatch.setattr(walker, 'locate', locate)
+    monkeypatch.setattr(walker, 'locate_near', lambda _point, _radius: None)
     statuses = [walker.elevator().status for _ in range(6)]
     assert statuses[:5] == ['出电梯 0.0s'] * 5
     assert statuses[5] == '已离开电梯'
     assert walker.elevator_phase is None
+
+
+def _elevator_exit_scene(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, angle: list, near: list,
+) -> list:
+    """出梯阶段：追踪一直定位在错层 Layer01_2；angle、near 可在用例中改写。
+
+    Returns:
+        locate_near 每次调用收到的 (点, 半径)。
+    """
+    walker = scene.walker
+    elevator = BagelRoutePoint(335, 397, '黑水基地/Layer01_1', ELEVATOR)
+    following = BagelRoutePoint(334, 244, '黑水基地/Layer01_3', BEACON)
+    walker.routes = [BagelRoute('test', '测试路线', 'spawn', points=[elevator, following])]
+    walker.elevator_phase = route_walker.ELEVATOR_PHASE_EXIT
+    calls: list = []
+
+    def locate() -> tuple[float, float]:
+        walker.position_layer = '黑水基地/Layer01_2'
+        return (365.0, 364.0)
+
+    def locate_near(point: BagelRoutePoint, radius: int) -> tuple[float, float] | None:
+        calls.append((point, radius))
+        if near[0] is None:
+            return None
+        walker.position_layer = point.layer
+        return near[0]
+
+    monkeypatch.setattr(walker, 'player_angle', lambda: angle[0])
+    monkeypatch.setattr(walker, 'locate', locate)
+    monkeypatch.setattr(walker, 'locate_near', locate_near)
+    return calls
+
+
+def test_elevator_exit_relocates_near_next_point_when_tracking_wrong_layer(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#202：出梯后追踪锁在错层，改在下一点所在层、下一点附近重新定位，命中两帧即出梯。"""
+    walker = scene.walker
+    calls = _elevator_exit_scene(scene, monkeypatch, [90.0], [(332.0, 229.0)])
+    assert walker.elevator().status == '出电梯 0.0s'
+    result = walker.elevator()
+    assert result.status == '已离开电梯'
+    assert walker.cursor == 1
+    following = walker.routes[0].points[1]
+    assert calls == [(following, route_walker.ELEVATOR_EXIT_RELOCATE_RADIUS)] * 2
+    assert walker.elevator_minimap_since is None
+
+
+def test_elevator_exit_times_out_after_minimap_returns(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """读不到朝向时不计时；小地图回来后满 20 秒仍定位不到下一点所在层，松键并按可恢复失败结束。"""
+    walker = scene.walker
+    angle: list = [None]
+    _elevator_exit_scene(scene, monkeypatch, angle, [None])
+    scene.now += 100.0
+    assert walker.elevator().status == '出电梯 0.0s'
+    assert walker.elevator_minimap_since is None
+
+    angle[0] = 90.0
+    walker.elevator()
+    scene.now += route_walker.ELEVATOR_EXIT_STUCK_TIMEOUT - 0.5
+    assert walker.elevator().result == OperationRoundResultEnum.WAIT
+    angle[0] = None                               # 小地图又消失：计时清零
+    walker.elevator()
+    angle[0] = 90.0
+    walker.elevator()
+    scene.now += route_walker.ELEVATOR_EXIT_STUCK_TIMEOUT - 0.5
+    assert walker.elevator().result == OperationRoundResultEnum.WAIT
+    scene.now += 0.5
+    scene.worker.reset_mock()
+    result = walker.elevator()
+    assert result.result == OperationRoundResultEnum.FAIL
+    assert result.status == '出电梯后 20 秒仍没定位到下一点所在层'
+    assert walker.elevator_phase is None and walker.elevator_minimap_since is None
+    scene.worker.stop_forward.assert_called()
+    scene.worker.stop_backward.assert_called()
+    scene.worker.hold_forward.assert_not_called()
 
 
 def test_elevator_defeat_ends_route(scene: Scene) -> None:
