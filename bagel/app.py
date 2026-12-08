@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import time
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from one_dragon.base.operation.operation_edge import node_from
@@ -10,7 +11,7 @@ from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 from zzz_od.application.zzz_application import ZApplication
 
-from . import const, notify, screenshot, stats, usage
+from . import const, notify, screenshot, stats, time_limit, usage
 from .defs import KEYCARD_TOPUP
 from .operation.buy_keycard import BagelBuyKeycard, plan_keycard_orders
 from .operation.check_keycard import BagelCheckKeycard, KeycardStock
@@ -88,6 +89,8 @@ class BagelApp(ZApplication):
     """已选房间都没有可用的卡：仓库没有、只剩保留张数，或本次运行刷卡处已显示没卡。"""
     STATUS_BUY_CARDS: str = '需要自动购买房卡'
     STATUS_CONTINUE: str = '继续入场'
+    STATUS_TIME_LIMIT: str = '已到结束时间'
+    """到点的停止状态。必须用具体状态边接住：``返回入口`` 的出边是兜底边，会被路由去下一局。"""
 
     def __init__(
         self, ctx: ZContext, config: BagelConfig, record: BagelRunRecord,
@@ -179,6 +182,10 @@ class BagelApp(ZApplication):
         """本局结算时入仓前的整屏截图，每局通知附带；没结算到入仓时为 None。"""
         self._warehouse_capacity: tuple[int, int] | None = None
         """开房卡模式：最近一次核对库存读到的仓库 (占用, 容量)，读不到为 None；自动买卡按它定张数。"""
+        self._run_started_at: float = time.time()
+        """本次应用的启动时刻（epoch 秒），运行时长从这里算起，不含暂停扣减。"""
+        self._time_limit_plan: time_limit.TimeLimitPlan | None = None
+        """本次的结束计划，启动校验通过时算一次；未启用时间结束条件为 None。"""
 
     def execute(self) -> OperationResult:
         """正式应用返回前完成本次运行的事件收尾。"""
@@ -435,6 +442,8 @@ class BagelApp(ZApplication):
         self._rooms_reported = False
         self._round_card_swiped = False
         self._warehouse_capacity = None
+        self._run_started_at = time.time()
+        self._time_limit_plan = None
         self._route_recorder.prune()
         screenshot.prune_screenshots(self.ctx)
 
@@ -488,6 +497,7 @@ class BagelApp(ZApplication):
         """
         try:
             self.config.validate()
+            self._time_limit_plan = self._build_time_limit_plan()
             catalog = BagelRouteStore(self.ctx).load_catalog()
             if self.config.is_keycard:
                 self._room_names = self._check_keycard_ready(catalog)
@@ -503,8 +513,50 @@ class BagelApp(ZApplication):
                 ref = catalog.active_ref(spawn.spawn_id)
                 route = catalog.route(ref) if ref is not None else None
                 log.info('贝果出生点 %s：%s', spawn.name, f'开启「{route.name}」' if route is not None else '未开启路线')
-        usage.log_start(self.config, list(self._room_names.values()) if self.config.is_keycard else None)
+        usage.log_start(
+            self.config, list(self._room_names.values()) if self.config.is_keycard else None,
+            time_limited=self._time_limit_plan is not None,
+        )
+        usage.log_time_limit(self._time_limit_plan)
         return self.round_success()
+
+    def _build_time_limit_plan(self) -> time_limit.TimeLimitPlan | None:
+        """启动时算一次结束计划；运行中不重算，暂停期间墙钟继续走。"""
+        return time_limit.plan_stop(
+            start=datetime.fromtimestamp(self._run_started_at),
+            now=datetime.now(),
+            mode=self.config.stop_mode,
+            stop_at_time=self.config.stop_at_time,
+            max_run_hours=self.config.max_run_hours,
+        )
+
+    def _time_limit_reason(self) -> str | None:
+        """到点返回停止原因，未启用或还没到点返回 None；判定点统一走这里，不各自拼文案。"""
+        plan = self._time_limit_plan
+        if plan is None or time.time() < plan.deadline_seconds:
+            return None
+        return plan.reason
+
+    def _success_limit_enabled(self) -> bool:
+        """成功局数上限是否参与判定。
+
+        启用时间结束条件后由时间条件接管：不管成功多少局都继续跑，直到到点、连续失败上限、
+        门禁卡用完或出错才停。两种结束互斥，避免「填了 12 小时、却因为成功局数默认 1 局就停」。
+        """
+        return self._time_limit_plan is None
+
+    def _last_round(self) -> bool:
+        """本局结算之后是否要结束：已到时间条件，或未启用时间条件时成功局数将达上限。
+
+        只用来决定结算后不再核对库存。
+        """
+        if self._time_limit_reason() is not None:
+            return True
+        return (
+            self._success_limit_enabled()
+            and self.config.max_success_rounds > 0
+            and self.success_rounds + 1 >= self.config.max_success_rounds
+        )
 
     def _check_keycard_ready(self, catalog: BagelRouteCatalog) -> dict[str, str]:
         """开房卡启动检查：每个已选房间都已登记且与所选地图一致、房间段与入口段有效、至少一个出生点开启了入口段。
@@ -838,13 +890,23 @@ class BagelApp(ZApplication):
     @node_from(from_name='判断连续失败次数', status='继续入场')
     @operation_node(name='返回入口', screenshot_before_round=False)
     def return_entry(self) -> OperationRoundResult:
-        """返回主页面后开下一局；大世界落点由入场操作重建入口。"""
+        """返回主页面后开下一局；大世界落点由入场操作重建入口。
+
+        失败局继续入场和非支持出生点的退出重开都在这里回到入口，回入口、收尾本局之后再判时间：
+        到点返回“已到结束时间”，不进入入场节点。
+        """
         result = BagelReturn(self.ctx).execute()
         self._close_round()
-        return (
-            self._finish_failed_round(result, '返回入口') if self.failure_retry_pending
-            else self.round_by_op_result(result)
-        )
+        if not result.success:
+            return (
+                self._finish_failed_round(result, '返回入口') if self.failure_retry_pending
+                else self.round_by_op_result(result)
+            )
+        reason = self._time_limit_reason()
+        if reason is not None:
+            log.info('贝果结束条件满足：%s，不再入场。', reason)
+            return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
+        return self.round_by_op_result(result)
 
     @node_from(from_name='识别出生点', status=STATUS_A)
     @operation_node(name='执行局内流程', screenshot_before_round=False)
@@ -969,6 +1031,11 @@ class BagelApp(ZApplication):
         ok, decision = self._card_decision()
         if not ok:
             return self.round_fail(decision)
+        if decision != self.STATUS_CARDS_OUT:
+            reason = self._time_limit_reason()
+            if reason is not None:
+                log.info('贝果结束条件满足：%s，不再买卡、不再入场。', reason)
+                return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
         return self.round_success(decision)
 
     @node_from(from_name='执行局内流程', status=BagelRouteWalker.STATUS_DONE)
@@ -1010,8 +1077,7 @@ class BagelApp(ZApplication):
     @operation_node(name='结算仓库', screenshot_before_round=False)
     def settle(self) -> OperationRoundResult:
         """路线正常走完并通过仓库结算核验即计成功 1 局，带回 0 件也一样。"""
-        finishing = (self.config.max_success_rounds > 0
-                     and self.success_rounds + 1 >= self.config.max_success_rounds)
+        finishing = self._last_round()
         result = self._settle_warehouse(finishing=finishing)
         if result.success:
             self.success_rounds += 1
@@ -1028,15 +1094,20 @@ class BagelApp(ZApplication):
         return self.round_by_op_result(result)
 
     def _settle_warehouse(self, finishing: bool = False) -> OperationResult:
-        """应用持有本任务出售计数，结算成功后再更新；失败局也复用。"""
+        """应用持有本任务出售计数，结算成功后再更新；失败局也复用。
+
+        Args:
+            finishing: 本局之后就要结束。
+        """
         due = self.rounds_since_sell + 1 >= self.config.sell_interval
+        forced_sale = finishing and self._success_limit_enabled()
         log.info('贝果出售计划：自动出售 %s，出售间隔 %s/%s，本局有物品入仓就出售 %s，结束补卖 %s',
                  _yes_no(self.config.auto_clean_warehouse), self.rounds_since_sell,
-                 self.config.sell_interval, _yes_no(due), _yes_no(finishing))
+                 self.config.sell_interval, _yes_no(due or forced_sale), _yes_no(forced_sale))
         op = BagelSettleWarehouse(
             self.ctx, self.config.auto_clean_warehouse,
             filter_groups=self.config.clean_filter_groups(),
-            sell_due=due or finishing,
+            sell_due=due or forced_sale,
         )
         result = op.execute()
         if op.pre_deposit_screenshot is not None:
@@ -1066,8 +1137,12 @@ class BagelApp(ZApplication):
     @node_from(from_name='成功局返回入口')
     @operation_node(name='判断成功局数', screenshot_before_round=False)
     def decide_success_rounds(self) -> OperationRoundResult:
-        """只有正常走完并通过结算核验的局数计入上限。"""
-        if self.config.max_success_rounds > 0 and self.success_rounds >= self.config.max_success_rounds:
+        """只有正常走完并通过结算核验的局数计入上限；启用时间条件时不判成功局数。"""
+        if (
+            self._success_limit_enabled()
+            and self.config.max_success_rounds > 0
+            and self.success_rounds >= self.config.max_success_rounds
+        ):
             location = {'已返回贝果入口': '贝果入口', '已返回大世界': '大世界'}.get(self.last_return_status)
             if location is not None:
                 log.info('已达到成功局数上限：成功 %s 局，已结算并返回%s，任务结束。', self.success_rounds, location)
@@ -1079,6 +1154,10 @@ class BagelApp(ZApplication):
             return self.round_fail(decision)
         if decision == self.STATUS_CARDS_OUT:
             log.info('贝果开房卡：%s，任务结束。已成功 %s 局。', self.STATUS_CARDS_OUT, self.success_rounds)
+        elif (reason := self._time_limit_reason()) is not None:
+            # 现有停止条件都没触发、本来要下一局或买卡时才看时间，到点就不买了。
+            log.info('贝果结束条件满足：%s，不再买卡、不再入场。', reason)
+            return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
         return self.round_success(decision)
 
     @node_from(from_name='识别出生点', success=False, status=BagelOperation.STATUS_DEFEATED)
@@ -1167,6 +1246,10 @@ class BagelApp(ZApplication):
                     self._close_round()
                     if not returned.success:
                         return self._finish_failed_round(returned, '返回入口')
+                    reason = self._time_limit_reason()
+                    if reason is not None:
+                        log.info('贝果结束条件满足：%s，不再买卡、不再入场。', reason)
+                        return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
                     return self.round_success(self.STATUS_BUY_CARDS)
                 self._close_round()
                 log.info('贝果开房卡：%s，任务结束。最后一局失败：%s', self.STATUS_CARDS_OUT, self.failure_reason)
@@ -1178,3 +1261,21 @@ class BagelApp(ZApplication):
             f'{subject}，达到上限 {limit}，已完成仓库结算，停止自动重开；'
             f'最后一局失败：{self.failure_reason}',
         )
+
+    @node_from(from_name='判断成功局数', status=STATUS_TIME_LIMIT)
+    @node_from(from_name='返回入口', status=STATUS_TIME_LIMIT)
+    @node_from(from_name='判断连续失败次数', status=STATUS_TIME_LIMIT)
+    @node_from(from_name='没有门禁卡退出', status=STATUS_TIME_LIMIT)
+    @operation_node(name='结束时间到', screenshot_before_round=False)
+    def finish_time_limit(self) -> OperationRoundResult:
+        """到点后正常结束任务；本局的入仓已经在结算仓库做完，这里只收尾。
+
+        没有出边：返回成功后应用就以这个原因结束，不会再进下一局。
+        """
+        previous = self._previous_round_result
+        reason = str(previous.data) if previous is not None and previous.data else self.STATUS_TIME_LIMIT
+        log.info(
+            '贝果结束条件满足：%s。任务正常结束：入场 %s 次，成功 %s 局，失败 %s 局。',
+            reason, self.attempts, self.success_rounds, self.defeat_rounds,
+        )
+        return self.round_success(reason)

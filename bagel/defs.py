@@ -137,3 +137,18 @@ KEYCARD_TOPUP: int = 3
 #: 自动买卡「本次最多买」的默认张数与上限。
 KEYCARD_BUY_LIMIT_DEFAULT: int = 10
 KEYCARD_BUY_LIMIT_MAX: int = 999
+
+# 时间结束条件：指定时刻或运行时长二选一；空串表示不启用，两张卡都关时用。
+STOP_MODE_OFF: str = ''
+STOP_MODE_CLOCK: str = 'clock'
+STOP_MODE_DURATION: str = 'duration'
+STOP_MODES: tuple[str, ...] = (STOP_MODE_OFF, STOP_MODE_CLOCK, STOP_MODE_DURATION)
+#: 运行时长从整个应用启动算起（不是首次入场），暂停、等待、入场准备都照算。
+TIME_LIMIT_MAX_SECONDS: int = 12 * 60 * 60
+"""从启动算起的硬上限：指定时刻取「下一个该时刻」也要封顶 12 小时。"""
+LONG_RUN_WARN_SECONDS: int = 8 * 60 * 60
+"""预计运行超过这么久就提醒：设置页提示行标红、启动日志告警，不弹窗。"""
+#: 启用运行时长时的默认值，以及输入允许的范围（小时）。
+DEFAULT_MAX_RUN_HOURS: float = 2.0
+MIN_RUN_HOURS: float = 0.01
+MAX_RUN_HOURS: float = 12.0

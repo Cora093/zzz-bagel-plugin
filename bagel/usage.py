@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -13,10 +14,13 @@ from .defs import (
     CLEAN_TYPES,
     KEYCARD_TOPUP,
     LOW_PRIORITY_TYPES,
+    STOP_MODE_CLOCK,
 )
+from .time_limit import format_span
 
 if TYPE_CHECKING:
     from .config import BagelConfig
+    from .time_limit import TimeLimitPlan
 
 
 ROLE_HINT: str = (
@@ -119,8 +123,29 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         '何时结束',
         (
-            ('成功局数上限', '走完路线并入仓计成功 1 局，带回 0 件也算。填 0 表示不限。'),
+            ('成功局数上限', '走完路线并入仓计成功 1 局，带回 0 件也算。填 0 表示不限。启用时间条件时不判定。'),
             ('连续失败上限', '连续失败达到上限就停止，成功一局后清零。'),
+            (
+                '指定时刻结束',
+                '填 HH:mm，程序按启动时刻找下一个该时刻；距离启动超过 12 小时会拒绝启动。'
+                '到点后跑完当前这局再停，成功、失败、出生点没开路线都算一整局。',
+            ),
+            (
+                '运行时长结束',
+                '从应用启动算起，精确到分钟，0.01～12 小时，暂停和等待也照算，到点后跑完当前这局再停。'
+                '两种时间条件二选一，都关掉就不限时。',
+            ),
+            (
+                '到点后的行为',
+                '时间条件只在本该开下一局或买卡时生效：到点后不再买卡、不再入场，'
+                '跑完当前这局就正常结束。',
+            ),
+            (
+                '时间条件优先于成功局数',
+                '启用任何一种时间条件后，成功局数上限不再判定，会一直跑到时间到；'
+                '连续失败上限、门禁卡用完和出错停止仍然按原规则生效。'
+                '两种时间条件都不启用时，才按成功局数上限停。',
+            ),
             ('提前停止', '退出、入仓、出售或返回出错，或仓库满了存不进去时，程序停止。'),
         ),
     ),
@@ -134,14 +159,20 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
 )
 
 
-def log_start(config: BagelConfig, room_names: list[str] | None = None) -> None:
+def log_start(
+    config: BagelConfig, room_names: list[str] | None = None, *, time_limited: bool = False,
+) -> None:
     """配置和资源校验通过后，记一份本次任务的设置摘要。
 
     Args:
         config: 本次任务的配置。
         room_names: 开房卡模式的房间显示名称，按房间清单顺序；跑刀为 None。
+        time_limited: 本次启用了时间结束条件。启用后成功局数上限不参与判定，摘要里按接管写法。
     """
-    limit = str(config.max_success_rounds) if config.max_success_rounds else '不限'
+    limit = (
+        '不限（时间条件接管）' if time_limited
+        else (str(config.max_success_rounds) if config.max_success_rounds else '不限')
+    )
     if config.is_keycard:
         log.info(
             '贝果计划：开房卡 · %s%s · 房间 %s · 成功局数上限 %s · 连续失败上限 %s',
@@ -196,6 +227,26 @@ def log_start(config: BagelConfig, room_names: list[str] | None = None) -> None:
         log.info('抽到的出生点没开去已选房间的入口段时，退出重开，不计成功也不计失败。')
     else:
         log.info('抽到没开路线的出生点时，退出重开，不计成功也不计失败。')
+
+
+def log_time_limit(plan: TimeLimitPlan | None) -> None:
+    """启动日志里说明本次的结束条件，以及到点后会怎么停。
+
+    Args:
+        plan: 启动时算好的结束计划；未启用时间结束条件为 None。
+    """
+    if plan is None:
+        log.info('结束条件：不限时（仍受成功局数上限、连续失败上限约束）。')
+        return
+    now = datetime.now()
+    if plan.mode == STOP_MODE_CLOCK:
+        log.info('结束条件：指定时刻，%s。', plan.describe(now))
+    else:
+        log.info('结束条件：运行时长 %s，%s。', format_span(plan.planned_seconds), plan.describe(now))
+    if plan.is_long:
+        log.warning('贝果预计运行 %s，超过 8 小时，请确认不是填错。', format_span(plan.planned_seconds))
+    log.info('成功局数上限本次不参与判定，一直跑到结束时间；连续失败上限、门禁卡用完、出错停止仍然生效。')
+    log.info('到点后跑完当前这局再停：不再买卡、不再入场。')
 
 
 def stop_guidance(status: str | None) -> str:

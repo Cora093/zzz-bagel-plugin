@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from one_dragon_qt.widgets.adapter_init_mixin import AdapterInitMixin
 from PySide6 import QtCore
 from PySide6.QtCore import (
@@ -31,6 +33,7 @@ from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
     CheckBox,
+    DoubleSpinBox,
     FlowLayout,
     FluentIcon,
     FluentIconBase,
@@ -57,6 +60,8 @@ from ..defs import (
     CLEAN_MODE_DEFAULT,
     CLEAN_QUALITIES,
     CLEAN_TYPES,
+    MAX_RUN_HOURS,
+    MIN_RUN_HOURS,
 )
 
 QUALITY_COLORS: dict[str, tuple[tuple[str, str, str], tuple[str, str, str]]] = {
@@ -67,6 +72,9 @@ QUALITY_COLORS: dict[str, tuple[tuple[str, str, str], tuple[str, str, str]]] = {
     'Z': (('#a32849', '#ffe9ef', '#dd97aa'), ('#ffb3c6', '#4b2935', '#b56d84')),
 }
 """品质配色：亮色、暗色主题各一组，依次为文字、底色和边框。品质仍靠字母识别，不只靠颜色。"""
+
+WARN_TEXT_COLORS: tuple[str, str] = ('#a4262c', '#f0b6bb')
+"""设置页红字提醒的颜色（亮色、暗色），与启动检查的错误色一致。"""
 
 
 class QualityHintLabel(CaptionLabel):
@@ -96,13 +104,14 @@ class QualityHintLabel(CaptionLabel):
 class CountSpinBox(SpinBox, AdapterInitMixin):
     """句式中的计数输入。"""
 
-    def __init__(self, minimum: int, maximum: int, parent: QWidget) -> None:
-        """设置范围和宽度。"""
+    def __init__(self, minimum: int, maximum: int, parent: QWidget, width: int = 140) -> None:
+        """设置范围、宽度和步进。"""
         SpinBox.__init__(self, parent)
         AdapterInitMixin.__init__(self)
         self.setRange(minimum, maximum)
-        # Fluent 的两个步进按钮并排显示，须为四位数保留输入宽度。
-        self.setFixedWidth(140)
+        # Fluent 的两个步进按钮并排显示，占掉大部分宽度：宽度不够时数字会被整个裁掉，
+        # 实测 92 宽时编辑区为 0 像素，130 宽才留出两位数字的位置。
+        self.setFixedWidth(width)
         self.setKeyboardTracking(False)
         self.valueChanged.connect(self._save_value)
 
@@ -120,6 +129,77 @@ class CountSpinBox(SpinBox, AdapterInitMixin):
         """用户修改后即时保存。"""
         if self.adapter is not None:
             self.adapter.set_value(value)
+
+
+class MinuteSpinBox(CountSpinBox):
+    """停止时刻的分钟输入：每次步进走 15 分钟，越过 0/60 时带着左边的小时框一起变。
+
+    时刻是 ``HH:mm``，分钟按游戏里的整点习惯只走 00/15/30/45；手填了别的分钟值，
+    再点步进时先吸附到最近的刻度（如 37 向上到 45、向下到 30）。
+    """
+
+    STEP_MINUTES: int = 15
+
+    def __init__(self, hour_box: CountSpinBox, parent: QWidget, width: int = 130) -> None:
+        """
+        Args:
+            hour_box: 同一行的小时输入，进位、借位都写到它上面。
+            parent: 父控件。
+            width: 输入框宽度；Fluent 两个步进按钮占掉大部分，窄了会看不到数字。
+        """
+        super().__init__(0, 59, parent, width=width)
+        self.hour_box: CountSpinBox = hour_box
+        self.setSingleStep(self.STEP_MINUTES)
+
+    def stepBy(self, steps: int) -> None:
+        """按 15 分钟一格走，并把结果拆回小时和分钟。
+
+        先写小时再写分钟：两次 ``valueChanged`` 都会让页面按当前两个框保存，
+        后一次写的就是最终值，中间那次只是过渡。
+        """
+        units = (self.hour_box.value() * 60 + self.value()) / self.STEP_MINUTES
+        total = (math.floor(units) + 1 if steps > 0 else math.ceil(units) - 1) * self.STEP_MINUTES
+        total %= 24 * 60
+        self.hour_box.setValue(total // 60)
+        self.setValue(total % 60)
+
+
+class HoursSpinBox(DoubleSpinBox):
+    """运行时长输入：0.01～12 小时，两位小数，步进按 0.5 就近对齐。
+
+    不绑适配器：启用哪张卡、值怎么存由页面决定，关闭时也要保留上次输入。
+    """
+
+    STEP: float = 0.5
+
+    def __init__(self, parent: QWidget) -> None:
+        """设置范围、小数位和步进。"""
+        super().__init__(parent)
+        self.setRange(MIN_RUN_HOURS, MAX_RUN_HOURS)
+        self.setDecimals(2)
+        self.setSingleStep(self.STEP)
+        self.setFixedWidth(140)
+        # 手填过程中不逐字改值：半夜把 2 打成 1 就当成 1 小时开始跑，代价太大。
+        self.setKeyboardTracking(False)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        """把滚轮交给页面滚动，防止滑过输入框就改掉时长。"""
+        event.ignore()
+
+    def stepBy(self, steps: int) -> None:
+        """步进按钮吸附到 0.5 的整倍：1.25 上到 1.5、下到 1.0，1.6 上到 2.0、下到 1.5。
+
+        单纯加减 singleStep 会让 1.25、1.75 这类手填值停在半档上，步进和手填混用时
+        很难确认最终时长，所以上下都先吸附到 0.5 的整倍再走一格。
+        """
+        units = self.value() / self.STEP
+        target = (math.floor(units) + 1 if steps > 0 else math.ceil(units) - 1) * self.STEP
+        self.setValue(min(max(target, self.minimum()), self.maximum()))
+
+    def textFromValue(self, value: float) -> str:
+        """去掉末尾多余的 0：2 小时显示 2，2.25 显示 2.25。"""
+        text = super().textFromValue(value)
+        return text.rstrip('0').rstrip('.') if '.' in text else text
 
 
 class AutoSaleSwitch(SwitchButton, AdapterInitMixin):
@@ -577,6 +657,110 @@ class ModeChoiceCard(CardWidget):
         painter.setPen(QPen(themeColor(), 1.5))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75), 8, 8)
+
+
+class TimeLimitCard(CardWidget):
+    """时间结束条件的一张卡：图标、标题、右上角开关、说明、输入行和提示行。
+
+    开关只表达「是否启用」，由页面读写：打开一张时页面负责关另一张。
+    提示行平时写预计停止时间，超过 8 小时换成红字提醒，两种文案占同一行，卡片高度不跳。
+    """
+
+    switched = Signal(str, bool)
+    """用户拨动开关：(卡片模式, 新的启用状态)；页面据此处理互斥和保存。"""
+
+    def __init__(
+        self, mode: str, icon: FluentIconBase, title: str, desc: str, parent: QWidget,
+    ) -> None:
+        """
+        Args:
+            mode: 这张卡对应的 ``STOP_MODE_*`` 取值。
+            icon: 卡片左上角图标。
+            title: 卡片标题。
+            desc: 标题下的一句说明。
+        """
+        super().__init__(parent)
+        self.mode: str = mode
+        self._enabled: bool = False
+        self.setBorderRadius(8)
+        self.setMinimumHeight(124)
+        self.setAccessibleName(f'时间结束条件-{title}')
+        icon_widget = IconWidget(icon, self)
+        icon_widget.setFixedSize(18, 18)
+        self.switch: SwitchButton = SwitchButton(self, indicatorPos=IndicatorPosition.RIGHT)
+        # 只留开关本体：开或关看滑块位置，标题已经说明含义。
+        self.switch.setOnText('')
+        self.switch.setOffText('')
+        self.switch.setAccessibleName(f'{title}开关')
+        self.switch.checkedChanged.connect(self._on_switch_changed)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(icon_widget)
+        top.addWidget(StrongBodyLabel(title, self))
+        top.addStretch(1)
+        top.addWidget(self.switch, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._desc: CaptionLabel = CaptionLabel(desc, self)
+        self._desc.setWordWrap(True)
+        self.input_row: QHBoxLayout = QHBoxLayout()
+        self.input_row.setSpacing(6)
+        self.inputs: list[QWidget] = []
+        """随启用状态一起置灰的控件：输入控件和行内说明文字。"""
+        self.hint: CaptionLabel = CaptionLabel(self)
+        self.hint.setWordWrap(True)
+        self.warn: CaptionLabel = CaptionLabel(self)
+        self.warn.setWordWrap(True)
+        self.warn.setTextColor(*WARN_TEXT_COLORS)
+        self.warn.setVisible(False)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 12, 14, 14)
+        layout.setSpacing(6)
+        layout.addLayout(top)
+        layout.addWidget(self._desc)
+        layout.addLayout(self.input_row)
+        layout.addWidget(self.hint)
+        layout.addWidget(self.warn)
+
+    def add_input(self, *widgets: QWidget) -> None:
+        """往输入行加控件；这些控件随启用状态一起置灰。"""
+        for widget in widgets:
+            self.input_row.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+            widget.setEnabled(self._enabled)
+            self.inputs.append(widget)
+
+    def set_enabled(self, enabled: bool) -> None:
+        """页面设置启用状态：开关位置、边框和输入区一起改，不发出 ``switched``。"""
+        self._enabled = enabled
+        with QtCore.QSignalBlocker(self.switch):
+            self.switch.setChecked(enabled)
+        for widget in self.inputs:
+            widget.setEnabled(enabled)
+        self.update()
+
+    def set_hint(self, text: str, warn: bool) -> None:
+        """提示行只显示一条：普通说明或红字提醒。"""
+        self.hint.setText(text)
+        self.hint.setVisible(not warn)
+        self.warn.setText(text)
+        self.warn.setVisible(warn)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        """启用时描主题色边框，和模式卡的选中样式一致。"""
+        super().paintEvent(event)
+        if not self._enabled:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(themeColor(), 1.5))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75), 8, 8)
+
+    def _on_switch_changed(self, enabled: bool) -> None:
+        """用户拨动开关：卡片先跟着变，再交给页面处理互斥和保存。"""
+        self._enabled = enabled
+        for widget in self.inputs:
+            widget.setEnabled(enabled)
+        self.update()
+        self.switched.emit(self.mode, enabled)
 
 
 class CollapseHeader(CardWidget):
