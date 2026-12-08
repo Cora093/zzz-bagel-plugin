@@ -1,44 +1,30 @@
-"""贝果路线编辑器：顶部是 Python 按钮栏，下面是网页。
+"""贝果路线编辑器：本机 HTTP + SSE 服务与系统默认浏览器会话控制器。
 
-网页负责显示底图、出生点、路线与节点草稿，并收集用户操作；Python 负责
-路线文件与开启选择的写入、录制、试跑和定位。网页通过 ``bagelBridge.send``
-把命令交给 Python，Python 校验并执行后用 ``onResult`` 回复，再用 ``setData``
-推送最新数据。默认路线只读、自定义路线的保存与开启互斥都在 Python 侧
-（``BagelRouteStore``）再检查一次，不依赖网页隐藏按钮。
-
-页面用 ``setHtml`` 加载并把 baseUrl 指向工作目录，这样页面里的相对路径
-能直接读到 ``assets/game_data/map_locator`` 下的底图与清单。
+网页在系统默认浏览器中运行，负责显示底图、出生点、路线与节点草稿并收集用户操作；
+本模块不依赖 ``QtWebEngine`` / ``QtWebChannel``，仅通过 ``LocalWebServer`` 暴露本机
+JSON REST 与 SSE 实时推送接口，由 Qt 主线程执行路线存储、录制、试跑、定位与悬浮窗同步。
 """
 
 from __future__ import annotations
 
-import json
-import os
-import re
+from contextlib import suppress
 from pathlib import Path
+from threading import Event, Lock
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
-import PySide6.QtWebChannel as QtWebChannel
-import PySide6.QtWebEngineCore as QtWebEngineCore
-import PySide6.QtWebEngineWidgets as QtWebEngineWidgets
 from one_dragon.utils.log_utils import log
-from PySide6 import QtCore
-from PySide6.QtCore import QObject, QRect, Qt, QTimer, QUrl, Signal
-from PySide6.QtWidgets import (
-    QApplication,
-    QDialog,
-    QHBoxLayout,
-    QLabel,
-    QSizePolicy,
-    QVBoxLayout,
-    QWidget,
+from PySide6.QtCore import (
+    QCoreApplication,
+    QObject,
+    QRect,
+    QThread,
+    QTimer,
+    QUrl,
+    Signal,
 )
-from qfluentwidgets import (
-    BodyLabel,
-    PrimaryPushButton,
-    PushButton,
-    Theme,
-)
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QApplication
 
 from ..defs import PLUGIN_DIR
 from ..route.route_model import (
@@ -60,111 +46,87 @@ from ..route.route_store import (
     BagelRouteConfigError,
     BagelRouteStore,
 )
-from .light_theme import (
-    apply_light_palette,
-    enter_light_theme,
-    restore_theme,
-)
-from .local_web_server import SANDBOX_ENV, LocalWebServer, is_network_path
+from .local_web_server import LocalWebServer
 from .record_overlay import BagelRecordOverlay
 from .run_overlay import BagelRunOverlay
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
 
-WEB_DIR = PLUGIN_DIR / 'web'
-"""网页资源目录。"""
+OVERLAY_INTERVAL_MS: int = 150
+"""悬浮窗跟随游戏窗口位置与显隐的刷新间隔（毫秒）。"""
 
-OVERLAY_INTERVAL_MS = 150
-"""悬浮窗跟随游戏窗口位置与显隐的刷新间隔。"""
-
-UNDO_KEY_LABEL = '退格'
+UNDO_KEY_LABEL: str = '退格'
 """删除键在界面上的显示名。"""
 
+COMMAND_TIMEOUT_SECONDS: float = 15.0
+"""普通同步命令等待 Qt 主线程执行的超时（秒）。"""
 
-class _KeyCap(QLabel):
-    """单个按键的键帽样式标签，形状按内容宽度自适应。"""
+LOCATE_TIMEOUT_SECONDS: float = 30.0
+"""单次定位等待游戏窗口切换与小地图识别完成的超时（秒）。"""
 
-    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+_DATA_MUTATING_CMDS: frozenset[str] = frozenset({
+    'save',
+    'activate',
+    'activate_keycard',
+    'create',
+    'copy',
+    'rename',
+    'delete',
+})
+"""会改变磁盘路线或开启选择的命令集合，成功后触发 ``data_changed``。"""
+
+_SHARED_EDITORS: WeakKeyDictionary[Any, BagelRouteEditor] = WeakKeyDictionary()
+"""按上下文复用的编辑器会话表，避免重复打开时起多个服务或冲突录制。"""
+
+
+class _PendingCall:
+    """HTTP 工作线程向 Qt 主线程投递一次命令并等待结果的同步载体。"""
+
+    def __init__(self, cmd: str, args: dict[str, Any]) -> None:
+        self.cmd: str = cmd
+        self.args: dict[str, Any] = args
+        self._event: Event = Event()
+        self._lock: Lock = Lock()
+        self._result: dict[str, Any] | None = None
+
+    @property
+    def is_done(self) -> bool:
+        """命令是否已有最终结果。"""
+        return self._event.is_set()
+
+    def finish(self, result: dict[str, Any]) -> None:
+        """写入最终结果并唤醒等待线程；仅首次调用生效。"""
+        with self._lock:
+            if self._event.is_set():
+                return
+            self._result = result
+            self._event.set()
+
+    def wait(self, timeout: float) -> dict[str, Any] | None:
+        """等待结果返回；超时返回 None。"""
+        if not self._event.wait(timeout):
+            return None
+        return self._result
+
+
+class BagelRouteEditor(QObject):
+    """路线编辑器会话控制器：托管本机 HTTP/SSE 服务、后台线程与游戏悬浮窗。"""
+
+    data_changed = Signal()
+    """路线或开启选择发生持久化变化时发出，供设置页实时刷新启动检查。"""
+
+    status_changed = Signal(str)
+    """状态文字变化时发出。"""
+
+    _dispatch_signal = Signal(object)
+    """把来自 HTTP 工作线程的 ``_PendingCall`` 投递到 Qt 主线程。"""
+
+    def __init__(self, ctx: ZContext, parent: QObject | None = None) -> None:
         """
         Args:
-            text: 键名，如 1、退格。
-            parent: 父窗口。
-        """
-        super().__init__(text, parent)
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setFixedHeight(24)
-        self.setStyleSheet(
-            'QLabel {'
-            ' color: #3b3b3b;'
-            ' background: #ffffff;'
-            ' border: 1px solid #c8ccd2;'
-            ' border-bottom: 2px solid #a8adb5;'
-            ' border-radius: 4px;'
-            ' padding: 0 7px;'
-            ' font-size: 13px;'
-            '}'
-        )
-
-
-class _KeyName(QLabel):
-    """键帽右侧的类型名，用普通正文色。"""
-
-    def __init__(self, text: str, parent: QWidget | None = None) -> None:
-        """
-        Args:
-            text: 类型名，如 途径点。
-            parent: 父窗口。
-        """
-        super().__init__(text, parent)
-        self.setStyleSheet('QLabel { color: #4a4a4a; font-size: 12px; }')
-
-
-class _KindDot(QLabel):
-    """类型名前面的圆点，颜色与网页画该类型点的颜色一致。"""
-
-    def __init__(self, color: str, parent: QWidget | None = None) -> None:
-        """
-        Args:
-            color: 圆点颜色，取自 KIND_COLORS。
-            parent: 父窗口。
-        """
-        super().__init__('', parent)
-        self.setFixedSize(8, 8)
-        self.setStyleSheet(
-            f'QLabel {{ background: {color}; border-radius: 4px; }}'
-        )
-
-
-class BagelEditorBridge(QObject):
-    """网页调用 Python 的唯一入口。
-
-    网页把命令名与 JSON 参数交给 ``send``，这里只转成信号，由编辑器在界面线程里
-    校验并执行，避免在网页通道的调用栈里做文件操作。
-    """
-
-    command = Signal(str, str)
-    """(命令名, JSON 参数)。"""
-
-    @QtCore.Slot(str, str)
-    def send(self, cmd: str, payload: str) -> None:
-        """网页发来一条命令。
-
-        Args:
-            cmd: 命令名，见 ``BagelRouteEditor._on_command``。
-            payload: JSON 参数，含 ``request_id``。
-        """
-        self.command.emit(cmd, payload)
-
-
-class BagelRouteEditor(QDialog):
-    """路线编辑器；写盘、录制、试跑在 Python，显示与编辑草稿在网页。"""
-
-    def __init__(self, ctx: ZContext, parent: QWidget | None = None) -> None:
-        """
-        Args:
-            ctx: 已初始化的上下文，录制复用其截图与定位服务。
-            parent: 父窗口。
+            ctx: 已初始化的运行上下文，录制、试跑与定位复用其控制器与配置。
+            parent: Qt 父对象。
         """
         super().__init__(parent)
         self.ctx: ZContext = ctx
@@ -175,213 +137,193 @@ class BagelRouteEditor(QDialog):
         self.locate_thread: Any = None
         self.track_thread: Any = None
         """地图工具栏「定位」开关打开时的持续定位线程。"""
-        self._locate_request_id: int | None = None
+        self.overlay: BagelRecordOverlay | None = None
         self.run_overlay: BagelRunOverlay | None = None
-        self._page_ready: bool = False
-        self._render_terminated: bool = False
-        """网页渲染进程已退出；之后的载入失败不再覆盖退出提示。"""
-        self._theme_restored: bool = False
         self._web_server: LocalWebServer | None = None
-        """插件在网络路径时给网页提供文件的本机服务。"""
-        self._close_confirmed: bool = False
-        """网页已确认没有未保存修改，可以真正关闭。"""
+        self._state_lock: Lock = Lock()
+        self._pending_lock: Lock = Lock()
+        self._pending_calls: set[_PendingCall] = set()
+        self._locate_call: _PendingCall | None = None
         self._closing: bool = False
-        """已请求关闭，正在等录制、试跑、定位线程退出；期间拒绝新命令。"""
+        self._closed: bool = False
+        self._quit_connected: bool = False
+        self._status: str = '就绪'
+        self._status_error: bool = False
+        self._recording_name: str = ''
+        self._live_points: list[dict[str, Any]] = []
+        self._live_position: dict[str, Any] | None = None
+        self._located: dict[str, Any] | None = None
         self._shown_layer: str | None = None
         self._layer_origins: dict[str, tuple[int, int]] = _layer_origins()
-        self.overlay: BagelRecordOverlay | None = None
         self._overlay_timer: QTimer = QTimer(self)
         self._overlay_timer.setInterval(OVERLAY_INTERVAL_MS)
         self._overlay_timer.timeout.connect(self._sync_overlay)
         self._run_overlay_timer: QTimer = QTimer(self)
         self._run_overlay_timer.setInterval(OVERLAY_INTERVAL_MS)
         self._run_overlay_timer.timeout.connect(self._sync_run_overlay)
+        self._dispatch_signal.connect(self._run_dispatched)
 
-        self._previous_theme: Theme = enter_light_theme()
-        try:
-            apply_light_palette(self)
-            self.setWindowTitle('贝果路线编辑器')
-            self.resize(1360, 820)
-            self._build_ui()
-        except BaseException:
-            # 构造失败时不会走关闭流程，这里先把全局主题还原，免得主程序停在浅色。
-            self._restore_theme_once()
-            self._stop_web_server()
-            raise
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._on_app_about_to_quit)
+            self._quit_connected = True
 
-    def _build_key_hint(self, bar: QWidget) -> QWidget:
-        """把打点键位做成键帽加名字的一行，供顶部栏右侧显示。
+    @property
+    def url(self) -> str | None:
+        """当前运行中的带令牌首页地址；未启动或已关闭时为 None。"""
+        if self._web_server is None or self._web_server.is_closed:
+            return None
+        return self._web_server.index_url
 
-        Args:
-            bar: 顶部按钮栏，作为控件的父窗口。
+    @property
+    def is_running(self) -> bool:
+        """本机 HTTP 服务是否处于运行中。"""
+        return self._web_server is not None and not self._web_server.is_closed
+
+    @property
+    def is_closed(self) -> bool:
+        """会话是否已关闭。"""
+        return self._closed
+
+    def start(self) -> str:
+        """启动或复用本机 HTTP + SSE 服务并返回带令牌的首页地址。
 
         Returns:
-            装好全部键位说明的容器。
+            形如 ``http://127.0.0.1:<port>/?token=<token>`` 的地址。
+
+        Raises:
+            RuntimeError: 会话已关闭时抛出。
+            OSError: 绑定回环端口失败时抛出。
         """
-        holder = QWidget(bar)
-        layout = QHBoxLayout(holder)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-        # 颜色圆点跟在键帽后面、名字前面，和网页画点用的是同一套颜色。
-        items = [(key, kind, label) for key, (kind, label) in POINT_KINDS.items()]
-        for index, (key, kind, label) in enumerate(items):
-            if index > 0:
-                layout.addSpacing(8)
-            layout.addWidget(_KeyCap(key, holder))
-            layout.addSpacing(2)
-            layout.addWidget(
-                _KindDot(KIND_COLORS[kind], holder), 0,
-                Qt.AlignmentFlag.AlignVCenter,
-            )
-            layout.addWidget(_KeyName(label, holder))
-        layout.addSpacing(8)
-        layout.addWidget(_KeyCap(UNDO_KEY_LABEL, holder))
-        layout.addWidget(_KeyName('删上一个点', holder))
-        return holder
-
-    def _build_ui(self) -> None:
-        """顶部按钮栏加网页视图。"""
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        bar = QWidget(self)
-        bar.setFixedHeight(52)
-        bar_layout = QHBoxLayout(bar)
-        bar_layout.setContentsMargins(16, 8, 16, 8)
-        bar_layout.setSpacing(8)
-
-        self.create_button: PrimaryPushButton = PrimaryPushButton('新增路线', bar)
-        self.create_button.clicked.connect(lambda: self._run_js('window.bagelEditor.openCreate();'))
-        bar_layout.addWidget(self.create_button)
-        self.start_button: PushButton = PushButton('录制路线', bar)
-        self.start_button.clicked.connect(lambda: self._run_js('window.bagelEditor.openRecord();'))
-        bar_layout.addWidget(self.start_button)
-        self.manage_button: PushButton = PushButton('路线管理', bar)
-        self.manage_button.clicked.connect(lambda: self._run_js('window.bagelEditor.openManage();'))
-        bar_layout.addWidget(self.manage_button)
-        self.stop_button: PushButton = PushButton('停止录制', bar)
-        self.stop_button.setEnabled(False)
-        self.stop_button.clicked.connect(self._stop_recording)
-        bar_layout.addWidget(self.stop_button)
-        bar_layout.addSpacing(12)
-        self.status_label: BodyLabel = BodyLabel('就绪', bar)
-        # 状态文字长短不定：允许被截断，不按全文宽度撑大窗口。
-        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.status_label.setMinimumWidth(0)
-        bar_layout.addWidget(self.status_label, 1)
-        bar_layout.addWidget(self._build_key_hint(bar))
-        layout.addWidget(bar)
-
-        log.info('网页引擎沙箱已关闭：%s', bool(os.environ.get(SANDBOX_ENV)))
-        self.view: QtWebEngineWidgets.QWebEngineView = QtWebEngineWidgets.QWebEngineView(self)
-        settings = self.view.settings()
-        settings.setAttribute(
-            QtWebEngineCore.QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True,
+        if self._closed:
+            raise RuntimeError('路线编辑器会话已关闭')
+        if self._web_server is not None and not self._web_server.is_closed:
+            return self._web_server.index_url
+        self._web_server = LocalWebServer(
+            PLUGIN_DIR,
+            state_provider=self.get_state_snapshot,
+            command_handler=self.execute_command,
         )
-        settings.setAttribute(
-            QtWebEngineCore.QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False,
-        )
-        self.view.loadFinished.connect(self._on_page_loaded)
-        self.view.page().loadingChanged.connect(self._on_loading_changed)
-        self.view.page().renderProcessTerminated.connect(self._on_render_terminated)
-        layout.addWidget(self.view, 1)
+        # 日志只记录不含令牌的基础地址，避免用户反馈贴日志时泄露会话令牌。
+        log.info('贝果路线编辑器本机服务已启动：%s', self._web_server.base_url)
+        return self._web_server.index_url
 
-        self.bridge: BagelEditorBridge = BagelEditorBridge(self)
-        self.bridge.command.connect(self._on_command)
-        self.channel: QtWebChannel.QWebChannel = QtWebChannel.QWebChannel(self.view.page())
-        self.channel.registerObject('bagelBridge', self.bridge)
-        self.view.page().setWebChannel(self.channel)
+    def open_in_browser(self) -> bool:
+        """确保本机服务已启动并用系统默认浏览器打开编辑器页面。
 
-        self._load_page()
-
-    def _load_page(self) -> None:
-        """载入页面；插件在 SMB 网络路径时改走本机 HTTP，避开 file:// 访问网络路径。"""
-        if is_network_path(PLUGIN_DIR):
-            try:
-                self._web_server = LocalWebServer(PLUGIN_DIR)
-            except OSError:
-                log.error('启动路线编辑器本机服务失败', exc_info=True)
-                self.status_label.setText('页面载入失败：本机服务启动失败')
-                return
-            self.view.setUrl(QUrl(self._web_server.index_url))
-            return
-        html = (WEB_DIR / 'index.html').read_text(encoding='utf-8')
-        base = QUrl.fromLocalFile(str(WEB_DIR.parent) + '/')
-        self.view.setHtml(html, base)
-
-    def _on_loading_changed(self, info: Any) -> None:
-        """载入失败时记日志并在状态栏显示原因。
-
-        网页引擎先发 ``loadFinished(False)``、后发带原因的 ``loadingChanged``，
-        所以失败原因只能在这里处理。渲染进程已退出时保留退出提示，只记日志。
+        Returns:
+            系统默认浏览器调起是否成功。
         """
-        if info.status() != QtWebEngineCore.QWebEngineLoadingInfo.LoadStatus.LoadFailedStatus:
+        url = self.start()
+        opened = bool(QDesktopServices.openUrl(QUrl(url)))
+        if not opened:
+            log.warning('调用系统默认浏览器打开路线编辑器失败：%s', self._web_server.base_url if self._web_server else '')
+        return opened
+
+    def _on_app_about_to_quit(self) -> None:
+        """主程序退出前停止服务与所有后台任务，避免进程残留或崩溃。"""
+        self.close()
+
+    def close(self, wait_ms: int = 5000) -> None:
+        """停掉服务、取消等待中的请求、停止所有后台线程并清理悬浮窗。可重复调用。
+
+        Args:
+            wait_ms: 等待单个后台线程退出的最长时间（毫秒）。
+        """
+        if self._closed:
             return
-        reason = _load_error_text(info.errorString(), info.errorCode(), info.url().toString())
-        log.error('贝果路线编辑器页面载入失败：%s', reason)
-        if not self._render_terminated:
-            self.status_label.setText(f'页面载入失败：{reason}')
+        self._closing = True
+        self._closed = True
+        self._unregister_shared()
+        if self._quit_connected:
+            self._quit_connected = False
+            app = QCoreApplication.instance()
+            if app is not None:
+                with suppress(RuntimeError, TypeError):
+                    app.aboutToQuit.disconnect(self._on_app_about_to_quit)
 
-    def _on_render_terminated(self, status: Any, code: int) -> None:
-        """网页渲染进程退出时记日志并提示，避免界面空白却没有任何线索。"""
-        log.error('贝果路线编辑器网页进程退出：%s，退出码 %s', status, code)
-        self._page_ready = False
-        self._render_terminated = True
-        self.status_label.setText(f'网页进程已退出（{code}），请关闭编辑器后重试')
-
-    def _restore_theme_once(self) -> None:
-        """还原进入编辑器前的主题，只执行一次。"""
-        if not self._theme_restored:
-            self._theme_restored = True
-            restore_theme(self._previous_theme)
-
-    def done(self, result: int) -> None:
-        """无论从哪条路径关闭对话框，都还原主题并停掉本机服务。"""
-        self._restore_theme_once()
+        self._cancel_pending_calls('正在关闭编辑器')
         self._stop_web_server()
-        super().done(result)
+
+        self._overlay_timer.stop()
+        self._run_overlay_timer.stop()
+        if self.recorder is not None:
+            self.recorder.request_stop()
+        if self.test_thread is not None:
+            self.test_thread.stop()
+        self._stop_track()
+
+        for attr in ('thread', 'test_thread', 'locate_thread', 'track_thread'):
+            worker = getattr(self, attr)
+            if worker is not None:
+                with suppress(RuntimeError):
+                    if worker.isRunning():
+                        worker.wait(wait_ms)
+                setattr(self, attr, None)
+
+        self.recorder = None
+        self._locate_call = None
+        if self.overlay is not None:
+            with suppress(RuntimeError):
+                self.overlay.hide()
+                self.overlay.close()
+                self.overlay.deleteLater()
+            self.overlay = None
+        if self.run_overlay is not None:
+            with suppress(RuntimeError):
+                self.run_overlay.hide()
+                self.run_overlay.close()
+                self.run_overlay.deleteLater()
+            self.run_overlay = None
+
+    def _unregister_shared(self) -> None:
+        """从上下文复用表中移除自己。"""
+        with suppress(TypeError, KeyError):
+            if _SHARED_EDITORS.get(self.ctx) is self:
+                del _SHARED_EDITORS[self.ctx]
 
     def _stop_web_server(self) -> None:
-        """关闭编辑器时停掉本机服务。"""
+        """停止本机 HTTP 服务。"""
         if self._web_server is not None:
             self._web_server.close()
             self._web_server = None
 
-    def _on_page_loaded(self, ok: bool) -> None:
-        """页面载入成功后推一次数据；失败原因由 ``_on_loading_changed`` 处理。"""
-        if not ok:
-            return
-        self._page_ready = True
-        self._push_data()
+    def _cancel_pending_calls(self, message: str) -> None:
+        """立刻结束所有仍在等待结果的 HTTP 请求，避免阻塞停机。"""
+        with self._pending_lock:
+            pending = list(self._pending_calls)
+            self._pending_calls.clear()
+        locate_call = self._locate_call
+        self._locate_call = None
+        if locate_call is not None:
+            pending.append(locate_call)
+        for item in pending:
+            item.finish({'ok': False, 'message': message, 'data': None})
 
-    def _run_js(self, script: str) -> None:
-        """页面没准备好时直接丢弃，避免刷一堆控制台报错。"""
-        if self._page_ready:
-            self.view.page().runJavaScript(script)
+    # ---------- 状态与事件广播 ----------
 
-    def _call_js(self, name: str, *args: Any) -> None:
-        """调用网页 ``window.bagelEditor`` 上的方法，参数按 JSON 传入。"""
-        params = ', '.join(json.dumps(arg, ensure_ascii=False) for arg in args)
-        self._run_js(f'window.bagelEditor.{name}({params});')
+    def _publish(self, event: str, data: Any) -> None:
+        """向所有已连接的浏览器页面广播一条 SSE 事件。"""
+        if self._web_server is not None and not self._web_server.is_closed:
+            self._web_server.publish(event, data)
 
-    def _set_buttons(self) -> None:
-        """按录制、试跑状态切换顶栏按钮。"""
-        busy = self.recorder is not None or self.test_thread is not None
-        for button in (self.create_button, self.start_button, self.manage_button):
-            button.setEnabled(not busy)
-        self.stop_button.setEnabled(self.recorder is not None)
+    def _set_status(self, message: str, *, error: bool = False) -> None:
+        """更新当前状态文字并同步给已连接的浏览器页面。"""
+        with self._state_lock:
+            self._status = message
+            self._status_error = error
+        self.status_changed.emit(message)
+        self._publish('status', {'message': message, 'error': error})
 
-    # ---------- 数据推送与命令 ----------
+    def _build_catalog_payload(self) -> tuple[dict[str, Any], str | None]:
+        """读取出生点、房间、路线与开启状态。
 
-    def _push_data(self) -> None:
-        """把出生点、路线与开启状态推给网页。
-
-        配置损坏时仍推送出生点和路线供查看，开启状态全部显示为关闭，写入命令会报告错误。
+        配置损坏时仍返回出生点与路线供查看，开启状态全为关闭，并附带错误提示文字。
         """
         problems: dict[str, str] = {}
         room_problems: dict[str, str] = {}
         rooms: list[BagelKeycardRoom] = []
+        warning: str | None = None
         try:
             catalog = self.store.load_catalog()
             spawns = catalog.spawns
@@ -397,10 +339,10 @@ class BagelRouteEditor(QDialog):
                 if problem is not None:
                     room_problems[room.room_id] = problem
             if catalog.errors:
-                self.status_label.setText('；'.join(catalog.errors))
+                warning = '；'.join(catalog.errors)
         except BagelRouteConfigError as error:
             log.error('读取贝果路线配置失败：%s', error)
-            self.status_label.setText(f'路线配置无法使用：{error}')
+            warning = f'路线配置无法使用：{error}'
             try:
                 spawns = self.store.load_spawns()
             except BagelRouteConfigError:
@@ -413,24 +355,105 @@ class BagelRouteEditor(QDialog):
             active = set()
         payload = {
             'spawns': [
-                dict(spawn.to_json(), problem=problems.get(spawn.spawn_id, '')) for spawn in spawns
+                dict(spawn.to_json(), problem=problems.get(spawn.spawn_id, ''))
+                for spawn in spawns
             ],
             'rooms': [
-                dict(room.to_json(), problem=room_problems.get(room.room_id, '')) for room in rooms
+                dict(room.to_json(), problem=room_problems.get(room.room_id, ''))
+                for room in rooms
             ],
             'routes': [route.to_json(route.ref in active) for route in routes],
         }
-        self._call_js('setData', payload)
+        return payload, warning
 
-    def _reply(self, request_id: Any, ok: bool, message: str, data: Any = None) -> None:
-        """回复网页的一条命令，并同步到状态栏。"""
-        if message:
-            self.status_label.setText(message)
-        self._call_js('onResult', request_id, ok, message, data)
+    def get_state_snapshot(self) -> dict[str, Any]:
+        """生成编辑器完整当前状态，供 ``GET /api/state`` 与 SSE 初始同步使用。"""
+        catalog_payload, warning = self._build_catalog_payload()
+        with self._state_lock:
+            status = warning if warning is not None else self._status
+            status_error = True if warning is not None else self._status_error
+            recording = self.recorder is not None
+            recording_name = self._recording_name if recording else ''
+            live_points = list(self._live_points) if recording else []
+            live_position = dict(self._live_position) if recording and self._live_position else None
+            trial = self.test_thread is not None
+            tracking = self.track_thread is not None
+            located = dict(self._located) if self._located is not None else None
+        return {
+            **catalog_payload,
+            'status': status,
+            'status_error': status_error,
+            'recording': recording,
+            'recording_name': recording_name,
+            'live_points': live_points,
+            'live_position': live_position,
+            'trial': trial,
+            'tracking': tracking,
+            'located': located,
+            'key_hints': _key_hints(),
+        }
+
+    def _push_data(self) -> dict[str, Any]:
+        """重新读取目录并通过 SSE 广播给浏览器，同时返回目录字典。"""
+        payload, warning = self._build_catalog_payload()
+        if warning is not None:
+            self._set_status(warning, error=True)
+        self._publish('data', payload)
+        return payload
+
+    # ---------- 命令调度 ----------
+
+    def execute_command(self, cmd: str, args: dict[str, Any]) -> dict[str, Any]:
+        """执行一条来自浏览器的命令；跨线程调用时自动切到 Qt 主线程执行。
+
+        Args:
+            cmd: 命令名，如 ``save``、``create``、``record``、``locate``。
+            args: 命令参数字典。
+
+        Returns:
+            形如 ``{'ok': bool, 'message': str, 'data': Any, ...}`` 的响应字典。
+        """
+        if self._closing or self._closed:
+            return {'ok': False, 'message': '正在关闭编辑器', 'data': None}
+        call_obj = _PendingCall(cmd, args)
+        if QCoreApplication.instance() is None or QThread.currentThread() == super().thread():
+            self._handle_command_on_qt(call_obj)
+            if call_obj.is_done:
+                return call_obj.wait(0.0) or {'ok': False, 'message': '命令未返回结果', 'data': None}
+            return {'ok': True, 'message': '正在执行', 'data': None}
+
+        with self._pending_lock:
+            if self._closing or self._closed:
+                return {'ok': False, 'message': '正在关闭编辑器', 'data': None}
+            self._pending_calls.add(call_obj)
+        try:
+            self._dispatch_signal.emit(call_obj)
+            timeout = LOCATE_TIMEOUT_SECONDS if cmd == 'locate' else COMMAND_TIMEOUT_SECONDS
+            result = call_obj.wait(timeout)
+            if result is None:
+                # 先标记结束，阻止 Qt 主线程解阻后继续执行已经超时的陈旧命令。
+                timeout_result = {'ok': False, 'message': '命令执行超时，请重试', 'data': None}
+                call_obj.finish(timeout_result)
+                return call_obj.wait(0.0) or timeout_result
+            return result
+        finally:
+            with self._pending_lock:
+                self._pending_calls.discard(call_obj)
+
+    def _run_dispatched(self, call_obj: object) -> None:
+        """Qt 主线程槽：执行由 HTTP 工作线程投递过来的命令。"""
+        if not isinstance(call_obj, _PendingCall):
+            return
+        if call_obj.is_done:
+            return
+        if self._closing or self._closed:
+            call_obj.finish({'ok': False, 'message': '正在关闭编辑器', 'data': None})
+            return
+        self._handle_command_on_qt(call_obj)
 
     def _busy_reason(self) -> str | None:
         """录制、试跑、定位进行中时拒绝会改变数据或占用游戏的命令。"""
-        if self._closing:
+        if self._closing or self._closed:
             return '正在关闭编辑器'
         if self.recorder is not None:
             return '正在录制，请先停止录制'
@@ -440,40 +463,62 @@ class BagelRouteEditor(QDialog):
             return '定位还在进行'
         return None
 
-    def _on_command(self, cmd: str, payload: str) -> None:
-        """执行网页发来的命令并回复结果。
-
-        Args:
-            cmd: 命令名。
-            payload: JSON 参数。
-        """
+    def _handle_command_on_qt(self, call_obj: _PendingCall) -> None:
+        """在 Qt 主线程上校验并执行单条命令，确保异常路径也会立刻唤醒等待方。"""
         try:
-            args = json.loads(payload)
-        except json.JSONDecodeError:
-            log.error('贝果路线编辑器收到无法解析的命令 %s', cmd)
-            return
-        request_id = args.get('request_id')
-        if cmd == 'close':
-            self._reply(request_id, True, '')
-            self._close_confirmed = True
-            self.close()
-            return
+            self._execute_command_on_qt(call_obj)
+        except Exception as error:
+            log.error('贝果路线编辑器命令 %s 发生未预期异常', call_obj.cmd, exc_info=True)
+            if self._locate_call is call_obj:
+                self._locate_call = None
+                self.locate_thread = None
+            message = f'内部错误：{error}'
+            with suppress(Exception):
+                self._set_status(message, error=True)
+            call_obj.finish({'ok': False, 'message': message, 'data': None})
+
+    def _execute_command_on_qt(self, call_obj: _PendingCall) -> None:
+        """在 Qt 主线程上执行单条已派发的命令。"""
+        cmd = call_obj.cmd
+        args = call_obj.args
         if cmd == 'copy_text':
             text = str(args.get('text') or '')
-            QApplication.clipboard().setText(text)
-            self._reply(request_id, True, f'已复制 {text}')
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                app.clipboard().setText(text)
+            message = f'已复制 {text}'
+            self._set_status(message)
+            call_obj.finish({'ok': True, 'message': message, 'data': None})
             return
         if cmd == 'track_stop':
             self._stop_track()
-            self._reply(request_id, True, '正在停止定位')
+            self._set_status('正在停止定位')
+            call_obj.finish({'ok': True, 'message': '正在停止定位', 'data': None})
             return
+        if cmd == 'record_stop':
+            ok, message = self._stop_recording()
+            call_obj.finish({'ok': ok, 'message': message, 'data': None})
+            return
+        if cmd == 'test_stop':
+            ok, message = self._stop_test()
+            call_obj.finish({'ok': ok, 'message': message, 'data': None})
+            return
+
         busy = self._busy_reason()
         if busy is not None:
-            self._reply(request_id, False, busy)
+            self._set_status(busy, error=True)
+            call_obj.finish({'ok': False, 'message': busy, 'data': None})
             return
         if self.track_thread is not None and cmd in ('record', 'test', 'locate', 'track_start'):
-            self._reply(request_id, False, '正在持续定位，请先停止定位')
+            message = '正在持续定位，请先停止定位'
+            self._set_status(message, error=True)
+            call_obj.finish({'ok': False, 'message': message, 'data': None})
             return
+
+        if cmd == 'locate':
+            self._start_locate(call_obj)
+            return
+
         handlers = {
             'save': self._cmd_save,
             'activate': self._cmd_activate,
@@ -486,23 +531,39 @@ class BagelRouteEditor(QDialog):
             'test': self._cmd_test,
             'track_start': self._cmd_track_start,
         }
+        handler = handlers.get(cmd)
+        if handler is None:
+            message = f'不支持的命令：{cmd}'
+            self._set_status(message, error=True)
+            call_obj.finish({'ok': False, 'message': message, 'data': None})
+            return
+
         try:
-            if cmd == 'locate':
-                # 定位结束后回复原请求，由发起方核对草稿和目标点。
-                self._start_locate(int(request_id))
-                return
-            handler = handlers.get(cmd)
-            if handler is None:
-                self._reply(request_id, False, f'不支持的命令：{cmd}')
-                return
             message, data = handler(args)
         except (BagelRouteConfigError, ValueError, KeyError, TypeError) as error:
             log.warning('贝果路线编辑器命令 %s 失败：%s', cmd, error)
-            self._push_data()
-            self._reply(request_id, False, str(error))
+            snapshot = self._push_data()
+            error_text = str(error)
+            self._set_status(error_text, error=True)
+            call_obj.finish({
+                'ok': False,
+                'message': error_text,
+                'data': None,
+                'snapshot': snapshot,
+            })
             return
-        self._push_data()
-        self._reply(request_id, True, message, data)
+
+        snapshot = self._push_data()
+        if message:
+            self._set_status(message)
+        if cmd in _DATA_MUTATING_CMDS:
+            self.data_changed.emit()
+        call_obj.finish({
+            'ok': True,
+            'message': message,
+            'data': data,
+            'snapshot': snapshot,
+        })
 
     def _cmd_save(self, args: dict[str, Any]) -> tuple[str, Any]:
         """保存自定义路线的节点草稿；默认路线由存储模块拒绝。"""
@@ -539,8 +600,10 @@ class BagelRouteEditor(QDialog):
         room = catalog.room(room_id)
         room_name = room.name if room is not None else room_id
         spawn = catalog.spawn(spawn_id) if spawn_id is not None else None
-        where = f'{room_name}的房间段' if spawn_id is None else (
-            f'{spawn.name if spawn else spawn_id}去{room_name}的入口段'
+        where = (
+            f'{room_name}的房间段'
+            if spawn_id is None
+            else f'{spawn.name if spawn else spawn_id}去{room_name}的入口段'
         )
         log.info('贝果开房卡 %s 设为 %s', where, ref)
         if ref is None:
@@ -551,7 +614,9 @@ class BagelRouteEditor(QDialog):
     def _cmd_create(self, args: dict[str, Any]) -> tuple[str, Any]:
         """新增一条自定义路线，首点取出生点坐标；房间段取房间入口坐标。"""
         route = self.store.create_custom_route(
-            str(args['name']), str(args.get('spawn_id') or ''), activate=bool(args.get('activate')),
+            str(args['name']),
+            str(args.get('spawn_id') or ''),
+            activate=bool(args.get('activate')),
             keycard=_keycard_arg(args),
         )
         log.info('贝果新增自定义路线「%s」（%s）', route.name, route.ref)
@@ -622,7 +687,7 @@ class BagelRouteEditor(QDialog):
 
         thread = BagelTrackThread(self.ctx, self)
         self.track_thread = thread
-        thread.status_changed.connect(self.status_label.setText)
+        thread.status_changed.connect(self._set_status)
         thread.position_changed.connect(self._on_track_position)
         thread.done.connect(self._on_track_done)
         thread.finished.connect(self._clear_track_thread)
@@ -635,94 +700,93 @@ class BagelRouteEditor(QDialog):
             self.track_thread.stop()
 
     def _on_track_position(self, layer_name: str, global_xy: object) -> None:
-        """把一次定位结果推给网页。
-
-        Args:
-            layer_name: 命中的分层名。
-            global_xy: 全局坐标。
-        """
+        """把一次定位结果推给网页。"""
+        if self._closed:
+            return
         if isinstance(global_xy, tuple):
-            self._call_js('updateLocated', layer_name, [round(global_xy[0]), round(global_xy[1])])
+            xy = [round(global_xy[0]), round(global_xy[1])]
+            with self._state_lock:
+                self._located = {'layer': layer_name, 'x': xy[0], 'y': xy[1]}
+            self._publish('located', {'layer': layer_name, 'xy': xy})
 
     def _on_track_done(self, ok: bool, message: str) -> None:
-        """持续定位结束：通知网页把开关复原。
-
-        Args:
-            ok: 是否正常结束（手动停止算正常）。
-            message: 结论文案。
-        """
-        self.status_label.setText(message)
-        self._call_js('trackStopped', ok, message)
+        """持续定位结束：通知网页把开关复原。"""
+        if self._closed:
+            return
+        self._set_status(message, error=not ok)
+        self._publish('track_stopped', {'ok': ok, 'message': message})
 
     def _clear_track_thread(self) -> None:
         """持续定位线程结束后放开引用。"""
         self.track_thread = None
-        self._close_if_pending()
 
-    # ---------- 定位 ----------
+    # ---------- 单次定位 ----------
 
-    def _start_locate(self, request_id: int) -> None:
-        """切到游戏定位一次，完成后回复发起定位的请求。"""
+    def _start_locate(self, call_obj: _PendingCall) -> None:
+        """切到游戏定位一次，完成后回复发起定位的 HTTP 请求。"""
         from .locate_thread import BagelLocateThread
 
         thread = BagelLocateThread(self.ctx, self)
         self.locate_thread = thread
-        self._locate_request_id = request_id
-        thread.status_changed.connect(self.status_label.setText)
+        self._locate_call = call_obj
+        thread.status_changed.connect(self._set_status)
         thread.done.connect(self._on_locate_done)
         thread.finished.connect(self._clear_locate_thread)
         thread.finished.connect(thread.deleteLater)
         thread.start()
 
     def _clear_locate_thread(self) -> None:
-        """定位线程结束后放开引用。"""
+        """定位线程结束后放开引用；若未正常回报结果则兜底结束等待中的请求。"""
         self.locate_thread = None
-        self._close_if_pending()
+        if self._locate_call is not None:
+            call_obj = self._locate_call
+            self._locate_call = None
+            call_obj.finish({'ok': False, 'message': '定位未返回结果', 'data': None})
 
     def _on_locate_done(
         self, ok: bool, message: str, layer_name: str, global_xy: object,
     ) -> None:
-        """把定位结果写进网页草稿；保存后才写入文件。
-
-        Args:
-            ok: 是否定位成功。
-            message: 结论文案。
-            layer_name: 命中的分层名。
-            global_xy: 全局坐标；失败时为 None。
-        """
+        """把单次定位结果回传给等待中的 HTTP 请求。"""
+        if self._closed:
+            return
         data = None
         if ok and isinstance(global_xy, tuple):
             data = {'layer': layer_name, 'x': round(global_xy[0]), 'y': round(global_xy[1])}
-        self._reply(self._locate_request_id, data is not None, message, data)
-        self._locate_request_id = None
+        self._set_status(message, error=data is None)
+        call_obj = self._locate_call
+        self._locate_call = None
+        if call_obj is not None:
+            call_obj.finish({'ok': data is not None, 'message': message, 'data': data})
 
     # ---------- 试跑 ----------
 
     def _start_test(self, route: BagelRoute) -> None:
-        """在游戏里试跑一条路线：角色站在绑定出生点附近，按节点顺序走一遍。
-
-        Args:
-            route: 要试跑的已保存路线。
-        """
+        """在游戏里试跑一条路线：角色站在绑定出生点附近，按节点顺序走一遍。"""
         from .route_test_thread import BagelRouteTestThread
 
         thread = BagelRouteTestThread(self.ctx, route.ref, self)
         self.test_thread = thread
-        thread.status_changed.connect(self._on_test_status)
+        thread.status_changed.connect(self._set_status)
         thread.overlay_state.connect(self._on_run_state)
         thread.done.connect(self._on_test_done)
         thread.finished.connect(self._clear_test_thread)
         thread.finished.connect(thread.deleteLater)
-        self._set_buttons()
-        self._call_js('setBusy', {'trial': True})
+        self._publish('busy', {'trial': True, 'recording': self.recorder is not None})
         thread.start()
 
-    def _on_run_state(self, snapshot: object) -> None:
-        """试跑状态同步到执行态悬浮窗；None 表示收起。
+    def _stop_test(self) -> tuple[bool, str]:
+        """请求停止正在进行的试跑。"""
+        if self.test_thread is None:
+            return False, '当前没有正在进行的试跑'
+        self.test_thread.stop()
+        message = '正在停止试跑…'
+        self._set_status(message)
+        return True, message
 
-        Args:
-            snapshot: 执行器状态字典，或 None。
-        """
+    def _on_run_state(self, snapshot: object) -> None:
+        """试跑状态同步到执行态悬浮窗；None 表示收起。"""
+        if self._closed:
+            return
         if snapshot is None:
             # 先停跟随计时器：计时器发现游戏在前台会重新显示悬浮窗。
             self._run_overlay_timer.stop()
@@ -759,36 +823,29 @@ class BagelRouteEditor(QDialog):
             return
         overlay.set_game_rect(_game_window_rect(self.ctx))
 
-    def _on_test_status(self, text: str) -> None:
-        """试跑阶段文案同步到状态栏。"""
-        self.status_label.setText(text)
-
     def _on_test_done(self, success: bool, message: str) -> None:
         """试跑结束显示结论。"""
-        self.status_label.setText(message)
+        if self._closed:
+            return
+        self._set_status(message, error=not success)
         log.info('贝果路线试跑结束：%s', message)
 
     def _clear_test_thread(self) -> None:
         """线程退出后清引用，允许再次试跑。"""
         self.test_thread = None
-        self._set_buttons()
-        self._call_js('setBusy', {'trial': False})
-        self._close_if_pending()
+        if not self._closed:
+            self._publish('busy', {'trial': False, 'recording': self.recorder is not None})
 
     # ---------- 录制 ----------
 
     def _start_recording(
-        self, name: str, spawn: BagelSpawnPoint, activate: bool,
+        self,
+        name: str,
+        spawn: BagelSpawnPoint,
+        activate: bool,
         keycard: BagelKeycardTag | None = None,
     ) -> None:
-        """开始录制；停止后保存为自定义路线。
-
-        Args:
-            name: 路线显示名称。
-            spawn: 首点要对齐的位置：出生点，或房间段的房间入口。
-            activate: 保存后是否开启。
-            keycard: 开房卡段标记；None 表示跑刀路线。
-        """
+        """开始录制；停止后保存为自定义路线。"""
         recorder = BagelPointRecorder(
             self.ctx,
             name,
@@ -797,13 +854,16 @@ class BagelRouteEditor(QDialog):
             keycard=keycard,
             on_point=self._on_point,
             on_undo=self._on_undo,
-            on_status=self._on_status,
+            on_status=self._set_status,
             on_layer=self._on_layer,
             on_position=self._on_position,
         )
         self.recorder = recorder
-        self._set_buttons()
-        self._call_js('startRecording', name)
+        with self._state_lock:
+            self._recording_name = name
+            self._live_points = []
+            self._live_position = None
+        self._publish('recording_started', {'name': name})
         self.overlay = BagelRecordOverlay()
         self.overlay.set_lines(['定位中...'])
         self.overlay.set_recording(True)
@@ -814,7 +874,7 @@ class BagelRouteEditor(QDialog):
         self.thread = BagelRecordThread(recorder, self)
         self.thread.point_ready.connect(self._on_point)
         self.thread.undo_happened.connect(self._on_undo)
-        self.thread.status_changed.connect(self._on_status)
+        self.thread.status_changed.connect(self._set_status)
         self.thread.layer_changed.connect(self._on_layer)
         self.thread.position_changed.connect(self._on_position)
         self.thread.angles_changed.connect(self._on_angles)
@@ -823,17 +883,23 @@ class BagelRouteEditor(QDialog):
         self.thread.finished.connect(self.thread.deleteLater)
         self.thread.start()
 
-    def _stop_recording(self) -> None:
-        """请求停止，保存由录制线程收尾。"""
+    def _stop_recording(self) -> tuple[bool, str]:
+        """请求停止录制，保存由录制线程收尾。"""
         if self.recorder is None:
-            return
-        self.stop_button.setEnabled(False)
-        self.status_label.setText('正在停止并保存…')
+            return False, '当前没有正在进行的录制'
+        message = '正在停止并保存…'
+        self._set_status(message)
         self.recorder.request_stop()
+        return True, message
 
     def _on_point(self, point: BagelRoutePoint) -> None:
         """把一个点推给网页，同时画到悬浮窗上。"""
-        self._call_js('addPoint', point.to_dict())
+        if self._closed:
+            return
+        data = point.to_dict()
+        with self._state_lock:
+            self._live_points.append(data)
+        self._publish('point_added', {'point': data})
         if self.overlay is not None:
             layer = self._layer_origins.get(point.layer)
             if layer is not None:
@@ -843,7 +909,12 @@ class BagelRouteEditor(QDialog):
 
     def _on_undo(self) -> None:
         """删掉上一个点后让网页同步移除，悬浮窗按剩余点重画。"""
-        self._call_js('popPoint')
+        if self._closed:
+            return
+        with self._state_lock:
+            if self._live_points:
+                self._live_points.pop()
+        self._publish('point_popped', {})
         if self.overlay is not None and self.recorder is not None:
             self.overlay.clear_points()
             for point in self.recorder.route.points:
@@ -853,12 +924,10 @@ class BagelRouteEditor(QDialog):
                         (point.x - layer[0], point.y - layer[1]), point.kind,
                     )
 
-    def _on_status(self, text: str) -> None:
-        """线程报告的阶段变化。"""
-        self.status_label.setText(text)
-
     def _on_layer(self, layer_name: str, image_path: Path) -> None:
         """命中层变化：记下层名、让悬浮窗换底图。"""
+        if self._closed:
+            return
         self._shown_layer = layer_name
         if self.overlay is not None:
             self.overlay.set_layer(layer_name, image_path)
@@ -874,27 +943,30 @@ class BagelRouteEditor(QDialog):
 
     def _on_position(self, local_xy: tuple[float, float] | None) -> None:
         """把当前位置推给网页与悬浮窗；层名用最近一次命中层。"""
+        if self._closed:
+            return
         if self.overlay is not None:
             self.overlay.set_position(local_xy)
         if local_xy is None:
-            self._call_js('setPosition', None, None)
+            with self._state_lock:
+                self._live_position = None
+            self._publish('position', {'layer': None, 'local_xy': None})
             return
-        self._call_js(
-            'setPosition', self._shown_layer, [round(local_xy[0], 1), round(local_xy[1], 1)],
-        )
+        pos = {'layer': self._shown_layer, 'local_xy': [round(local_xy[0], 1), round(local_xy[1], 1)]}
+        with self._state_lock:
+            self._live_position = pos
+        self._publish('position', pos)
 
     def _on_angles(self, sector: float | None, marker: float | None) -> None:
         """把朝向推给悬浮窗的罗盘。"""
+        if self._closed:
+            return
         if self.overlay is not None:
             self.overlay.set_angles(sector, marker)
 
     def _on_stats(self, stats: dict[str, Any]) -> None:
-        """按插件原样拼出悬浮窗的定位详情行。
-
-        Args:
-            stats: 录制器每帧汇总的统计，字段见 ``BagelPointRecorder._build_stats``。
-        """
-        if self.overlay is None:
+        """按插件原样拼出悬浮窗的定位详情行。"""
+        if self._closed or self.overlay is None:
             return
         center = stats.get('center')
         score = stats.get('score')
@@ -925,132 +997,88 @@ class BagelRouteEditor(QDialog):
         self.overlay.set_game_rect(_game_window_rect(self.ctx))
 
     def _on_recording_done(self, success: bool, message: str) -> None:
-        """收尾：撤掉悬浮窗、恢复按钮、刷新数据并选中新路线。"""
+        """收尾：撤掉悬浮窗、刷新数据并通知网页选中新路线。"""
+        if self._closed:
+            return
         self._overlay_timer.stop()
         if self.overlay is not None:
             self.overlay.hide()
             self.overlay.deleteLater()
             self.overlay = None
-        self.status_label.setText(message)
         if self.thread is not None:
             self.thread.wait()
         self.thread = None
         saved = self.recorder.saved_route if self.recorder is not None else None
         self.recorder = None
-        self._set_buttons()
+        with self._state_lock:
+            self._recording_name = ''
+            self._live_points = []
+            self._live_position = None
+        self._set_status(message, error=not success)
         self._push_data()
-        self._call_js('stopRecording', saved.ref.to_json() if saved is not None else None)
+        self._publish(
+            'recording_stopped',
+            {
+                'select': saved.ref.to_json() if saved is not None else None,
+                'message': message,
+                'ok': success,
+            },
+        )
         if saved is not None:
-            log.info('贝果路线录制保存为「%s」（%s），%s 点', saved.name, saved.ref, len(saved.points))
+            self.data_changed.emit()
+            log.info(
+                '贝果路线录制保存为「%s」（%s），%s 点',
+                saved.name, saved.ref, len(saved.points),
+            )
         else:
             log.info('贝果路线录制未保存：%s', message)
-        self._close_if_pending()
 
-    def closeEvent(self, event: Any) -> None:
-        """关窗前让网页确认未保存的修改；确认后先停后台线程，全部退出后才真正关闭。
 
-        录制、试跑、定位线程都以本窗口为父对象。窗口关闭后会被销毁，
-        线程还在运行时一起销毁会让整个程序崩溃，所以要等线程退出再关。
-        """
-        if self._page_ready and not self._close_confirmed:
-            event.ignore()
-            self.view.page().runJavaScript(
-                'window.bagelEditor.requestClose()', 0, self._on_close_requested,
-            )
-            return
-        if self._stop_background_threads():
-            event.ignore()
-            return
-        self._run_overlay_timer.stop()
-        if self.run_overlay is not None:
-            self.run_overlay.close()
-            self.run_overlay.deleteLater()
-            self.run_overlay = None
-        self._restore_theme_once()
-        super().closeEvent(event)
+def acquire_route_editor(ctx: ZContext) -> BagelRouteEditor:
+    """获取或创建绑定在 ``ctx`` 上的共享路线编辑器会话。
 
-    def keyPressEvent(self, event: Any) -> None:
-        """Esc 走与关窗相同的流程；对话框默认的 Esc 处理会绕过 closeEvent。"""
-        if event.key() == Qt.Key.Key_Escape:
-            event.accept()
-            self.close()
-            return
-        super().keyPressEvent(event)
+    重复点击「打开路线编辑器」或从不同设置页入口打开时，复用同一服务与会话，
+    避免同时拉起多个监听端口或冲突的录制任务。
 
-    def _stop_background_threads(self) -> bool:
-        """请求停止录制、试跑；定位无法中断，只等它结束。
+    Args:
+        ctx: 运行上下文。
 
-        Returns:
-            仍有线程在运行时返回 True，调用方应推迟关闭。
-        """
-        running = [
-            thread for thread in (self.thread, self.test_thread, self.locate_thread, self.track_thread)
-            if thread is not None and thread.isRunning()
-        ]
-        if not running:
-            return False
-        if not self._closing:
-            self._closing = True
-            self.setEnabled(False)
-            self.status_label.setText('正在停止后台任务，结束后自动关闭编辑器…')
-            if self.recorder is not None:
-                self.recorder.request_stop()
-            if self.test_thread is not None:
-                self.test_thread.stop()
-            self._stop_track()
-        return True
+    Returns:
+        未关闭的 ``BagelRouteEditor`` 实例。
+    """
+    existing = _SHARED_EDITORS.get(ctx)
+    if existing is not None and not existing.is_closed:
+        return existing
+    editor = BagelRouteEditor(ctx)
+    with suppress(TypeError):
+        _SHARED_EDITORS[ctx] = editor
+    return editor
 
-    def _close_if_pending(self) -> None:
-        """已请求关闭且后台线程都已退出时，完成关闭。
 
-        放到下一轮事件循环执行：线程的结束信号处理完之后再关窗。
-        """
-        if self._closing:
-            QTimer.singleShot(0, self.close)
+def close_all_route_editors() -> None:
+    """关闭全部缓存的共享编辑器会话，供测试或退出清理调用。"""
+    for editor in list(_SHARED_EDITORS.values()):
+        editor.close()
+    _SHARED_EDITORS.clear()
 
-    def _on_close_requested(self, result: object) -> None:
-        """网页脚本出错没有接手关闭时直接关闭，避免窗口关不掉。"""
-        if result is not True:
-            log.warning('贝果路线编辑器网页未响应关闭请求，直接关闭')
-            self._close_confirmed = True
-            self.close()
+
+def _key_hints() -> list[dict[str, str]]:
+    """生成顶部栏打点键位说明列表，颜色与画布保持一致。"""
+    hints = [
+        {'key': key, 'kind': kind, 'label': label, 'color': KIND_COLORS[kind]}
+        for key, (kind, label) in POINT_KINDS.items()
+    ]
+    hints.append({'key': UNDO_KEY_LABEL, 'kind': '', 'label': '删上一个点', 'color': ''})
+    return hints
 
 
 def _fmt_angle(value: float | None) -> str:
-    """朝向角度的显示格式，识别不出时显示 --。
-
-    Args:
-        value: 角度值。
-
-    Returns:
-        带度数符号的文本。
-    """
+    """朝向角度的显示格式，识别不出时显示 --。"""
     return '--' if value is None else f'{value:.0f}°'
 
 
-def _load_error_text(error: str, code: int, url: str) -> str:
-    """把网页引擎的载入失败信息整理成一行可读文本。
-
-    Chromium 的 HTTP 错误文案带 ``<strong>$1</strong>`` 这类未替换的占位，显示前去掉。
-
-    Args:
-        error: 网页引擎给出的错误说明。
-        code: 错误码，网络错误为负数，HTTP 错误为状态码。
-        url: 载入失败的地址。
-
-    Returns:
-        形如 ``说明（错误码）地址`` 的文本。
-    """
-    text = re.sub(r'<[^>]*>|\$\d', '', error).strip(' :：') or '未知原因'
-    return f'{text}（{code}）{url}'
-
-
 def _layer_origins() -> dict[str, tuple[int, int]]:
-    """读出各层的画布偏移，用于把全局坐标换算成层内坐标。
-
-    Returns:
-        分层名到 origin 的映射；读取失败时返回空映射。
-    """
+    """读出各层的画布偏移，用于把全局坐标换算成层内坐标。"""
     try:
         from ..vision.map_locator import load_map_locators
 
@@ -1063,14 +1091,7 @@ def _layer_origins() -> dict[str, tuple[int, int]]:
 
 
 def _game_window_rect(ctx: ZContext) -> QRect | None:
-    """取游戏窗口矩形；窗口不在前台时返回 None，让悬浮窗隐藏。
-
-    Args:
-        ctx: 运行上下文。
-
-    Returns:
-        游戏窗口在屏幕上的矩形，不可用时为 None。
-    """
+    """取游戏窗口矩形；窗口不在前台时返回 None，让悬浮窗隐藏。"""
     controller = ctx.controller
     if controller is None:
         return None
@@ -1085,6 +1106,6 @@ def _game_window_rect(ctx: ZContext) -> QRect | None:
 
 
 def _keycard_arg(args: dict[str, Any]) -> BagelKeycardTag | None:
-    """从网页命令参数取开房卡段标记；没有或为 null 表示跑刀路线。"""
+    """从命令参数取开房卡段标记；没有或为 null 表示跑刀路线。"""
     raw = args.get('keycard')
     return None if raw is None else BagelKeycardTag.from_json(raw)

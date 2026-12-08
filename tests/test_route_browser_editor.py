@@ -1,0 +1,1118 @@
+"""本机 HTTP + 系统默认浏览器路线编辑器的单元测试。
+
+验证：
+- 插件与编辑器完全不依赖 ``PySide6.QtWebEngine*`` / ``PySide6.QtWebChannel``。
+- ``LocalWebServer`` 仅绑定 ``127.0.0.1`` 随机端口，静态白名单、令牌、Host、Origin、
+  Sec-Fetch-Site 防护和 SSE 非阻塞停机均生效。
+- ``BagelRouteEditor`` 通过真实 HTTP + SSE 覆盖路线增删改查、开启切换、单次/持续定位、
+  录制、试跑、剪贴板、复用启动、系统浏览器打开、设置页联动与退出清理。
+"""
+
+from __future__ import annotations
+
+import ast
+import http.client
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
+from urllib.parse import quote
+
+import pytest
+from one_dragon.utils import os_utils
+from PySide6.QtCore import QObject, QThread, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QApplication
+
+REPO_DIR = Path(__file__).resolve().parents[1]
+PLUGIN_DIR = REPO_DIR / 'bagel'
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _plugin_on_sys_path() -> Iterator[None]:
+    entry = str(REPO_DIR)
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+    yield
+
+
+@pytest.fixture
+def qt_app() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(['bagel-browser-editor-test', '-platform', 'offscreen'])
+    assert isinstance(app, QApplication)
+    return app
+
+
+@pytest.fixture
+def isolated_ctx(tmp_path: Path) -> Iterator[Any]:
+    """把工作目录与插件数据目录切到临时目录，并回收会话缓存。"""
+    from bagel.gui.route_web_editor import close_all_route_editors
+
+    original = os_utils.get_work_dir()
+    os_utils.set_work_dir(tmp_path)
+    ctx = Mock()
+    ctx.get_plugin_data_dir.return_value = tmp_path / 'plugin_data' / 'bagel'
+    ctx.controller = None
+    try:
+        yield ctx
+    finally:
+        close_all_route_editors()
+        os_utils.set_work_dir(original)
+
+
+def _request(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    host_header: str | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5.0)
+    try:
+        req_headers = dict(headers or {})
+        conn.putrequest(method, path, skip_host=host_header is not None)
+        if host_header is not None:
+            conn.putheader('Host', host_header)
+        if body is not None and 'Content-Length' not in req_headers:
+            req_headers['Content-Length'] = str(len(body))
+        for key, value in req_headers.items():
+            conn.putheader(key, value)
+        conn.endheaders(body)
+        resp = conn.getresponse()
+        data = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, resp_headers, data
+    finally:
+        conn.close()
+
+
+def _run_http_with_qt(app: QApplication, fn: Callable[[], Any]) -> Any:
+    """在工作线程执行阻塞 HTTP 调用，同时在主线程泵 Qt 事件队列。"""
+    box: dict[str, Any] = {}
+    done = threading.Event()
+
+    def _worker() -> None:
+        try:
+            box['value'] = fn()
+        except BaseException as exc:  # pragma: no cover - 透传测试断言异常
+            box['error'] = exc
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    deadline = time.monotonic() + 10.0
+    while not done.is_set():
+        app.processEvents()
+        time.sleep(0.005)
+        if time.monotonic() > deadline:
+            raise TimeoutError('等待 HTTP + Qt 调度超时')
+    app.processEvents()
+    worker.join(timeout=1.0)
+    if 'error' in box:
+        raise box['error']
+    return box['value']
+
+
+def _read_sse_event(resp: http.client.HTTPResponse) -> tuple[str, dict[str, Any]]:
+    """从打开的 SSE 响应流里读取下一条完整事件。"""
+    event_name = 'message'
+    data_lines: list[str] = []
+    while True:
+        raw = resp.readline()
+        if not raw:
+            raise EOFError('SSE 连接已关闭')
+        line = raw.decode('utf-8').rstrip('\r\n')
+        if not line:
+            if data_lines:
+                return event_name, json.loads('\n'.join(data_lines))
+            event_name = 'message'
+            continue
+        if line.startswith(':'):
+            continue
+        if line.startswith('event:'):
+            event_name = line[len('event:'):].strip()
+        elif line.startswith('data:'):
+            data_lines.append(line[len('data:'):].strip())
+
+
+def test_no_qtwebengine_or_webchannel_imports() -> None:
+    """屏蔽 QtWebEngine / QtWebChannel 时所有编辑器模块仍能干净导入，且源码与网页无残留引用。"""
+    forbidden_modules = (
+        'PySide6.QtWebEngineCore',
+        'PySide6.QtWebEngineWidgets',
+        'PySide6.QtWebChannel',
+    )
+    offenders: list[str] = []
+    for py_file in sorted(PLUGIN_DIR.rglob('*.py')):
+        tree = ast.parse(py_file.read_text(encoding='utf-8'), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if any(alias.name.startswith(mod) for mod in forbidden_modules):
+                        offenders.append(f'{py_file.name}: import {alias.name}')
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if any(node.module.startswith(mod) for mod in forbidden_modules):
+                    offenders.append(f'{py_file.name}: from {node.module}')
+    assert offenders == []
+
+    html = (PLUGIN_DIR / 'web' / 'index.html').read_text(encoding='utf-8')
+    assert 'qwebchannel.js' not in html
+    assert 'QWebChannel' not in html
+    assert 'bagelBridge' not in html
+
+    # 在全新子进程中从零导入（启动前即封禁 QtWebEngine / QtWebChannel），不污染当前测试进程。
+    probe = (
+        'import sys\n'
+        'for m in ("PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtWebChannel"):\n'
+        '    sys.modules[m] = None\n'
+        'import bagel\n'
+        'import bagel.gui.local_web_server\n'
+        'import bagel.gui.route_web_editor\n'
+        'import bagel.gui.setting_interface\n'
+    )
+    env = dict(os.environ)
+    existing_py_path = env.get('PYTHONPATH', '')
+    env['PYTHONPATH'] = (
+        f'{REPO_DIR}{os.pathsep}{existing_py_path}' if existing_py_path else str(REPO_DIR)
+    )
+    proc = subprocess.run(
+        [sys.executable, '-c', probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_local_web_server_static_and_allowlist() -> None:
+    """首页与白名单地图资源可读取，越界与非白名单路径一律返回 404。"""
+    from bagel.gui.local_web_server import LocalWebServer
+
+    server = LocalWebServer(PLUGIN_DIR)
+    try:
+        assert server.host == '127.0.0.1'
+        assert server.port > 0
+        assert server.index_url == f'http://127.0.0.1:{server.port}/?token={server.token}'
+
+        status, headers, body = _request(server.port, 'GET', f'/?token={server.token}')
+        assert status == 200
+        assert headers['content-type'].startswith('text/html')
+        assert headers['cache-control'] == 'no-store'
+        assert headers['x-content-type-options'] == 'nosniff'
+        assert headers['cross-origin-resource-policy'] == 'same-origin'
+        assert headers['referrer-policy'] == 'no-referrer'
+        assert '贝果路线编辑器' in body.decode('utf-8')
+
+        status, headers, body = _request(
+            server.port, 'GET', '/assets/game_data/map_locator/layers.json',
+        )
+        assert status == 200
+        assert headers['content-type'].startswith('application/json')
+        layers_json = json.loads(body.decode('utf-8'))
+        assert isinstance(layers_json.get('layers'), list) and layers_json['layers']
+
+        first_image = layers_json['layers'][0]['image']
+        status, headers, img_bytes = _request(
+            server.port, 'GET', f'/assets/game_data/map_locator/{quote(first_image)}',
+        )
+        assert status == 200
+        assert len(img_bytes) > 0
+
+        for blocked in (
+            '/const.py',
+            '/bagel/const.py',
+            '/assets/cover.webp',
+            '/../README.md',
+            '/%2e%2e/README.md',
+            '/assets/game_data/map_locator/../../const.py',
+            '/assets/game_data/map_locator/..\\const.py',
+        ):
+            code, _, _ = _request(server.port, 'GET', blocked)
+            assert code == 404, blocked
+    finally:
+        server.close()
+        server.close()  # 重复关闭不抛异常
+    assert server.is_closed
+
+
+def test_local_web_server_security_guards() -> None:
+    """令牌校验、跨源 Origin、Sec-Fetch-Site、伪造 Host、预检与非法请求体均被拦截。"""
+    from bagel.gui.local_web_server import TOKEN_HEADER, LocalWebServer
+
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def _handler(cmd: str, args: dict[str, Any]) -> dict[str, Any]:
+        seen.append((cmd, args))
+        return {'ok': True, 'message': 'ok', 'data': {'cmd': cmd}}
+
+    server = LocalWebServer(
+        PLUGIN_DIR,
+        state_provider=lambda: {'status': '就绪', 'routes': []},
+        command_handler=_handler,
+        token='secret-session-token',
+    )
+    try:
+        # 缺令牌 / 错令牌 -> 403
+        assert _request(server.port, 'GET', '/api/state')[0] == 403
+        assert _request(server.port, 'GET', '/api/state?token=wrong')[0] == 403
+        assert _request(server.port, 'GET', '/api/events')[0] == 403
+        assert _request(server.port, 'POST', '/api/routes', body=b'{}')[0] == 403
+        assert _request(
+            server.port, 'POST', '/api/routes', body=b'{}',
+            headers={TOKEN_HEADER: 'wrong'},
+        )[0] == 403
+
+        # 正确令牌（请求头 / 查询参数）-> 200
+        code, _, data = _request(
+            server.port, 'GET', '/api/state', headers={TOKEN_HEADER: server.token},
+        )
+        assert code == 200 and json.loads(data)['status'] == '就绪'
+        code, _, _ = _request(server.port, 'GET', f'/api/state?token={server.token}')
+        assert code == 200
+
+        # 跨源 Origin / 不同本机端口 / cross-site 即使带正确令牌也拒绝
+        for bad_headers in (
+            {TOKEN_HEADER: server.token, 'Origin': 'https://evil.example'},
+            {TOKEN_HEADER: server.token, 'Origin': 'http://127.0.0.1:9999'},
+            {TOKEN_HEADER: server.token, 'Origin': 'null'},
+            {TOKEN_HEADER: server.token, 'Sec-Fetch-Site': 'cross-site'},
+            {TOKEN_HEADER: server.token, 'Sec-Fetch-Site': 'same-site'},
+        ):
+            assert _request(
+                server.port, 'POST', '/api/routes', body=b'{}', headers=bad_headers,
+            )[0] == 403, bad_headers
+
+        # 同源 Origin + same-origin 放行
+        code, _, data = _request(
+            server.port, 'POST', '/api/routes',
+            body=json.dumps({'name': '测试'}).encode('utf-8'),
+            headers={
+                TOKEN_HEADER: server.token,
+                'Origin': server.base_url,
+                'Sec-Fetch-Site': 'same-origin',
+            },
+        )
+        assert code == 200 and json.loads(data)['ok'] is True
+        assert seen == [('create', {'name': '测试'})]
+
+        # 伪造 Host（DNS 重绑定）对静态页和 API 均拒绝
+        assert _request(
+            server.port, 'GET', '/', host_header=f'evil.example:{server.port}',
+        )[0] == 403
+        assert _request(
+            server.port, 'GET', f'/api/state?token={server.token}',
+            host_header=f'evil.example:{server.port}',
+        )[0] == 403
+
+        # OPTIONS 预检拒绝且不带 CORS 头
+        code, headers, _ = _request(
+            server.port, 'OPTIONS', '/api/routes',
+            headers={'Origin': 'https://evil.example'},
+        )
+        assert code == 403
+        assert 'access-control-allow-origin' not in headers
+
+        # 非法 JSON / 非对象 JSON -> 400，未知接口 -> 404
+        assert _request(
+            server.port, 'POST', '/api/routes', body=b'{bad',
+            headers={TOKEN_HEADER: server.token},
+        )[0] == 400
+        assert _request(
+            server.port, 'POST', '/api/routes', body=b'[1,2]',
+            headers={TOKEN_HEADER: server.token},
+        )[0] == 400
+        assert _request(
+            server.port, 'POST', '/api/not-exists', body=b'{}',
+            headers={TOKEN_HEADER: server.token},
+        )[0] == 404
+        assert _request(
+            server.port, 'GET', '/api/not-exists',
+            headers={TOKEN_HEADER: server.token},
+        )[0] == 404
+    finally:
+        server.close()
+
+
+def test_local_web_server_sse_and_non_hanging_shutdown() -> None:
+    """SSE 连接立即收到初始 state、实时收到 publish 推送，且有活跃连接时关服不卡死。"""
+    from bagel.gui.local_web_server import LocalWebServer
+
+    server = LocalWebServer(
+        PLUGIN_DIR,
+        state_provider=lambda: {'status': '准备就绪', 'routes': []},
+    )
+    conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=3.0)
+    try:
+        conn.request('GET', f'/api/events?token={server.token}')
+        resp = conn.getresponse()
+        assert resp.status == 200
+        assert resp.getheader('Content-Type', '').startswith('text/event-stream')
+
+        event_name, payload = _read_sse_event(resp)
+        assert event_name == 'state'
+        assert payload['status'] == '准备就绪'
+
+        server.publish('status', {'message': '定位完成'})
+        event_name, payload = _read_sse_event(resp)
+        assert event_name == 'status'
+        assert payload == {'message': '定位完成'}
+
+        start = time.monotonic()
+        server.close()
+        elapsed = time.monotonic() - start
+        assert elapsed < 1.5
+
+        event_name, payload = _read_sse_event(resp)
+        assert event_name == 'server_closing'
+        assert '关闭' in payload['message']
+    finally:
+        conn.close()
+        server.close()
+
+
+def test_editor_http_route_crud_and_sse(qt_app: QApplication, isolated_ctx: Any) -> None:
+    """通过真实 HTTP + SSE 走通创建、保存、只读保护、改名、复制、开启、开房卡切换、删除与剪贴板。"""
+    from bagel.gui.local_web_server import TOKEN_HEADER
+    from bagel.gui.route_web_editor import BagelRouteEditor
+
+    editor = BagelRouteEditor(isolated_ctx)
+    changed_count = 0
+
+    def _on_changed() -> None:
+        nonlocal changed_count
+        changed_count += 1
+
+    editor.data_changed.connect(_on_changed)
+    try:
+        editor.start()
+        assert editor._web_server is not None
+        port = editor._web_server.port
+        token = editor._web_server.token
+        auth = {TOKEN_HEADER: token, 'Content-Type': 'application/json'}
+
+        # GET /api/state 返回完整目录与打点键位提示
+        code, _, raw = _run_http_with_qt(
+            qt_app, lambda: _request(port, 'GET', '/api/state', headers={TOKEN_HEADER: token}),
+        )
+        assert code == 200
+        state = json.loads(raw)
+        assert state['ok'] is True
+        assert state['spawns'] and state['routes'] and state['key_hints']
+        spawn = state['spawns'][0]
+        default_route = next(r for r in state['routes'] if r['source'] == 'default')
+
+        # 打开 SSE 订阅并用后台线程持续消费，避免大目录多次广播填满回环缓冲区
+        sse_conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3.0)
+        sse_conn.request('GET', f'/api/events?token={token}')
+        sse_resp = sse_conn.getresponse()
+        assert sse_resp.status == 200
+        init_event, init_data = _read_sse_event(sse_resp)
+        assert init_event == 'state' and init_data['spawns']
+        seen_events: list[str] = []
+
+        def _drain_sse() -> None:
+            while True:
+                try:
+                    ev_name, _ = _read_sse_event(sse_resp)
+                    seen_events.append(ev_name)
+                except (EOFError, OSError):
+                    return
+
+        sse_reader = threading.Thread(target=_drain_sse, daemon=True)
+        sse_reader.start()
+
+        def _post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+            status, _, data = _run_http_with_qt(
+                qt_app,
+                lambda: _request(
+                    port, 'POST', path,
+                    body=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+                    headers=auth,
+                ),
+            )
+            assert status == 200
+            return json.loads(data)
+
+        # 新增自定义路线
+        created = _post('/api/routes', {
+            'name': '浏览器测试路线',
+            'spawn_id': spawn['spawn_id'],
+            'activate': False,
+            'keycard': None,
+        })
+        assert created['ok'] is True
+        route_ref = created['data']
+        assert route_ref['source'] == 'custom'
+        assert any(r['route_id'] == route_ref['route_id'] for r in created['snapshot']['routes'])
+
+        # 保存节点
+        saved_points = [
+            {'x': spawn['x'], 'y': spawn['y'], 'layer': spawn['layer'], 'kind': 'beacon'},
+            {'x': spawn['x'] + 20, 'y': spawn['y'] + 10, 'layer': spawn['layer'], 'kind': 'box'},
+        ]
+        save_res = _post('/api/routes/save', {
+            'route_id': route_ref['route_id'],
+            'points': saved_points,
+        })
+        assert save_res['ok'] is True
+        saved_route = next(
+            r for r in save_res['snapshot']['routes'] if r['route_id'] == route_ref['route_id']
+        )
+        assert len(saved_route['points']) == 2
+
+        # 默认路线只读保护仍生效
+        readonly_res = _post('/api/routes/save', {
+            'route_id': default_route['route_id'],
+            'points': default_route['points'],
+        })
+        assert readonly_res['ok'] is False
+
+        # 改名
+        rename_res = _post('/api/routes/rename', {
+            'route_id': route_ref['route_id'],
+            'name': '浏览器测试路线-新名',
+        })
+        assert rename_res['ok'] is True
+        assert any(r['name'] == '浏览器测试路线-新名' for r in rename_res['snapshot']['routes'])
+
+        # 复制
+        copy_res = _post('/api/routes/copy', {
+            'ref': route_ref,
+            'name': '浏览器测试路线-副本',
+        })
+        assert copy_res['ok'] is True
+        copy_ref = copy_res['data']
+        assert copy_ref['route_id'] != route_ref['route_id']
+
+        # 开启与关闭跑刀路线
+        act_res = _post('/api/routes/activate', {
+            'spawn_id': spawn['spawn_id'],
+            'ref': route_ref,
+        })
+        assert act_res['ok'] is True
+        assert next(
+            r for r in act_res['snapshot']['routes'] if r['route_id'] == route_ref['route_id']
+        )['active'] is True
+        off_res = _post('/api/routes/activate', {
+            'spawn_id': spawn['spawn_id'],
+            'ref': None,
+        })
+        assert off_res['ok'] is True
+
+        # 开房卡房间段开关
+        room_seg = next(
+            r for r in state['routes']
+            if r.get('keycard') and r['keycard'].get('segment') == 'room'
+        )
+        kc_off = _post('/api/routes/activate-keycard', {
+            'room_id': room_seg['keycard']['room'],
+            'spawn_id': None,
+            'ref': None,
+        })
+        assert kc_off['ok'] is True
+        kc_on = _post('/api/routes/activate-keycard', {
+            'room_id': room_seg['keycard']['room'],
+            'spawn_id': None,
+            'ref': {'source': room_seg['source'], 'route_id': room_seg['route_id']},
+        })
+        assert kc_on['ok'] is True
+
+        # 删除两条测试自定义路线
+        assert _post('/api/routes/delete', {'route_id': route_ref['route_id']})['ok'] is True
+        del_copy = _post('/api/routes/delete', {'route_id': copy_ref['route_id']})
+        assert del_copy['ok'] is True
+        assert not any(r['route_id'] == copy_ref['route_id'] for r in del_copy['snapshot']['routes'])
+
+        # 剪贴板接口
+        clip = _post('/api/clipboard', {'text': '(100, 200) 雅努斯幻境/Layer01'})
+        assert clip['ok'] is True
+        assert qt_app.clipboard().text() == '(100, 200) 雅努斯幻境/Layer01'
+
+        # data_changed 信号已触发，且 SSE 收到了实时 data 推送
+        assert changed_count >= 7
+        editor.close()
+        sse_reader.join(timeout=2.0)
+        assert 'data' in seen_events
+        assert 'server_closing' in seen_events
+        sse_conn.close()
+    finally:
+        editor.close()
+
+
+def test_editor_locate_track_record_and_trial_flows(
+    qt_app: QApplication, isolated_ctx: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证单次定位、持续定位、录制与试跑接口的实时 SSE 推送与互斥保护。"""
+    from bagel.gui import (
+        locate_thread,
+        record_thread,
+        route_test_thread,
+        route_web_editor,
+    )
+    from bagel.gui.local_web_server import TOKEN_HEADER
+    from bagel.route.route_model import BEACON, BagelRoutePoint
+
+    class _FakeLocateThread(QThread):
+        status_changed = Signal(str)
+        done = Signal(bool, str, str, object)
+
+        def __init__(self, ctx: Any, parent: QObject | None = None) -> None:
+            super().__init__(parent)
+            self._running = False
+
+        def isRunning(self) -> bool:  # noqa: N802
+            return self._running
+
+        def start(self) -> None:  # type: ignore[override]
+            self._running = True
+            self.status_changed.emit('正在切到游戏定位')
+            self.done.emit(True, '命中', '雅努斯幻境/Layer01', (123.4, 456.6))
+            self._running = False
+            self.finished.emit()
+
+    class _FakeTrackThread(QThread):
+        status_changed = Signal(str)
+        position_changed = Signal(str, object)
+        done = Signal(bool, str)
+
+        def __init__(self, ctx: Any, parent: QObject | None = None) -> None:
+            super().__init__(parent)
+            self._running = False
+            self.stop_called = False
+
+        def isRunning(self) -> bool:  # noqa: N802
+            return self._running
+
+        def start(self) -> None:  # type: ignore[override]
+            self._running = True
+            self.position_changed.emit('雅努斯幻境/Layer01', (321.2, 654.8))
+
+        def stop(self) -> None:
+            self.stop_called = True
+            self._running = False
+            self.done.emit(True, '定位已停止')
+            self.finished.emit()
+
+    class _FakeOverlay:
+        sector_angle: float | None = None
+        marker_angle: float | None = None
+
+        def set_lines(self, lines: list[str]) -> None:
+            pass
+
+        def set_recording(self, active: bool) -> None:
+            pass
+
+        def add_point(self, xy: tuple[int, int], kind: str) -> None:
+            pass
+
+        def clear_points(self) -> None:
+            pass
+
+        def set_layer(self, name: str, path: Path) -> None:
+            pass
+
+        def set_position(self, xy: Any) -> None:
+            pass
+
+        def set_angles(self, s: Any, m: Any) -> None:
+            pass
+
+        def set_game_rect(self, rect: Any) -> None:
+            pass
+
+        def hide(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def deleteLater(self) -> None:  # noqa: N802
+            pass
+
+    class _FakeRecordThread(QThread):
+        point_ready = Signal(object)
+        undo_happened = Signal()
+        status_changed = Signal(str)
+        layer_changed = Signal(str, object)
+        position_changed = Signal(object)
+        angles_changed = Signal(object, object)
+        stats_changed = Signal(object)
+        done = Signal(bool, str)
+
+        def __init__(self, recorder: Any, parent: QObject | None = None) -> None:
+            super().__init__(parent)
+            self.recorder = recorder
+            self._running = False
+            self._orig_request_stop = recorder.request_stop
+            recorder.request_stop = self._on_request_stop
+
+        def isRunning(self) -> bool:  # noqa: N802
+            return self._running
+
+        def wait(self, msecs: int = 0) -> bool:  # type: ignore[override]
+            return True
+
+        def start(self) -> None:  # type: ignore[override]
+            self._running = True
+            pt = BagelRoutePoint(100, 200, '雅努斯幻境/Layer01', BEACON)
+            self.recorder.route.points.append(pt)
+            self.point_ready.emit(pt)
+            self.position_changed.emit((12.3, 45.6))
+
+        def _on_request_stop(self) -> None:
+            self._orig_request_stop()
+            self._running = False
+            self.done.emit(True, '录制已停止，未生成路线文件')
+            self.finished.emit()
+
+    class _FakeTestThread(QThread):
+        status_changed = Signal(str)
+        overlay_state = Signal(object)
+        done = Signal(bool, str)
+
+        def __init__(self, ctx: Any, route_ref: Any, parent: QObject | None = None) -> None:
+            super().__init__(parent)
+            self._running = False
+
+        def isRunning(self) -> bool:  # noqa: N802
+            return self._running
+
+        def start(self) -> None:  # type: ignore[override]
+            self._running = True
+            self.status_changed.emit('试跑中')
+
+        def stop(self) -> None:
+            self._running = False
+            self.done.emit(False, '已手动停止试跑')
+            self.finished.emit()
+
+    monkeypatch.setattr(locate_thread, 'BagelLocateThread', _FakeLocateThread)
+    monkeypatch.setattr(locate_thread, 'BagelTrackThread', _FakeTrackThread)
+    monkeypatch.setattr(record_thread, 'BagelRecordThread', _FakeRecordThread)
+    monkeypatch.setattr(route_test_thread, 'BagelRouteTestThread', _FakeTestThread)
+    monkeypatch.setattr(route_web_editor, 'BagelRecordOverlay', _FakeOverlay)
+
+    editor = route_web_editor.BagelRouteEditor(isolated_ctx)
+    try:
+        editor.start()
+        assert editor._web_server is not None
+        port = editor._web_server.port
+        token = editor._web_server.token
+        auth = {TOKEN_HEADER: token, 'Content-Type': 'application/json'}
+
+        sse_conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3.0)
+        sse_conn.request('GET', f'/api/events?token={token}')
+        sse_resp = sse_conn.getresponse()
+        init_event, init_state = _read_sse_event(sse_resp)
+        assert init_event == 'state'
+        spawn = init_state['spawns'][0]
+        sample_route = init_state['routes'][0]
+        events: list[str] = []
+
+        def _drain_sse() -> None:
+            while True:
+                try:
+                    ev_name, _ = _read_sse_event(sse_resp)
+                    events.append(ev_name)
+                except (EOFError, OSError):
+                    return
+
+        sse_reader = threading.Thread(target=_drain_sse, daemon=True)
+        sse_reader.start()
+
+        def _post(path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+            status, _, data = _run_http_with_qt(
+                qt_app,
+                lambda: _request(
+                    port, 'POST', path,
+                    body=json.dumps(payload or {}, ensure_ascii=False).encode('utf-8'),
+                    headers=auth,
+                ),
+            )
+            assert status == 200
+            return json.loads(data)
+
+        # 1. 单次定位
+        loc = _post('/api/locate')
+        assert loc['ok'] is True
+        assert loc['data'] == {'layer': '雅努斯幻境/Layer01', 'x': 123, 'y': 457}
+
+        # 2. 持续定位 + 互斥保护 + 停止
+        assert _post('/api/track/start')['ok'] is True
+        blocked = _post('/api/locate')
+        assert blocked['ok'] is False and '持续定位' in blocked['message']
+        assert _post('/api/track/stop')['ok'] is True
+
+        # 3. 录制 + 录制中状态查询 + 互斥保护 + 停止
+        rec = _post('/api/record/start', {
+            'name': '录制测试',
+            'spawn_id': spawn['spawn_id'],
+            'activate': False,
+            'keycard': None,
+        })
+        assert rec['ok'] is True
+        code, _, raw_state = _run_http_with_qt(
+            qt_app, lambda: _request(port, 'GET', '/api/state', headers={TOKEN_HEADER: token}),
+        )
+        assert code == 200
+        live_state = json.loads(raw_state)
+        assert live_state['recording'] is True
+        assert len(live_state['live_points']) == 1
+        assert _post('/api/routes', {'name': '冲突', 'spawn_id': spawn['spawn_id']})['ok'] is False
+        assert _post('/api/record/stop')['ok'] is True
+
+        # 4. 试跑 + 互斥保护 + 停止
+        trial = _post('/api/trial/start', {
+            'ref': {'source': sample_route['source'], 'route_id': sample_route['route_id']},
+        })
+        assert trial['ok'] is True
+        assert _post('/api/routes', {'name': '冲突', 'spawn_id': spawn['spawn_id']})['ok'] is False
+        assert _post('/api/trial/stop')['ok'] is True
+
+        # 关闭服务并确认 SSE 后台消费线程收到全部预期事件
+        editor.close()
+        sse_reader.join(timeout=2.0)
+        for expected in (
+            'located',
+            'track_stopped',
+            'recording_started',
+            'point_added',
+            'recording_stopped',
+            'busy',
+            'server_closing',
+        ):
+            assert expected in events, f'缺少 SSE 事件 {expected}，实际收到：{events}'
+        sse_conn.close()
+    finally:
+        editor.close()
+
+
+def test_lifecycle_reuse_browser_open_and_setting_interface(
+    qt_app: QApplication, isolated_ctx: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """重复打开复用同一端口，集成启动器下也提供入口，调起默认浏览器，退出清理无挂起。"""
+    from bagel.config import BagelConfig
+    from bagel.gui.route_web_editor import acquire_route_editor
+    from bagel.gui.setting_interface import BagelSettingInterface
+
+    opened_urls: list[QUrl] = []
+    monkeypatch.setattr(
+        QDesktopServices, 'openUrl', staticmethod(lambda url: opened_urls.append(url) or True),
+    )
+    # 模拟 PyInstaller 集成启动器（run_in_exe() == True）
+    monkeypatch.setattr(os_utils, 'run_in_exe', lambda: True)
+
+    config = BagelConfig(0, 'test_group')
+    isolated_ctx.run_context.get_config.return_value = config
+    page = BagelSettingInterface(isolated_ctx)
+    page.on_interface_shown()
+    qt_app.processEvents()
+    qt_app.processEvents()
+
+    assert hasattr(page, 'editor_button')
+    assert page.editor_button.isEnabled()
+
+    # 第一次与第二次点击复用同一个本机服务地址与端口
+    page._open_route_editor()
+    page._open_route_editor()
+    assert len(opened_urls) == 2
+    assert opened_urls[0].toString() == opened_urls[1].toString()
+    url_str = opened_urls[0].toString()
+    assert url_str.startswith('http://127.0.0.1:')
+    assert '?token=' in url_str
+
+    editor = acquire_route_editor(isolated_ctx)
+    assert editor.is_running and editor.url == url_str
+
+    # 路线变更信号自动触发设置页刷新
+    refresh_calls: list[bool] = []
+    monkeypatch.setattr(page, '_refresh_status', lambda: refresh_calls.append(True))
+    editor.data_changed.emit()
+    qt_app.processEvents()
+    assert refresh_calls == [True]
+
+    # 模拟程序退出（aboutToQuit 钩子）干净关闭运行中的线程与服务，下次获取重建新会话
+    stopped = threading.Event()
+
+    class _DummyWorker:
+        def __init__(self) -> None:
+            self.wait_called = False
+
+        def isRunning(self) -> bool:  # noqa: N802
+            return not stopped.is_set()
+
+        def stop(self) -> None:
+            stopped.set()
+
+        def wait(self, msecs: int = 0) -> bool:
+            self.wait_called = True
+            return True
+
+    dummy_worker = _DummyWorker()
+    editor.test_thread = dummy_worker
+    editor._on_app_about_to_quit()
+    assert stopped.is_set()
+    assert editor.test_thread is None
+    assert editor.is_closed and not editor.is_running
+    new_editor = acquire_route_editor(isolated_ctx)
+    assert new_editor is not editor
+
+    # 浏览器调起失败时把完整地址复制到剪贴板并弹窗提示
+    shown_boxes: list[str] = []
+
+    class _FakeMessageBox:
+        def __init__(self, title: str, content: str, parent: Any = None) -> None:
+            shown_boxes.append(f'{title}:{content}')
+
+        def exec(self) -> int:
+            return 1
+
+    monkeypatch.setattr(QDesktopServices, 'openUrl', staticmethod(lambda _url: False))
+    monkeypatch.setattr('bagel.gui.setting_interface.MessageBox', _FakeMessageBox)
+    page._open_route_editor()
+    assert shown_boxes and new_editor.url is not None
+    assert new_editor.url in shown_boxes[0]
+    assert qt_app.clipboard().text() == new_editor.url
+    new_editor.close()
+
+
+def test_http11_keepalive_chunked_negative_length_and_state_error() -> None:
+    """验证被拒 POST 关闭连接不串流、拒绝 chunked 与负 Content-Length，以及状态回调异常返回 500。"""
+    from bagel.gui.local_web_server import TOKEN_HEADER, LocalWebServer
+
+    called: list[str] = []
+    state_should_fail = False
+
+    def _state() -> dict[str, Any]:
+        if state_should_fail:
+            raise RuntimeError('磁盘不可读')
+        return {'status': '就绪', 'routes': []}
+
+    def _cmd(cmd: str, _args: dict[str, Any]) -> dict[str, Any]:
+        called.append(cmd)
+        return {'ok': True, 'message': 'ok', 'data': None}
+
+    server = LocalWebServer(
+        PLUGIN_DIR, state_provider=_state, command_handler=_cmd, token='tok-http11',
+    )
+    try:
+        # 1. 带请求体的被拒 POST 必须带 Connection: close；同连接后续请求不得触发 501 串流
+        conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=3.0)
+        try:
+            conn.request(
+                'POST',
+                '/api/routes',
+                body=b'{"name":"x"}',
+                headers={TOKEN_HEADER: 'wrong', 'Content-Type': 'application/json'},
+            )
+            resp1 = conn.getresponse()
+            resp1.read()
+            assert resp1.status == 403
+            assert (resp1.getheader('Connection') or '').lower() == 'close'
+            # HTTPConnection 看到 Connection: close 后会自动重建新连接并正常拿到 200
+            conn.request('GET', '/api/state', headers={TOKEN_HEADER: server.token})
+            resp2 = conn.getresponse()
+            body2 = resp2.read()
+            assert resp2.status == 200
+            assert json.loads(body2)['ok'] is True
+        finally:
+            conn.close()
+
+        # 2. Transfer-Encoding: chunked 的 POST 必须返回 400 + Connection: close，且不得执行命令
+        code, headers, _ = _request(
+            server.port,
+            'POST',
+            '/api/routes',
+            body=b'2\r\n{}\r\n0\r\n\r\n',
+            headers={
+                TOKEN_HEADER: server.token,
+                'Transfer-Encoding': 'chunked',
+            },
+        )
+        assert code == 400
+        assert headers.get('connection', '').lower() == 'close'
+        assert called == []
+
+        # 3. 负 Content-Length 返回 400（而非 413）并关闭连接
+        code, headers, _ = _request(
+            server.port,
+            'POST',
+            '/api/routes',
+            headers={
+                TOKEN_HEADER: server.token,
+                'Content-Length': '-5',
+            },
+        )
+        assert code == 400
+        assert headers.get('connection', '').lower() == 'close'
+        assert called == []
+
+        # 4. _read_state 抛异常时 /api/state 和 /api/events 均返回 500 JSON
+        state_should_fail = True
+        code, _, raw = _request(
+            server.port, 'GET', '/api/state', headers={TOKEN_HEADER: server.token},
+        )
+        assert code == 500 and '磁盘不可读' in json.loads(raw)['message']
+        code, _, raw = _request(
+            server.port, 'GET', f'/api/events?token={server.token}',
+        )
+        assert code == 500 and '磁盘不可读' in json.loads(raw)['message']
+
+        # 5. _enqueue 遇到 queue.Full 后并发消费导致 get_nowait() 抛 Empty 时不得丢弃消息
+        class _RacyQueue:
+            def __init__(self) -> None:
+                self.items: list[str | None] = []
+                self._first = True
+
+            def put_nowait(self, item: str | None) -> None:
+                if self._first:
+                    self._first = False
+                    raise queue.Full
+                self.items.append(item)
+
+            def get_nowait(self) -> str | None:
+                raise queue.Empty
+
+        racy = _RacyQueue()
+        server._enqueue(racy, None)  # type: ignore[arg-type]
+        assert racy.items == [None]
+    finally:
+        server.close()
+
+
+def test_qt_dispatch_timeout_cancellation_and_unexpected_exception(
+    qt_app: QApplication, isolated_ctx: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """超时命令在主线程恢复后不得被延迟执行；未预期异常立刻返回错误且 SSE 状态标红。"""
+    from bagel.gui import route_web_editor
+    from bagel.gui.local_web_server import TOKEN_HEADER
+
+    editor = route_web_editor.BagelRouteEditor(isolated_ctx)
+    try:
+        editor.start()
+        assert editor._web_server is not None
+        port = editor._web_server.port
+        token = editor._web_server.token
+        auth = {TOKEN_HEADER: token, 'Content-Type': 'application/json'}
+        spawn = editor.store.load_spawns()[0]
+
+        # 1. 不泵 Qt 事件队列让跨线程命令超时，再泵事件，确认陈旧的 create 没有落盘
+        monkeypatch.setattr(route_web_editor, 'COMMAND_TIMEOUT_SECONDS', 0.05)
+        result_box: dict[str, Any] = {}
+
+        def _invoke_timeout() -> None:
+            result_box['res'] = editor.execute_command(
+                'create',
+                {'name': '不应落盘的超时路线', 'spawn_id': spawn.spawn_id, 'activate': False},
+            )
+
+        t = threading.Thread(target=_invoke_timeout, daemon=True)
+        t.start()
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+        assert result_box['res']['ok'] is False
+        assert '超时' in result_box['res']['message']
+
+        qt_app.processEvents()
+        qt_app.processEvents()
+        assert not any(r.name == '不应落盘的超时路线' for r in editor.store.load_routes()[0])
+
+        # 2. store 抛未预期 OSError 时 HTTP 立即返回错误（不卡满超时）且 SSE status 带 error=True
+        monkeypatch.setattr(route_web_editor, 'COMMAND_TIMEOUT_SECONDS', 5.0)
+        sse_conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3.0)
+        sse_conn.request('GET', f'/api/events?token={token}')
+        sse_resp = sse_conn.getresponse()
+        _read_sse_event(sse_resp)  # 初始 state
+        status_events: list[dict[str, Any]] = []
+
+        def _drain() -> None:
+            while True:
+                try:
+                    ev, payload = _read_sse_event(sse_resp)
+                    if ev == 'status':
+                        status_events.append(payload)
+                except (EOFError, OSError):
+                    return
+
+        reader = threading.Thread(target=_drain, daemon=True)
+        reader.start()
+
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise OSError('模拟磁盘故障')
+
+        monkeypatch.setattr(editor.store, 'create_custom_route', _boom)
+        started = time.monotonic()
+        status_code, _, raw = _run_http_with_qt(
+            qt_app,
+            lambda: _request(
+                port,
+                'POST',
+                '/api/routes',
+                body=json.dumps(
+                    {'name': '异常路线', 'spawn_id': spawn.spawn_id}, ensure_ascii=False,
+                ).encode('utf-8'),
+                headers=auth,
+            ),
+        )
+        elapsed = time.monotonic() - started
+        assert status_code == 200
+        assert elapsed < 2.0
+        body = json.loads(raw)
+        assert body['ok'] is False and '模拟磁盘故障' in body['message']
+
+        editor.close()
+        reader.join(timeout=2.0)
+        sse_conn.close()
+        assert any(ev.get('error') is True and '模拟磁盘故障' in ev.get('message', '') for ev in status_events)
+    finally:
+        editor.close()
+
+
+def test_resolve_request_blocks_intra_root_symlink_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """白名单子目录内的符号链接指向插件目录内非白名单文件时，必须被拦截返回 None。"""
+    from bagel.gui.local_web_server import resolve_request
+
+    (tmp_path / 'web').mkdir()
+    (tmp_path / 'web' / 'index.html').write_text('<html/>', encoding='utf-8')
+    map_dir = tmp_path / 'assets' / 'game_data' / 'map_locator'
+    map_dir.mkdir(parents=True)
+    ok_file = map_dir / 'layers.json'
+    ok_file.write_text('{"layers": []}', encoding='utf-8')
+    secret = tmp_path / 'const.py'
+    secret.write_text('APP_ID = "bagel"\n', encoding='utf-8')
+
+    assert resolve_request(tmp_path, '/assets/game_data/map_locator/layers.json') == ok_file.resolve()
+
+    escape_link = map_dir / 'escape.png'
+    try:
+        os.symlink(secret, escape_link)
+    except OSError:
+        # 无符号链接权限的 Windows 环境：模拟 resolve() 解析到插件内白名单外文件
+        escape_link.write_bytes(b'placeholder')
+        orig_resolve = Path.resolve
+
+        def _fake_resolve(self: Path, strict: bool = False) -> Path:
+            if self.name == 'escape.png':
+                return orig_resolve(secret, strict=strict)
+            return orig_resolve(self, strict=strict)
+
+        monkeypatch.setattr(Path, 'resolve', _fake_resolve)
+
+    assert resolve_request(tmp_path, '/assets/game_data/map_locator/escape.png') is None
