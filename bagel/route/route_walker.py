@@ -43,7 +43,6 @@ from ..defs import (
 )
 from ..diag import diag
 from ..operation.close_search import BagelCloseSearch
-from ..operation.container import INTERACT_KEY_THRESHOLD
 from ..operation.operation import BagelOperation
 from ..operation.organize_backpack import BagelOrganizeBackpack
 from ..operation.store import BagelStoreSafe
@@ -62,9 +61,13 @@ from ..vision.map_locator import (
     load_map_locators,
 )
 from ..vision.minimap_angle import analyze
-from ..vision.prompt_list import PromptFrame, PromptRow, PromptSelection
+from ..vision.prompt_list import (
+    ICON_ROW_TOLERANCE,
+    PromptFrame,
+    PromptRow,
+    PromptSelection,
+)
 from ..vision.slots import slot_occupied
-from ..vision.template import load_template
 from .capture_stats import CaptureStats, movement_stage
 from .input_worker import (
     STEP_REST_SECONDS,
@@ -353,9 +356,9 @@ MECHANICAL_HOLD_SECONDS: float = 5.0
 """机械保险箱长按 F 的最长时间（秒）。"""
 
 MECHANICAL_PROMPT_LOST_SECONDS: float = 0.5
-"""机械保险箱长按中 F 键连续消失多久（秒），就松手回碎步移动重新靠近。
+"""机械保险箱长按中选中框连续消失多久（秒），就松手回碎步移动重新靠近。
 
-正常长按时「长按 F 机械保险箱」条目和 F 键一直在，面板一出才消失。
+正常长按时「长按交互键 机械保险箱」条目和外侧选中框一直在，面板一出才消失。
 角色带着余势滑到采信距离边缘时就开始长按，可能接着滑出交互范围，
 条目消失后长按不会生效，干等只会两次超时判失败。
 """
@@ -391,13 +394,13 @@ CARD_HOLD_SECONDS: float = 4.0
 """刷卡处单次长按 F 的上限（秒）。录像里进度圈约 1.5 秒填满。"""
 
 CARD_HOLD_MIN_SECONDS: float = 1.5
-"""长按满这么久后，F 键消失才算刷完；更早消失多半是读帧抖动。
+"""长按满这么久后，选中框消失才算刷完；更早消失多半是滑出范围或读帧抖动。
 
-录像里进度圈约 1.5 秒填满。实机出现过长按 1.1 秒时 F 键读不到、提前松手、门没开。
+录像里进度圈约 1.5 秒填满。实机出现过长按 1.1 秒时提示误判消失、提前松手、门没开。
 """
 
 CARD_STABLE_SECONDS: float = 0.5
-"""刷卡条目与 F 键连续对准这么久（秒）才开始长按。
+"""刷卡条目稳定选中这么久（秒）才开始长按。
 
 碎步刚到点或试探侧移后角色还带着余势，提示一出现就长按，角色可能在长按中滑出
 刷卡器范围，长按不再生效。先原地等余势停下：仍在范围内就提示不变，滑出去了就
@@ -407,16 +410,16 @@ CARD_STABLE_SECONDS: float = 0.5
 CARD_HOLD_LOST_LIMIT: int = 2
 """长按中刷卡条目整条消失、松手回去试探的最多次数，用完后按本局失败处理。
 
-正常刷完时条目一直在，计数先变成 0，松手后提示才消失。长按开始时角色还带着
-余势滑动，可能滑出交互范围，条目和 F 键一起消失；这时只看「满 1.5 秒 F 键消失」
-会把没刷上当成刷完，后面顶着关着的门走。
+正常刷完时条目一直在，计数先变成 0、选中框消失，松手后提示才消失。长按开始时
+角色还带着余势滑动，可能滑出交互范围，条目和选中框一起消失；这时只看「满 1.5 秒
+选中框消失」会把没刷上当成刷完，后面顶着关着的门走。
 """
 
 CARD_VERIFY_WAIT_SECONDS: float = 0.5
-"""判定刷完并松手后，等这么久再看第一帧，确认 F 键没有重新对准刷卡条目（秒）。"""
+"""判定刷完并松手后，等这么久再看第一帧，确认选中框没有重新落在刷卡条目上（秒）。"""
 
 CARD_SWIPE_SETTLE_SECONDS: float = 2.0
-"""松手后 F 键仍对准刷卡条目时，最多等多久让提示消失，才判没刷上（秒，从松手起算）。
+"""松手后刷卡条目仍被选中时，最多等多久让提示消失，才判没刷上（秒，从松手起算）。
 
 实机刷开门时都是长按约 1.6 秒读到计数「0」就松手，松手约 0.56 秒后提示已消失。
 刷完的瞬间提示还显示「0/1」，若只看松手 0.5 秒后的一帧就判没刷上，会多按一次。
@@ -439,9 +442,6 @@ CARD_PROMPT_LOST_SECONDS: float = 0.5
 原地等不会把角色带回去，所以提示稳定消失后改回移动节点试探。留 0.5 秒是为了
 不把单帧闪烁当成消失。
 """
-
-CARD_KEY_ROW_TOLERANCE: int = 12
-"""F 键与刷卡条目算同一行的纵向容差（像素）。实测对齐时相差 2 像素。"""
 
 CARD_PROBE_SEQUENCE: tuple[int, ...] = (-1, -1, 1, 1, 1, 1)
 """房卡门到点没有刷卡提示时的左右试探顺序：-1 向左（A），1 向右（D）。
@@ -669,7 +669,9 @@ class BagelRouteWalker(BagelOperation):
         self.prompt_lost_count: int = 0
         """当前点因按键前提示消失而重新靠近的次数。"""
         self.card_hold_started: float | None = None
-        """刷卡处开始长按 F 的时刻；没在长按时为 None。"""
+        """刷卡处开始长按交互键的时刻；没在长按时为 None。"""
+        self.card_hold_title: str = ''
+        """本次长按开始时刷卡条目的房间名文字，用于长按期间排除切到其他条目。"""
         self.card_retried: bool = False
         """刷卡处是否已经超时重按过一次。"""
         self.card_held: bool = False
@@ -685,7 +687,7 @@ class BagelRouteWalker(BagelOperation):
         self.card_lost_since: float | None = None
         """还没长按时刷卡条目消失的起始时刻。"""
         self.card_stable_since: float | None = None
-        """刷卡条目与 F 键开始连续对准的时刻；未对准时为 None。"""
+        """刷卡条目开始连续稳定选中的时刻；未选中时为 None。"""
         self.card_count_wait_since: float | None = None
         """保留张数大于 0 且入场前库存未知时，等刷卡处读清持卡数的起始时刻。"""
         self.card_hold_lost_since: float | None = None
@@ -1587,14 +1589,14 @@ class BagelRouteWalker(BagelOperation):
         return self.round_wait('长按F等待面板', wait=0.3)
 
     def _mechanical_prompt_lost(self) -> OperationRoundResult | None:
-        """长按中 F 键连续消失 ``MECHANICAL_PROMPT_LOST_SECONDS``：松手回碎步移动重新靠近。
+        """长按中选中框连续消失 ``MECHANICAL_PROMPT_LOST_SECONDS``：松手回碎步移动重新靠近。
 
         只在路线上的机械保险箱点生效；路线末尾的现场交互没有当前点，
         回不到碎步移动，仍按原超时逻辑处理。同一点最多重新靠近
         ``MECHANICAL_PROMPT_LOST_LIMIT`` 次。
 
         Returns:
-            转回碎步移动的结果；F 键仍在、还没确认消失或次数用完时返回 None。
+            转回碎步移动的结果；选中框仍在、还没确认消失或次数用完时返回 None。
         """
         point = self._current_point()
         if point is None or interaction_kind(point.kind) != 'mechanical_safe':
@@ -1602,7 +1604,7 @@ class BagelRouteWalker(BagelOperation):
         if self.mechanical_lost_count >= MECHANICAL_PROMPT_LOST_LIMIT:
             return None
         now = self._route_time()
-        if self._interact_key_rows():
+        if self._prompts().center is not None:
             self.mechanical_lost_since = None
             return None
         if self.mechanical_lost_since is None:
@@ -1623,16 +1625,15 @@ class BagelRouteWalker(BagelOperation):
         return self.round_success('机械保险箱提示消失')
 
     def _hold_card_reader(self) -> OperationRoundResult:
-        """刷卡处：确认 F 键对准刷卡条目后长按 F，直到刷完。
+        """刷卡处：确认选中框对准刷卡条目后长按交互键，直到刷完。
 
         条目第二行是持卡计数。本点还没长按就读到 0，说明没带这个房间的门禁卡，
-        重开也没用，直接停止任务；长按过后读到 0 见 ``_card_spent``。长按期间进度圈盖住钥匙图标，图标匹配不到，所以完成判据
-        不看图标，而看 F 键：长按满 ``CARD_HOLD_MIN_SECONDS`` 后 F 键消失，
-        或计数读成 0，就算刷完。
+        重开也没用，直接停止任务；长按过后读到 0 见 ``_card_spent``。长按期间进度圈
+        盖住钥匙图标但不会遮住外侧选中框，因此完成判据不看图标或 F 键模板，而看选中框：
+        长按满 ``CARD_HOLD_MIN_SECONDS`` 后刷卡条目不再被选中，或计数读成 0，就算刷完。
 
-        判定刷完松手后确认：F 键在松手后 ``CARD_SWIPE_SETTLE_SECONDS`` 内仍对准刷卡条目，
+        判定刷完松手后确认：松手后 ``CARD_SWIPE_SETTLE_SECONDS`` 内选中框仍对准刷卡条目，
         说明没刷上，重按一次。
-
         """
         now = self._route_time()
         if self.card_hold_started is not None:
@@ -1708,6 +1709,7 @@ class BagelRouteWalker(BagelOperation):
             return self.round_wait('刷卡提示已对准，等角色停稳', wait=0.1)
         self.card_stable_since = None
         self.card_hold_started = self._route_time()
+        self.card_hold_title = self._card_title(text)
         self.card_held = True
         self.card_pressed = True
         self.input_worker.hold_interact()
@@ -1721,23 +1723,26 @@ class BagelRouteWalker(BagelOperation):
             now: 本轮的单调时钟读数。
         """
         elapsed = now - (self.card_hold_started or now)
+        frame = self._prompts()
         card = self._card_entry()
-        count = self._card_count(card[1]) if card is not None else None
+        highlighted, held_text = self._card_hold_highlighted(frame, card)
+        text = card[1] if card is not None else held_text
+        count = self._card_count(text) if text else None
         if count is not None and count > 0:
             self.card_seen_loaded = True
-        keys = self._interact_key_rows()
-        if card is None and not keys:
+        if card is None and not highlighted:
             lost = self._card_hold_lost(now, elapsed)
             if lost is not None:
                 return lost
         else:
             self.card_hold_lost_since = None
-        done = count == 0 or (elapsed >= CARD_HOLD_MIN_SECONDS and not keys)
+        done = count == 0 or (elapsed >= CARD_HOLD_MIN_SECONDS and not highlighted)
         if done:
             self.input_worker.release_interact()
             self.card_released_at = now
             log.info('贝果刷卡松手：长按 %.1f 秒，计数 %s', elapsed, '未读到' if count is None else count)
             self.card_hold_started = None
+            self.card_hold_title = ''
             self.card_verify_since = now
             return self.round_wait('松手确认刷卡结果', wait=CARD_VERIFY_WAIT_SECONDS)
         if elapsed < CARD_HOLD_SECONDS:
@@ -1745,11 +1750,45 @@ class BagelRouteWalker(BagelOperation):
         self.input_worker.release_interact()
         self.card_released_at = now
         self.card_hold_started = None
+        self.card_hold_title = ''
         if self.card_retried:
             self._reset_point_state()
             return self.round_recoverable_fail('刷卡处长按F超时')
         self.card_retried = True
         return self.round_wait('刷卡长按超时，释放后重按', wait=0.3)
+
+    def _card_hold_highlighted(
+        self, frame: PromptFrame, card: tuple[int, str] | None,
+    ) -> tuple[bool, str | None]:
+        """长按刷卡期间，判断黄色选中框是否仍在刷卡条目上。
+
+        进度圈只盖住钥匙图标、不遮住外侧选中框，因此不依赖 F 键模板，改由选中框
+        搭配条目类型和文字识别当前条目，排除滑出后选中框切到其他条目的情况。
+
+        Args:
+            frame: 本轮的提示列表。
+            card: 本轮通过钥匙图标直接识别到的刷卡条目；图标被进度圈遮挡时为 None。
+
+        Returns:
+            （选中框是否在刷卡条目上，若能读到选中行文字则返回文字否则为 None）。
+        """
+        center = frame.center
+        if center is None:
+            return False, None
+        if card is not None:
+            return abs(center - card[0]) <= ICON_ROW_TOLERANCE, card[1]
+        row = frame.selected
+        if row is None:
+            return True, None
+        if row.kind == 'card_reader':
+            return True, row.text
+        if row.kind in ('door', 'box', 'mechanical_safe', 'electronic_safe', 'searched'):
+            return False, None
+        if self._card_count(row.text) is not None:
+            return True, row.text
+        if not self.card_hold_title or str_utils.find_by_lcs(self.card_hold_title, row.text, 0.4):
+            return True, row.text
+        return False, None
 
     def _card_spent(self, now: float, text: str) -> OperationRoundResult:
         """本点长按过后读到计数 0：不再重按，等提示消失。
@@ -1774,12 +1813,12 @@ class BagelRouteWalker(BagelOperation):
         return self.round_fail(self.STATUS_KEYCARD_MISSING, data=text)
 
     def _card_hold_lost(self, now: float, elapsed: float) -> OperationRoundResult | None:
-        """长按中刷卡条目与 F 键一起消失：在满 ``CARD_HOLD_MIN_SECONDS`` 前开始消失就没刷上。
+        """长按中刷卡条目与选中框一起消失：在满 ``CARD_HOLD_MIN_SECONDS`` 前开始消失就没刷上。
 
-        正常长按时进度圈会盖住钥匙图标，图标分数掉到 0.75–0.79、匹配不到，但 F 键一直在；
-        滑出交互范围或转开时，条目和 F 键一起消失。所以只在两者都没有时才算消失。
-        消失始于 ``CARD_HOLD_MIN_SECONDS`` 之后的，交回原判据（多半是刷完）；之前的，
-        连续 ``CARD_PROMPT_LOST_SECONDS`` 后松手回碎步试探，与还没长按时提示消失走同一条路。
+        正常长按时进度圈会盖住钥匙图标，图标分数掉到 0.75–0.79、匹配不到，但外侧选中框一直在；
+        滑出交互范围或转开时，条目和选中框一起消失（或选中框切到其他条目）。所以只在两者都
+        没有时才算消失。消失始于 ``CARD_HOLD_MIN_SECONDS`` 之后的，交回原判据（多半是刷完）；
+        之前的，连续 ``CARD_PROMPT_LOST_SECONDS`` 后松手回碎步试探，与还没长按时提示消失走同一条路。
         同一个门最多 ``CARD_HOLD_LOST_LIMIT`` 次。
 
         Args:
@@ -1795,9 +1834,10 @@ class BagelRouteWalker(BagelOperation):
         if self.card_hold_lost_since - started >= CARD_HOLD_MIN_SECONDS:
             return None
         if now - self.card_hold_lost_since < CARD_PROMPT_LOST_SECONDS:
-            return self.round_wait('长按F刷卡中：刷卡条目和 F 键消失', wait=0.1)
+            return self.round_wait('长按F刷卡中：刷卡提示消失', wait=0.1)
         self.input_worker.release_interact()
         self.card_hold_started = None
+        self.card_hold_title = ''
         self.card_hold_lost_since = None
         self.card_held = False
         self.card_hold_lost_count += 1
@@ -1818,10 +1858,10 @@ class BagelRouteWalker(BagelOperation):
     def _verify_card_swipe(self, now: float) -> OperationRoundResult:
         """松手后确认刷卡结果。
 
-        刷完后计数变成 0、F 键消失；F 键仍与刷卡条目同一行，说明这次长按没刷上
-        （提前松手或长按被打断）。计数 OCR 常读不到，所以这里只看 F 键模板。
-        F 键仍对准时先等提示消失，从松手起满 ``CARD_SWIPE_SETTLE_SECONDS`` 仍对准
-        才判没刷上；没刷上时重按一次，重按后仍没刷上按失败局收尾。
+        刷完后计数变成 0、外侧选中框消失；选中框仍与刷卡条目同一行，说明这次长按没刷上
+        （提前松手或长按被打断）。计数 OCR 常读不到，所以这里看选中框是否仍对准刷卡条目，
+        不依赖交互键模板。选中框仍对准时先等提示消失，从松手起满 ``CARD_SWIPE_SETTLE_SECONDS``
+        仍对准才判没刷上；没刷上时重按一次，重按后仍没刷上按失败局收尾。
 
         Args:
             now: 本轮的单调时钟读数。
@@ -1830,21 +1870,21 @@ class BagelRouteWalker(BagelOperation):
         card = self._card_entry()
         if card is not None:
             card_y, text = card
-            keys = self._interact_key_rows()
-            if any(abs(key_y - card_y) <= CARD_KEY_ROW_TOLERANCE for key_y in keys):
+            center = self._prompts().center
+            if center is not None and abs(center - card_y) <= ICON_ROW_TOLERANCE:
                 if now - released_at < CARD_SWIPE_SETTLE_SECONDS:
-                    return self.round_wait('松手后 F 键仍对准刷卡条目，等提示消失', wait=0.2)
+                    return self.round_wait('松手后刷卡条目仍处于选中状态，等提示消失', wait=0.2)
                 self.card_verify_since = None
                 if self.card_retried:
                     self._reset_point_state()
-                    return self.round_recoverable_fail('刷卡重按后 F 键仍对准刷卡条目，门没刷开')
+                    return self.round_recoverable_fail('刷卡重按后刷卡条目仍处于选中状态，门没刷开')
                 self.card_retried = True
-                log.info('贝果刷卡松手 %.1f 秒后 F 键仍对准刷卡条目，判定没刷上，重按：%s',
+                log.info('贝果刷卡松手 %.1f 秒后刷卡条目仍处于选中状态，判定没刷上，重按：%s',
                          now - released_at, text)
                 return self.round_wait('刷卡没刷上，重按', wait=0.1)
         self.card_verify_since = None
         log.info('贝果刷卡完成：松手 %.1f 秒后%s', now - released_at,
-                 '刷卡提示已消失' if card is None else f'F 键已消失，条目 {card[1]}')
+                 '刷卡提示已消失' if card is None else f'选中框已消失，条目 {card[1]}')
         self.card_swiped = True
         self._reset_point_state()
         return self.round_success('已完成')
@@ -1903,7 +1943,7 @@ class BagelRouteWalker(BagelOperation):
         return self.round_success('刷卡提示消失')
 
     def _card_entry(self) -> tuple[int, str] | None:
-        """长按时外框可能被进度动画盖住，仍可单独读取钥匙图标与计数。"""
+        """未选中或刷完选中框消失时，仍可单独读取钥匙图标与持卡计数。"""
         frame = self._prompts()
         ys = frame.icons('card_key_icon')
         if not ys:
@@ -1928,20 +1968,10 @@ class BagelRouteWalker(BagelOperation):
             return None
         return int(found[-1][0])
 
-    def _interact_key_rows(self) -> list[int]:
-        """提示区左侧所有 F 键的整屏纵坐标。F 键所在行就是按 F 生效的条目。"""
-        area = self.ctx.screen_loader.get_area('贝果-局内', '交互F键')
-        loaded = load_template('interact_key_f')
-        if area is None or loaded is None:
-            return []
-        crop = cv2_utils.crop_image_only(self.last_screenshot, area.pc_rect)
-        if crop is None or crop.size == 0:
-            return []
-        result = cv2_utils.match_template(
-            crop, loaded[0], INTERACT_KEY_THRESHOLD,
-            mask=loaded[1], only_best=False, ignore_inf=True,
-        )
-        return [area.pc_rect.y1 + item.center.y for item in result]
+    @staticmethod
+    def _card_title(text: str) -> str:
+        """去掉条目文字中的持卡计数，留下房间名供长按期间比对。"""
+        return CARD_COUNT_PATTERN.sub('', text).strip()
 
     def _prompts(self) -> PromptFrame:
         """同一轮的拾取、停步和选行共享截图与识别结果。"""
@@ -3432,6 +3462,7 @@ class BagelRouteWalker(BagelOperation):
         self.prompt_lost_since = None
         self.prompt_lost_count = 0
         self.card_hold_started = None
+        self.card_hold_title = ''
         self.card_retried = False
         self.card_held = False
         self.card_pressed = False
@@ -3563,6 +3594,7 @@ class BagelRouteWalker(BagelOperation):
         self.card_hold_lost_since = None
         if self.card_hold_started is not None:
             self.card_hold_started = None
+            self.card_hold_title = ''
             self.card_held = False
         self.mechanical_hold_until = None
         self.mechanical_lost_since = None

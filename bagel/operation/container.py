@@ -15,10 +15,6 @@ if TYPE_CHECKING:
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
 
-INTERACT_KEY_THRESHOLD: float = 0.85
-"""交互 F 键模板的匹配阈值，沿用画面定义里原来的设置。"""
-
-
 class ContainerRecovery:
     """一次容器动作的预算，子操作初始化不能重置。"""
 
