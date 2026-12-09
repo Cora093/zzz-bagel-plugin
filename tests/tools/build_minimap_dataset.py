@@ -18,6 +18,10 @@
   （位移不少于 15px、垂直偏差均方根不超过 0.6px、单调前进）的窗口，标签是位移方向，取窗口中间帧。
 
 输出 ``<输出目录>/<名称>/manifest.json`` 和 ``frames/*.webp``（无损），再打包成同名 zip。
+
+何时更新：新增地图或分层、改识别算法时遇到现评测集没覆盖的误判场景，或实机抽取规则变了需要补样本。
+更新时重新生成，发布为本仓库递增序号的预发布 Release（tag ``dataset-<专题>-<序号>``，不设为 Latest），
+再更新 ``tests/datasets.json`` 的 tag、SHA256、样本数与基线。评估报告用 ``tests/tools/eval_minimap.py``。
 """
 
 from __future__ import annotations
