@@ -6,7 +6,7 @@
 
 - 测试：`PYTHONPATH=<主仓>/src uv run pytest tests/`。pytest 依赖主仓，CI 不跑，提交前在本机跑。
 - 小地图定位与朝向的批量评测集不在仓库里：`python tests/tools/dataset.py download minimap` 下载后，`pytest` 里的评测测试才会运行（未下载时自动跳过）；登记表 `tests/datasets.json`，何时更新与如何发布见 `tests/tools/build_minimap_dataset.py` 的说明。
-- CI 同款检查：`uvx ruff@0.16.2 check .` 和 `python tests/tools/check_repo_rules.py`。后者检查插件布局、相对导入、`const.py` 字面量、成员注解、CHANGELOG 格式和文档链接。
+- CI 同款检查：`uvx ruff@0.16.2 check .` 和 `python tests/tools/check_repo_rules.py`。后者检查相对导入、`DEFAULT_GROUP`、CHANGELOG 格式和文档链接；插件布局与 `plugin.json` 由 CI 里官方 plugin-tools 的 `validate_plugin.py --strict` 检查。
 - 新约定能写成检查的，加进 `tests/tools/check_repo_rules.py` 或 `ruff.toml`，不写进本文件。
 
 ## 需要判断的约定

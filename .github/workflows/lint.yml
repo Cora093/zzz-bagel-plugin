@@ -33,6 +33,6 @@ jobs:
       - name: Ruff
         run: uvx ruff@0.16.2 check .
 
-      # 能机械判定的仓库约定（插件布局、相对导入、const 字面量、CHANGELOG、文档链接等），只用标准库
+      # plugin-tools 与 ruff 管不到的仓库约定（相对导入、DEFAULT_GROUP、CHANGELOG、文档链接），只用标准库
       - name: Repo rules
         run: python tests/tools/check_repo_rules.py

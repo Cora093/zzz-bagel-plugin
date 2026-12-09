@@ -67,7 +67,7 @@ def _module_name(path: Path) -> str:
 
 
 def test_blackwater_layer_floors() -> None:
-    """黑水基地的底图分层声明楼层，其余地图不声明。插件布局与导入规则见 ``test_repo_rules.py``。"""
+    """黑水基地的底图分层声明楼层，其余地图不声明。导入规则见 ``test_repo_rules.py``。"""
     data = json.loads((PLUGIN_DIR / 'assets' / 'game_data' / 'map_locator' / 'layers.json').read_text(encoding='utf-8'))
     floors = {'Layer01': '能源层', 'Layer02': '实验层', 'Layer03': '阿塔庄园'}
     for layer in data['layers']:
