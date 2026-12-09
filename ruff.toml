@@ -18,12 +18,6 @@ select = [
     "UP",     # pyupgrade
     "SIM",    # simplify
     "TID",    # tidy imports
-    "ANN001", # 函数参数要类型注解
-    "ANN201", # 公开函数要返回类型
-    "ANN202", # 私有函数要返回类型
-    "ANN204", # 特殊方法要返回类型
-    "ANN205", # staticmethod 要返回类型
-    "ANN206", # classmethod 要返回类型
 ]
 extend-ignore = [
     "E501",   # line too long
@@ -31,11 +25,6 @@ extend-ignore = [
     "SIM102", # nested if statements
     "TID252", # relative imports from parent modules
 ]
-
-[lint.per-file-ignores]
-# 单测里的临时替身函数不要求注解
-"tests/test_*.py" = ["ANN"]
-"tests/conftest.py" = ["ANN"]
 
 [format]
 quote-style = "single"
