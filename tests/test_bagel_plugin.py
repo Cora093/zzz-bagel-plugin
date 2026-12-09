@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import importlib
 import json
-import re
 import sys
 import zipfile
 from collections.abc import Iterator
@@ -30,7 +29,6 @@ from PIL import Image
 REPO_DIR = Path(__file__).resolve().parents[1]
 PLUGIN_DIR = REPO_DIR / 'bagel'
 MODULE_FILES = sorted(PLUGIN_DIR.rglob('*.py'))
-ROOT_FILES = sorted(PLUGIN_DIR.glob('*.py'))
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -68,28 +66,8 @@ def _module_name(path: Path) -> str:
     return '.'.join(parts)
 
 
-def test_plugin_layout_imports_and_floors() -> None:
-    """校验插件根布局、禁止旧路径与绝对导入、以及黑水底图楼层声明。"""
-    names = [path.name for path in ROOT_FILES]
-    assert 'factory.py' in names and 'const.py' in names and '__init__.py' in names
-    assert [n for n in names if n.endswith('_factory.py') or n.endswith('_const.py')] == []
-
-    legacy = (
-        'zzz_od.application.bagel',
-        'zzz_od.gui.view.bagel',
-        'zzz_od.gui.app_setting.bagel_setting',
-        'zzz_od.game_data.map_locator',
-    )
-    offenders: list[str] = []
-    for path in MODULE_FILES:
-        text = path.read_text(encoding='utf-8')
-        for pattern in legacy:
-            if pattern in text:
-                offenders.append(f'{path.name}: {pattern}')
-        if re.search(r'^from bagel\.', text, re.MULTILINE):
-            offenders.append(f'{path.name}: 绝对导入 bagel.*')
-    assert offenders == []
-
+def test_blackwater_layer_floors() -> None:
+    """黑水基地的底图分层声明楼层，其余地图不声明。导入规则见 ``test_repo_rules.py``。"""
     data = json.loads((PLUGIN_DIR / 'assets' / 'game_data' / 'map_locator' / 'layers.json').read_text(encoding='utf-8'))
     floors = {'Layer01': '能源层', 'Layer02': '实验层', 'Layer03': '阿塔庄园'}
     for layer in data['layers']:
