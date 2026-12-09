@@ -186,6 +186,8 @@ class BagelApp(ZApplication):
         """本次应用的启动时刻（epoch 秒），运行时长从这里算起，不含暂停扣减。"""
         self._time_limit_plan: time_limit.TimeLimitPlan | None = None
         """本次的结束计划，启动校验通过时算一次；未启用时间结束条件为 None。"""
+        self._time_limit_stop_note: str | None = None
+        """本次因时间结束条件停止时，摘要里写明是哪一种到点；其他结束为 None。"""
 
     def execute(self) -> OperationResult:
         """正式应用返回前完成本次运行的事件收尾。"""
@@ -369,7 +371,8 @@ class BagelApp(ZApplication):
         由框架在应用结束时和结束通知一起发出，否则立即发。正常结束、异常停止和人工停止都可能
         发生在任一节点，所以在 ``after_operation_done`` 里统一发送。
 
-        人工停止也发：按下停止键后人通常已经离开，收益是这次任务的实际成果。
+        首行写结束条件：时间条件停止时写明是指定时刻到点还是运行时长已满，光看「成功 N 局」
+        分不清这两种到点。人工停止也发：按下停止键后人通常已经离开，收益是这次任务的实际成果。
         """
         if not self.ctx.notify_config.enable_notify or not self.ctx.run_context.is_app_need_notify(self.app_id):
             return
@@ -379,9 +382,12 @@ class BagelApp(ZApplication):
         )
         if plan == notify.SUMMARY_OFF:
             return
-        # 失败原因常带「；」后的细节，推送只取第一段。
+        # 失败原因常带「；」后的细节，推送只取第一段；正常结束写结束条件。
         stop_reason = None if result.success else str(result.status).split('；')[0]
-        summary = self._stats.summary(stop_reason)
+        end_reason = None
+        if result.success:
+            end_reason = self._time_limit_stop_note or str(result.status or '') or None
+        summary = self._stats.summary(stop_reason, end_reason)
         if summary is None:
             return
         title = f'{gt("任务")}「{gt(const.APP_NAME)}」{gt("收益统计")}'
@@ -444,6 +450,7 @@ class BagelApp(ZApplication):
         self._warehouse_capacity = None
         self._run_started_at = time.time()
         self._time_limit_plan = None
+        self._time_limit_stop_note = None
         self._route_recorder.prune()
         screenshot.prune_screenshots(self.ctx)
 
@@ -1274,6 +1281,9 @@ class BagelApp(ZApplication):
         """
         previous = self._previous_round_result
         reason = str(previous.data) if previous is not None and previous.data else self.STATUS_TIME_LIMIT
+        plan = self._time_limit_plan
+        if plan is not None:
+            self._time_limit_stop_note = plan.stop_text
         log.info(
             '贝果结束条件满足：%s。任务正常结束：入场 %s 次，成功 %s 局，失败 %s 局。',
             reason, self.attempts, self.success_rounds, self.defeat_rounds,

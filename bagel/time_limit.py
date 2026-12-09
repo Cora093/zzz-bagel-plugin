@@ -126,6 +126,13 @@ class TimeLimitPlan:
         """预计运行总时长（截止时刻 - 启动时刻）。"""
         return (self.deadline - self.start).total_seconds()
 
+    @property
+    def stop_text(self) -> str:
+        """推送摘要里的结束条件：写明是哪一种到点，只写时刻或时长分不清。"""
+        if self.mode == STOP_MODE_CLOCK:
+            return f'指定时刻 {self.deadline:%H:%M} 到点'
+        return f'运行时长 {format_span(self.planned_seconds)}已满'
+
     def remaining_seconds(self, now: datetime) -> float:
         """离到点还有多少秒；已过点为负数。"""
         return self.deadline_seconds - now.timestamp()
