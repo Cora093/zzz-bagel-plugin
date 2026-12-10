@@ -103,6 +103,7 @@ git restore --source=v1.0.0 -- docs/materials/item_badges/warehouse_anticorrosio
 | [blueprint.png](../../../bagel/assets/game_data/bagel/item_badges/blueprint.png) | `warehouse_anticorrosion.webp` | `[1488,360,1512,386)` |
 | [valuable_reward.png](../../../bagel/assets/game_data/bagel/item_badges/valuable_reward.png) | `search_result_valuable_reward.webp` | `[1697,272,1721,298)` |
 | [backpack.png](../../../bagel/assets/game_data/bagel/item_badges/backpack.png) | `warehouse_backpack.webp` | `[1280,605,1304,631)` |
+| [event.png](../../../bagel/assets/game_data/bagel/item_badges/event.png) | 局内电子保险箱未选中格（1920×1080 原生 PNG，竞拍金卡） | `[1305,188,1329,212)` |
 
 重建步骤：
 

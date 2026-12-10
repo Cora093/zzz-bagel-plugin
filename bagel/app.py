@@ -865,6 +865,7 @@ class BagelApp(ZApplication):
                 difficulty=self.config.run_difficulty,
                 keycard_reserve=self.config.keycard_reserve if self.config.is_keycard else 0,
                 keycard_stocks=self._card_stocks if self.config.is_keycard else None,
+                auction_card_priority=self.config.auction_card_priority,
             )
         except ValueError as error:
             return self.round_fail(f'路线执行器初始化失败：{error}')
@@ -991,6 +992,7 @@ class BagelApp(ZApplication):
             # 路线已结束，退出前兜底整理不再套用低优先级物品，按优先级填满安全箱空位。
             organizer = BagelOrganizeBackpack(
                 self.ctx, blueprint_priority=self.config.blueprint_priority, ledger=self._round_ledger,
+                auction_card_priority=self.config.auction_card_priority,
             )
             organized = organizer.execute()
             if not organized.success:

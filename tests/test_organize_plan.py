@@ -1,6 +1,8 @@
 """整理背包一次算出计划：每个安全箱格最多拖一次，件数读错也不来回换（#120）。"""
 
+import json
 from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,14 +10,25 @@ import numpy as np
 import pytest
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
+from one_dragon.utils import cv2_utils
 
+from bagel.defs import (
+    AUCTION_CARD_OFF,
+    AUCTION_CARD_PURPLE_MATERIAL,
+    AUCTION_CARD_SKIP,
+    DEFAULT_LOW_PRIORITY_ITEMS,
+)
 from bagel.operation import organize_backpack
 from bagel.operation.organize_backpack import BagelOrganizeBackpack
 from bagel.vision.item_vision import (
     ACTION_FILL,
     ACTION_SWAP,
+    ITEM_TYPE_EVENT,
     ITEM_TYPE_MATERIAL,
     BagelSlotMark,
+    choose_store_action,
+    identify_type,
+    is_auction_gold_card,
     is_low_priority,
     plan_store_moves,
 )
@@ -139,3 +152,113 @@ def test_quantity_swap_recheck_single_and_two_digit(monkeypatch: pytest.MonkeyPa
         else:
             assert final.is_success and final.status == op.STATUS_DONE, label
             op.ctx.controller.drag_to.assert_not_called()
+
+
+def test_auction_gold_card_priority_modes() -> None:
+    """竞拍金卡三档模式：关闭保持原优先级、不拾取仅填余空且不换出箱内物、同紫材料跟紫材料排序与低优先级。"""
+    card = slot(0, 'S', item_type=ITEM_TYPE_EVENT)
+    a_event = slot(9, 'A', item_type=ITEM_TYPE_EVENT)
+    a_val = slot(1, 'A', item_type='贵重物品')
+    c_equip = slot(2, 'C', item_type='装备')
+    s_mat = slot(3, 'S', item_type=ITEM_TYPE_MATERIAL)
+    a_mat = slot(4, 'A', item_type=ITEM_TYPE_MATERIAL)
+    b_mat = slot(5, 'B', item_type=ITEM_TYPE_MATERIAL)
+    c_mat = slot(6, 'C', item_type=ITEM_TYPE_MATERIAL)
+    u_mat = slot(7, '?', item_type=ITEM_TYPE_MATERIAL)
+
+    assert is_auction_gold_card(card)
+    assert not is_auction_gold_card(a_event)
+    assert not is_auction_gold_card(s_mat)
+
+    # 关闭：保持原本 S 非材料优先级
+    assert card.priority(True, AUCTION_CARD_OFF) == (1, 4, 0)
+    assert card.priority(True, AUCTION_CARD_OFF) > a_val.priority(True, AUCTION_CARD_OFF)
+    assert not is_low_priority(card, DEFAULT_LOW_PRIORITY_ITEMS, AUCTION_CARD_OFF)
+    choice = choose_store_action([card], [a_val], [], True, auction_card_priority=AUCTION_CARD_OFF)
+    assert choice is not None and choice.kind == ACTION_SWAP
+
+    # 不拾取：中途一律跳过；最终排序最低，先填其它物品，仅余空位时放入，绝不对换，且任意普通物可换出
+    assert is_low_priority(card, {}, AUCTION_CARD_SKIP)
+    assert card.priority(True, AUCTION_CARD_SKIP) < u_mat.priority(True, AUCTION_CARD_SKIP)
+    choice = choose_store_action([card, c_mat], [], [0], True, auction_card_priority=AUCTION_CARD_SKIP)
+    assert choice is not None and choice.kind == ACTION_FILL and choice.source_index == c_mat.index
+    choice = choose_store_action([card], [c_mat], [1], True, auction_card_priority=AUCTION_CARD_SKIP)
+    assert choice is not None and choice.kind == ACTION_FILL and choice.source_index == card.index
+    assert choose_store_action([card], [c_mat], [], True, auction_card_priority=AUCTION_CARD_SKIP) is None
+    choice = choose_store_action([c_mat], [card], [], True, auction_card_priority=AUCTION_CARD_SKIP)
+    assert choice is not None and choice.kind == ACTION_SWAP and choice.source_index == c_mat.index
+
+    steps_one_empty = plan_store_moves(
+        [slot(0, 'S', item_type=ITEM_TYPE_EVENT), slot(1, 'C')],
+        [slot(0, 'B', in_safe=True)],
+        [1],
+        True,
+        lambda _m: 1,
+        AUCTION_CARD_SKIP,
+    )
+    assert [(s.kind, s.source_index, s.dest_index) for s in steps_one_empty] == [(ACTION_FILL, 1, 1)]
+    steps_two_empty = plan_store_moves(
+        [slot(0, 'S', item_type=ITEM_TYPE_EVENT), slot(1, 'C')],
+        [slot(0, 'B', in_safe=True)],
+        [1, 2],
+        True,
+        lambda _m: 1,
+        AUCTION_CARD_SKIP,
+    )
+    assert [(s.kind, s.source_index, s.dest_index) for s in steps_two_empty] == [
+        (ACTION_FILL, 1, 1),
+        (ACTION_FILL, 0, 2),
+    ]
+    steps_evict = plan_store_moves(
+        [slot(0, 'C')],
+        [slot(0, 'S', in_safe=True, item_type=ITEM_TYPE_EVENT)],
+        [],
+        True,
+        lambda _m: 1,
+        AUCTION_CARD_SKIP,
+    )
+    assert [(s.kind, s.source_index, s.dest_index) for s in steps_evict] == [(ACTION_SWAP, 0, 0)]
+
+    # 与紫色材料相同优先级：排序等同 A 材料，中途低优先级跟随「材料」的 A 品质
+    assert card.priority(True, AUCTION_CARD_PURPLE_MATERIAL) == a_mat.priority(True, AUCTION_CARD_PURPLE_MATERIAL)
+    assert card.priority(True, AUCTION_CARD_PURPLE_MATERIAL) > b_mat.priority(True, AUCTION_CARD_PURPLE_MATERIAL)
+    assert card.priority(True, AUCTION_CARD_PURPLE_MATERIAL) < s_mat.priority(True, AUCTION_CARD_PURPLE_MATERIAL)
+    assert card.priority(True, AUCTION_CARD_PURPLE_MATERIAL) < c_equip.priority(True, AUCTION_CARD_PURPLE_MATERIAL)
+    assert is_low_priority(card, DEFAULT_LOW_PRIORITY_ITEMS, AUCTION_CARD_PURPLE_MATERIAL)
+    assert not is_low_priority(card, {ITEM_TYPE_MATERIAL: ('C', 'B')}, AUCTION_CARD_PURPLE_MATERIAL)
+
+    choice = choose_store_action([card], [b_mat], [], True, auction_card_priority=AUCTION_CARD_PURPLE_MATERIAL)
+    assert choice is not None and choice.kind == ACTION_SWAP
+    assert choose_store_action([card], [a_mat], [], True, auction_card_priority=AUCTION_CARD_PURPLE_MATERIAL) is None
+    assert (
+        choose_store_action(
+            [a_mat], [card], [], True, quantity=lambda _m: 5, auction_card_priority=AUCTION_CARD_PURPLE_MATERIAL,
+        )
+        is None
+    )
+    choice = choose_store_action([c_equip], [card], [], True, auction_card_priority=AUCTION_CARD_PURPLE_MATERIAL)
+    assert choice is not None and choice.kind == ACTION_SWAP
+
+    # 安全箱里同时有竞拍金卡和 A 材料时，件数更多的 A 材料仍能换掉箱内件数更少的 A 材料
+    counts = {(_BACKPACK_Y, 0): 5, (_SAFE_Y, 1): 2}
+    steps_tie = plan_store_moves(
+        [slot(0, 'A')],
+        [slot(0, 'S', in_safe=True, item_type=ITEM_TYPE_EVENT), slot(1, 'A', in_safe=True)],
+        [],
+        True,
+        lambda m: counts.get((m.center.y, m.index)),
+        AUCTION_CARD_PURPLE_MATERIAL,
+    )
+    assert [(s.kind, s.source_index, s.dest_index) for s in steps_tie] == [(ACTION_SWAP, 0, 1)]
+
+
+def test_event_badge_template_has_no_false_positives() -> None:
+    """新增的活动物品角标模板能识别自身，且不会把归档品质样本中的任何常规物品误判为活动物品。"""
+    repo = Path(__file__).resolve().parents[1]
+    qs_dir = repo / 'docs' / 'materials' / 'item_badges'
+    qs_img = cv2_utils.read_image(str(qs_dir / 'quality_samples.webp'))
+    assert qs_img is not None
+    meta = json.loads((qs_dir / 'quality_samples.json').read_text(encoding='utf-8'))
+    for item in meta['samples']:
+        x1, y1, x2, y2 = item['atlas_rect']
+        assert identify_type(qs_img[y1:y2, x1:x2], Point(65, 70)) != ITEM_TYPE_EVENT, item

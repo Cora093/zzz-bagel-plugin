@@ -10,7 +10,7 @@ from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.utils.log_utils import log
 
-from ..defs import LOW_YIELD_FIRST_ITEM_WAIT_SECONDS
+from ..defs import AUCTION_CARD_OFF, LOW_YIELD_FIRST_ITEM_WAIT_SECONDS
 from ..stats import (
     QUALITY_RED,
     BagelSafeLedger,
@@ -113,6 +113,7 @@ class BagelStoreSafe(BagelOperation):
         low_priority: Mapping[str, Collection[str]] | None = None,
         low_yield_max: int | None = None,
         low_yield_first_item: tuple[int, str, str] | None = None,
+        auction_card_priority: str = AUCTION_CARD_OFF,
     ) -> None:
         """按传入的优先级收集当前容器，不关闭面板，也不补做交互。
 
@@ -120,16 +121,19 @@ class BagelStoreSafe(BagelOperation):
             ctx: 运行上下文。
             blueprint_priority: 蓝图是否优先入箱。
             ledger: 本局安全箱物品账本；给定时顺带记录带出的物品，只用于统计日志。
-            low_priority: 低优先级物品（类型 -> 选中的品质），名单内的物品留在结果区。
+            low_priority: 低优先级物品（类型 -> 选中的品质），名单内的物品留在结果区；
+                None 表示本容器不启用低优先级跳过（如最后一个容器）。
             low_yield_max: 出货格数上限；给定时，第一次拖拽前数出的出货格数不超过它，
                 就返回「低出货跳过」，不搬运。None 表示不按格数跳过。
             low_yield_first_item: 额外跳过规则 ``(出货格数, 第 1 格品质, 第 1 格类型)``；
                 出货恰好等于该格数，且第 1 格经两帧确认为该品质该类型时，同样返回
                 「低出货跳过」。第 1 格限时内确认不了就放弃这条规则，照常搜查。
+            auction_card_priority: 竞拍金卡优先级调整方案。
         """
         super().__init__(ctx, op_name='贝果-装入安全箱', timeout_seconds=self.TOTAL_TIMEOUT_SECONDS)
         self.blueprint_priority: bool = blueprint_priority
-        self.low_priority: Mapping[str, Collection[str]] = low_priority or {}
+        self.low_priority: Mapping[str, Collection[str]] | None = low_priority
+        self.auction_card_priority: str = auction_card_priority
         self.low_yield_max: int | None = low_yield_max
         """还没决定是否按格数跳过时为上限；数清格数或已经拖过一件后为 None。"""
         self.low_yield_first_item: tuple[int, str, str] | None = low_yield_first_item
@@ -398,7 +402,9 @@ class BagelStoreSafe(BagelOperation):
                 self._search_progress.mark_handled(
                     mark.index, '金币跳过', self.operation_usage_time,
                 )
-            elif is_low_priority(mark, self.low_priority):
+            elif self.low_priority is not None and is_low_priority(
+                mark, self.low_priority, self.auction_card_priority,
+            ):
                 self._search_progress.mark_handled(
                     mark.index, '低优先级跳过', self.operation_usage_time,
                 )
@@ -460,6 +466,7 @@ class BagelStoreSafe(BagelOperation):
             self.blueprint_priority,
             stack_target=lambda mark: find_stack_target(screen, mark, safes, self._stack_blocked),
             quantity=lambda mark: read_quantity(self.ctx, screen, mark.center),
+            auction_card_priority=self.auction_card_priority,
         )
         if choice is None:
             self._safe_unknown_rounds = 0
