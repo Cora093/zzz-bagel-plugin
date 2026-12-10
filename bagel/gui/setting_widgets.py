@@ -1,4 +1,4 @@
-"""贝果设置页的计数输入、方案切换、品质阶梯、范围标签、房间勾选列表，以及选择卡、折叠头、胶囊和提示条。"""
+"""贝果设置页的计数输入、方案切换、品质阶梯、范围标签、房间勾选列表，以及选择卡、入口卡、胶囊和提示条。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QMouseEvent,
     QPainter,
     QPaintEvent,
     QPen,
@@ -579,24 +580,21 @@ class ModeChoiceCard(CardWidget):
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75), 8, 8)
 
 
-class CollapseHeader(CardWidget):
-    """可折叠分组的开关行：图标、标题、一行摘要、状态胶囊和箭头。"""
-
-    toggled = Signal(bool)
-    """用户点击后发出，参数为展开后的状态。"""
+class NavigationEntryCard(CardWidget):
+    """二级页面入口行：图标、标题、一行摘要、可选操作控件、状态胶囊和右箭头。"""
 
     def __init__(self, icon: FluentIconBase, title: str, parent: QWidget) -> None:
         super().__init__(parent)
-        self._expanded: bool = False
-        self.setFixedHeight(54)
+        self.setFixedHeight(56)
         self.setBorderRadius(6)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(title)
         icon_widget = IconWidget(icon, self)
         icon_widget.setFixedSize(16, 16)
         self.summary: ElidedCaption = ElidedCaption(self)
         self.pill: StatePill = StatePill(self)
-        self._chevron: IconWidget = IconWidget(FluentIcon.CHEVRON_RIGHT_MED, self)
-        self._chevron.setFixedSize(12, 12)
+        chevron = IconWidget(FluentIcon.CHEVRON_RIGHT_MED, self)
+        chevron.setFixedSize(12, 12)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 0, 18, 0)
         layout.setSpacing(12)
@@ -604,25 +602,29 @@ class CollapseHeader(CardWidget):
         layout.addWidget(BodyLabel(title, self))
         layout.addWidget(self.summary, 1)
         layout.addWidget(self.pill)
-        layout.addWidget(self._chevron)
-        self.clicked.connect(self._on_clicked)
+        layout.addWidget(chevron)
 
     def add_action(self, widget: QWidget) -> None:
-        """在状态胶囊左侧放一个操作控件；点控件本身不会折叠或展开。"""
+        """在状态胶囊左侧放一个操作控件；点控件本身不会触发进入二级页面。"""
         layout = self.layout()
         layout.insertWidget(layout.indexOf(self.pill), widget)
 
-    def is_expanded(self) -> bool:
-        return self._expanded
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        """只响应左键按下。"""
+        if event.button() != Qt.MouseButton.LeftButton:
+            event.ignore()
+            return
+        super().mousePressEvent(event)
 
-    def set_expanded(self, expanded: bool) -> None:
-        """切换箭头方向，不发出信号。"""
-        self._expanded = expanded
-        self._chevron.setIcon(FluentIcon.CHEVRON_DOWN_MED if expanded else FluentIcon.CHEVRON_RIGHT_MED)
-
-    def _on_clicked(self) -> None:
-        self.set_expanded(not self._expanded)
-        self.toggled.emit(self._expanded)
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        """只在卡片内松开左键时触发进入，避免右键或拖出误触。"""
+        if event.button() != Qt.MouseButton.LeftButton:
+            event.ignore()
+            return
+        if self.rect().contains(event.position().toPoint()):
+            super().mouseReleaseEvent(event)
+        else:
+            super(CardWidget, self).mouseReleaseEvent(event)
 
 
 class RoomCheckList(QWidget):
