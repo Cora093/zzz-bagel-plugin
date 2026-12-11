@@ -126,7 +126,7 @@ spawn_points:
     initial_route: 仓储区左下角-默认
     difficulties: [高危]
   - id: suburb_rally_south
-    name: 城郊南部裂隙
+    name: 绮梦沙滩
     layer: 城郊幻境/05_1_1
     x: 644
     y: 835
