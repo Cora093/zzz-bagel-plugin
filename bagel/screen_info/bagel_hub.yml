@@ -60,3 +60,11 @@ area_list:
   - 510
   text: 商店
   lcs_percent: 0.7
+- area_name: 解算中心
+  pc_rect:
+  - 1665
+  - 430
+  - 1860
+  - 525
+  text: 解算中心
+  lcs_percent: 0.7

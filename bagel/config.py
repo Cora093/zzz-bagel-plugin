@@ -12,6 +12,8 @@ from .defs import (
     CLEAN_MODE_DEFAULT,
     CLEAN_QUALITIES,
     CLEAN_TYPES,
+    CRAFT_DISK_INTERVAL_DEFAULT,
+    CRAFT_DISK_INTERVAL_MAX,
     DEFAULT_CLEAN_FILTER_GROUPS,
     DEFAULT_DIFFICULTY,
     DEFAULT_LOW_PRIORITY_ITEMS,
@@ -46,6 +48,7 @@ STRATEGY_DEFAULTS: dict[str, object] = {
     'auto_clean_warehouse': True,
     'sell_interval': 5,
     'clean_mode': CLEAN_MODE_DEFAULT,
+    'craft_disk_interval': CRAFT_DISK_INTERVAL_DEFAULT,
 }
 """折叠在设置页策略分组里的设置的默认值；键同时是配置键和 ``BagelConfig`` 的属性名。
 
@@ -345,6 +348,18 @@ class BagelConfig(ApplicationConfig):
         self.update('sell_interval', value)
 
     @property
+    def craft_disk_interval(self) -> int:
+        """绑定自动出售：每完成多少次批量出售后前往解算中心一键合成高速迷宫存盘；0 为不执行，最高 4。"""
+        return self.get('craft_disk_interval', STRATEGY_DEFAULTS['craft_disk_interval'])
+
+    @craft_disk_interval.setter
+    def craft_disk_interval(self, value: int) -> None:
+        """保存自动合成高速迷宫存盘的出售间隔，0 为不执行，最高 4。"""
+        if type(value) is not int or not 0 <= value <= CRAFT_DISK_INTERVAL_MAX:
+            raise ValueError(f'craft_disk_interval 必须是 0 至 {CRAFT_DISK_INTERVAL_MAX} 的整数')
+        self.update('craft_disk_interval', value)
+
+    @property
     def clean_mode(self) -> str:
         """default 用两步默认方案；custom 按 clean_steps 顺序多次出售。"""
         return self._text_mode('clean_mode', str(STRATEGY_DEFAULTS['clean_mode']))
@@ -462,6 +477,9 @@ class BagelConfig(ApplicationConfig):
         interval = self.sell_interval
         if type(interval) is not int or not 1 <= interval <= 999:
             raise ValueError('sell_interval 必须是 1 至 999 的整数')
+        craft_interval = self.craft_disk_interval
+        if type(craft_interval) is not int or not 0 <= craft_interval <= CRAFT_DISK_INTERVAL_MAX:
+            raise ValueError(f'craft_disk_interval 必须是 0 至 {CRAFT_DISK_INTERVAL_MAX} 的整数')
         value = self.max_success_rounds
         if type(value) is not int or not 0 <= value <= 1000:
             raise ValueError('max_success_rounds 必须是 0 至 1000 的整数')

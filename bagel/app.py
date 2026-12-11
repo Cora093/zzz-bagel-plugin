@@ -14,6 +14,7 @@ from . import const, notify, screenshot, stats, usage
 from .defs import KEYCARD_TOPUP
 from .operation.buy_keycard import BagelBuyKeycard, plan_keycard_orders
 from .operation.check_keycard import BagelCheckKeycard, KeycardStock
+from .operation.craft_disk import BagelCraftDisk
 from .operation.deposit import BagelDeposit
 from .operation.enter import BagelEnter
 from .operation.exit import BagelExit
@@ -104,6 +105,8 @@ class BagelApp(ZApplication):
         self.attempts: int = 0
         self.success_rounds: int = 0
         self.rounds_since_sell: int = 0
+        self.sales_since_craft: int = 0
+        self._craft_pending: bool = False
         self.defeat_rounds: int = 0
         self.consecutive_failures: int = 0
         """连续失败局数，不分路线和出生点；任一局成功后清零。"""
@@ -406,6 +409,8 @@ class BagelApp(ZApplication):
         self.attempts = 0
         self.success_rounds = 0
         self.rounds_since_sell = 0
+        self.sales_since_craft = 0
+        self._craft_pending = False
         self.defeat_rounds = 0
         self.consecutive_failures = 0
         self.failure_retry_pending = False
@@ -798,7 +803,11 @@ class BagelApp(ZApplication):
         if not result.success:
             log.error('贝果自动购买门禁卡失败：%s (%s)', result.status, result.data)
             return self.round_fail(f'自动购买门禁卡失败：{result.status}')
-        log.info('贝果自动购买门禁卡成功，继续入场')
+        log.info('贝果自动购买门禁卡成功')
+        craft_failure = self._run_pending_craft(failed_round=self.failure_retry_pending)
+        if craft_failure is not None:
+            return craft_failure
+        log.info('贝果自动购买门禁卡流程完成，继续入场')
         return self.round_success('购买房卡成功')
 
     @node_from(from_name='零携带入场')
@@ -841,6 +850,10 @@ class BagelApp(ZApplication):
         """返回主页面后开下一局；大世界落点由入场操作重建入口。"""
         result = BagelReturn(self.ctx).execute()
         self._close_round()
+        if result.success:
+            craft_failure = self._run_pending_craft(failed_round=self.failure_retry_pending)
+            if craft_failure is not None:
+                return craft_failure
         return (
             self._finish_failed_round(result, '返回入口') if self.failure_retry_pending
             else self.round_by_op_result(result)
@@ -969,6 +982,12 @@ class BagelApp(ZApplication):
         ok, decision = self._card_decision()
         if not ok:
             return self.round_fail(decision)
+        if decision != self.STATUS_BUY_CARDS:
+            craft_failure = self._run_pending_craft(
+                prefix=f'{self.STATUS_KEYCARD_MISSING}（{detail}），已退出并把安全箱入仓',
+            )
+            if craft_failure is not None:
+                return craft_failure
         return self.round_success(decision)
 
     @node_from(from_name='执行局内流程', status=BagelRouteWalker.STATUS_DONE)
@@ -1048,11 +1067,69 @@ class BagelApp(ZApplication):
                 if result.data.get('sale_completed'):
                     self.rounds_since_sell = 0
                     self._stats.record_sale(result.data.get('sale_coins'))
+                    craft_interval = self._craft_disk_interval()
+                    if self.config.auto_clean_warehouse and craft_interval > 0:
+                        self.sales_since_craft += 1
+                        if self.sales_since_craft >= craft_interval:
+                            self._craft_pending = True
+                        log.info(
+                            '贝果自动合成高速存盘：出售计数 %s/%s%s',
+                            self.sales_since_craft,
+                            craft_interval,
+                            '，返回入口后执行' if self._craft_pending else '',
+                        )
                 elif result.status == BagelDeposit.STATUS_DONE:
                     self.rounds_since_sell += 1
             elif result.status == BagelDeposit.STATUS_DONE:
                 self.rounds_since_sell += 1
         return result
+
+    def _craft_disk_interval(self) -> int:
+        """读取自动合成高速迷宫存盘的出售间隔；未配置时按 0（不执行）处理。"""
+        value = getattr(self.config, 'craft_disk_interval', 0)
+        return value if type(value) is int and value > 0 else 0
+
+    def _maybe_craft_disk(self) -> OperationResult | None:
+        """达到自动合成出售间隔后，从入口前往解算中心一键合成高速迷宫存盘并返回主页面。"""
+        if not self._craft_pending:
+            return None
+        craft_interval = self._craft_disk_interval()
+        if not self.config.auto_clean_warehouse or craft_interval <= 0:
+            self._craft_pending = False
+            return None
+        log.info(
+            '贝果自动合成高速存盘：已完成 %s/%s 次出售，前往解算中心一键合成',
+            self.sales_since_craft, craft_interval,
+        )
+        self._craft_pending = False
+        self.sales_since_craft = 0
+        op = BagelCraftDisk(self.ctx)
+        result = op.execute()
+        if op.last_screenshot is not None:
+            self.last_screenshot = op.last_screenshot
+            self.last_screenshot_time = op.last_screenshot_time
+        if not result.success:
+            log.error('贝果自动合成高速存盘失败：%s (%s)', result.status, result.data)
+        else:
+            self.last_return_status = '已返回贝果入口'
+            log.info('贝果自动合成高速存盘完成：%s', result.status)
+        return result
+
+    def _run_pending_craft(
+        self, prefix: str | None = None, *, failed_round: bool = False,
+    ) -> OperationRoundResult | None:
+        """执行待触发的自动合成；未触发或成功时返回 None，失败时返回对应的失败节点结果。"""
+        craft_result = self._maybe_craft_disk()
+        if craft_result is None or craft_result.success:
+            return None
+        if craft_result.status == '人工结束':
+            return self.round_fail('人工结束')
+        if failed_round:
+            return self._finish_failed_round(craft_result, '自动合成高速迷宫存盘')
+        reason = f'自动合成高速迷宫存盘失败：{craft_result.status}'
+        if prefix:
+            reason = f'{prefix}；{reason}'
+        return self.round_fail(reason, data=craft_result.data)
 
     @node_from(from_name='结算仓库')
     @operation_node(name='成功局返回入口', screenshot_before_round=False)
@@ -1066,8 +1143,11 @@ class BagelApp(ZApplication):
     @node_from(from_name='成功局返回入口')
     @operation_node(name='判断成功局数', screenshot_before_round=False)
     def decide_success_rounds(self) -> OperationRoundResult:
-        """只有正常走完并通过结算核验的局数计入上限。"""
+        """只有正常走完并通过结算核验的局数计入上限；需要买卡时先买卡再执行自动合成。"""
         if self.config.max_success_rounds > 0 and self.success_rounds >= self.config.max_success_rounds:
+            craft_failure = self._run_pending_craft()
+            if craft_failure is not None:
+                return craft_failure
             location = {'已返回贝果入口': '贝果入口', '已返回大世界': '大世界'}.get(self.last_return_status)
             if location is not None:
                 log.info('已达到成功局数上限：成功 %s 局，已结算并返回%s，任务结束。', self.success_rounds, location)
@@ -1077,6 +1157,10 @@ class BagelApp(ZApplication):
         ok, decision = self._card_decision()
         if not ok:
             return self.round_fail(decision)
+        if decision != self.STATUS_BUY_CARDS:
+            craft_failure = self._run_pending_craft()
+            if craft_failure is not None:
+                return craft_failure
         if decision == self.STATUS_CARDS_OUT:
             log.info('贝果开房卡：%s，任务结束。已成功 %s 局。', self.STATUS_CARDS_OUT, self.success_rounds)
         return self.round_success(decision)
