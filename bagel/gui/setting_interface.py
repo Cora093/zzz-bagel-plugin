@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from html import escape
 from typing import TYPE_CHECKING
 
@@ -13,7 +14,7 @@ from one_dragon_qt.widgets.setting_card.expand_setting_card_group import (
 )
 from one_dragon_qt.widgets.setting_card.setting_card_base import SettingCardBase
 from one_dragon_qt.widgets.vertical_scroll_interface import VerticalScrollInterface
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QKeyEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -41,7 +42,7 @@ from qfluentwidgets import (
     TransparentPushButton,
 )
 
-from .. import usage
+from .. import time_limit, usage
 from ..config import (
     STRATEGY_DEFAULTS,
     BagelCleanStep,
@@ -57,6 +58,7 @@ from ..defs import (
     CLEAN_TYPES,
     DEFAULT_CLEAN_STEPS,
     DEFAULT_LOW_PRIORITY_ITEMS,
+    DEFAULT_MAX_RUN_HOURS,
     DIFFICULTY_HARD,
     DIFFICULTY_HAZARD,
     DIFFICULTY_NORMAL,
@@ -68,11 +70,16 @@ from ..defs import (
     LOW_PRIORITY_BLUEPRINT,
     LOW_PRIORITY_TYPES,
     MAP_JANUS,
+    MAX_RUN_HOURS,
+    MIN_RUN_HOURS,
     MODE_DEFAULT_MAPS,
     MODE_DIFFICULTIES,
     MODE_KEYCARD,
     MODE_RUN,
     PLUGIN_DIR,
+    STOP_MODE_CLOCK,
+    STOP_MODE_DURATION,
+    STOP_MODE_OFF,
 )
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
 from .setting_widgets import (
@@ -81,6 +88,8 @@ from .setting_widgets import (
     ChoiceSegment,
     CollapseHeader,
     CountSpinBox,
+    HoursSpinBox,
+    MinuteSpinBox,
     ModeChoiceCard,
     QualityHintLabel,
     QualityLadder,
@@ -88,6 +97,7 @@ from .setting_widgets import (
     SchemeSelector,
     SettingSwitch,
     StatePill,
+    TimeLimitCard,
     ladder_flow,
     scope_groups,
     tag_row,
@@ -410,6 +420,8 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         """开房卡房间清单；房间清单随插件发布，打开设置页时读一次。"""
         self._reset_buttons: list[tuple[HyperlinkButton, tuple[str, ...]]] = []
         """各处「恢复默认」按钮和它负责的配置键；有改动时才显示。"""
+        self._time_setting: bool = False
+        """正在按配置刷新或保存时间设置：此时输入框的信号不写回配置。"""
 
     def get_content_widget(self) -> QWidget:
         """从上到下：页头卡、启动检查、目标、开房卡、运行、折叠的高级设置。"""
@@ -540,16 +552,185 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         return [modes, self.map_card, self.difficulty_card]
 
     def _make_run_cards(self, parent: QWidget) -> list[QWidget]:
-        """运行：成功次数、自动出售开关，以及自动出售开启时的库存提醒。"""
+        """运行：成功次数、时间结束条件两张卡、自动出售开关（含自动出售开启时的库存提醒）。"""
         self.success_count: CountSpinBox = CountSpinBox(0, 1000, parent)
         self.success_count.setAccessibleName('成功局数上限')
-        success_card = _row_card(
+        self.success_card: SettingCardBase = _row_card(
             FluentIcon.COMPLETED, '成功局数上限', '0 为不限', parent, [self.success_count],
         )
+        success_card = self.success_card
+        time_cards = QWidget(parent)
+        time_row = QHBoxLayout(time_cards)
+        time_row.setContentsMargins(0, 0, 0, 0)
+        time_row.setSpacing(8)
+        self.clock_card: TimeLimitCard = TimeLimitCard(
+            STOP_MODE_CLOCK, FluentIcon.DATE_TIME, '指定时刻结束',
+            '到点后跑完当前这局再停，只在整局结束后判定。', time_cards,
+        )
+        self.duration_card: TimeLimitCard = TimeLimitCard(
+            STOP_MODE_DURATION, FluentIcon.STOP_WATCH, '运行时长结束',
+            '从应用启动算起，跑满就停，失败局也算整局。', time_cards,
+        )
+        time_row.addWidget(self.clock_card, 1)
+        time_row.addWidget(self.duration_card, 1)
+        # 时刻用两个步进框：小时 1 小时一格且 23 点后回到 0 点，分钟 15 分钟一格并带动小时进位。
+        # 宽度按 Fluent 两个步进按钮的实际占位给足，否则输入框里看不到数字。
+        self.clock_hour: CountSpinBox = CountSpinBox(0, 23, self.clock_card, width=130)
+        self.clock_hour.setAccessibleName('停止时刻-小时')
+        self.clock_hour.setWrapping(True)
+        self.clock_minute: MinuteSpinBox = MinuteSpinBox(self.clock_hour, self.clock_card)
+        self.clock_minute.setAccessibleName('停止时刻-分钟')
+        self.clock_card.add_input(
+            BodyLabel('停止时刻', self.clock_card), self.clock_hour,
+            BodyLabel(':', self.clock_card), self.clock_minute,
+        )
+        self.clock_card.input_row.addStretch(1)
+        self.max_run_hours: HoursSpinBox = HoursSpinBox(self.clock_card)
+        self.max_run_hours.setAccessibleName('运行时长-小时')
+        self.duration_card.add_input(
+            BodyLabel('运行时长', self.duration_card), self.max_run_hours,
+            BodyLabel('小时', self.duration_card),
+        )
+        self.duration_card.input_row.addStretch(1)
+        self.clock_card.switched.connect(lambda mode, enabled: self._on_time_switched(mode, enabled))
+        self.duration_card.switched.connect(lambda mode, enabled: self._on_time_switched(mode, enabled))
+        self.clock_hour.valueChanged.connect(lambda _value: self._save_stop_clock())
+        self.clock_minute.valueChanged.connect(lambda _value: self._save_stop_clock())
+        self.max_run_hours.valueChanged.connect(lambda _value: self._save_run_hours())
+        # 提示里的预计停止时间会随墙钟走，低频刷新即可，不必每次切页重算。
+        self._time_hint_timer: QTimer = QTimer(self)
+        self._time_hint_timer.setInterval(30000)
+        self._time_hint_timer.timeout.connect(self._refresh_time_hints)
+        self._time_hint_timer.start()
         self.auto_clean_switch: AutoSaleSwitch = AutoSaleSwitch(parent)
         self.auto_clean_switch.state_changed.connect(self._refresh_clean_options)
         self.sale_card: SettingCardBase = _row_card(FluentIcon.TAG, '自动出售', ' ', parent, [self.auto_clean_switch])
-        return [success_card, self.sale_card]
+        return [success_card, time_cards, self.sale_card]
+
+    def _on_time_switched(self, mode: str, enabled: bool) -> None:
+        """两张卡互斥：开一张自动关另一张；关掉当前这张就是两张都关，不启用时间条件。"""
+        if not self._config_loaded or self.config is None:
+            return
+        config = self.config
+        self._time_setting = True
+        try:
+            if not enabled:
+                config.stop_mode = STOP_MODE_OFF
+            else:
+                config.stop_mode = mode
+                if mode == STOP_MODE_CLOCK and time_limit.parse_clock(config.stop_at_time) is None:
+                    hour, minute = time_limit.default_clock(datetime.now())
+                    config.stop_at_time = time_limit.format_clock(hour, minute)
+                elif mode == STOP_MODE_DURATION and not MIN_RUN_HOURS <= config.max_run_hours <= MAX_RUN_HOURS:
+                    config.max_run_hours = DEFAULT_MAX_RUN_HOURS
+        finally:
+            self._time_setting = False
+        self._sync_time_cards()
+
+    def _save_stop_clock(self) -> None:
+        """时刻输入变化即时保存，并刷新提示行。"""
+        if not self._config_loaded or self.config is None or self._time_setting:
+            return
+        self.config.stop_at_time = time_limit.format_clock(
+            self.clock_hour.value(), self.clock_minute.value(),
+        )
+        self._refresh_time_hints()
+
+    def _save_run_hours(self) -> None:
+        """运行时长输入变化即时保存，并刷新提示行。"""
+        if not self._config_loaded or self.config is None or self._time_setting:
+            return
+        self.config.max_run_hours = self.max_run_hours.value()
+        self._refresh_time_hints()
+
+    def _sync_time_cards(self) -> None:
+        """按 ``config.stop_mode`` 刷新两张卡的开关、输入值和提示行；屏蔽信号，不写回配置。"""
+        config = self.config
+        if config is None:
+            return
+        mode = config.stop_mode
+        clock = time_limit.parse_clock(config.stop_at_time) or time_limit.default_clock(datetime.now())
+        hours = config.max_run_hours
+        if not MIN_RUN_HOURS <= hours <= MAX_RUN_HOURS:
+            hours = DEFAULT_MAX_RUN_HOURS
+        self._time_setting = True
+        try:
+            with QSignalBlocker(self.clock_hour), QSignalBlocker(self.clock_minute), QSignalBlocker(self.max_run_hours):
+                self.clock_hour.setValue(clock[0])
+                self.clock_minute.setValue(clock[1])
+                self.max_run_hours.setValue(hours)
+        finally:
+            self._time_setting = False
+        self.clock_card.set_enabled(mode == STOP_MODE_CLOCK)
+        self.duration_card.set_enabled(mode == STOP_MODE_DURATION)
+        self._apply_success_lock()
+        # 适配器异步回填时会重新启用输入控件，事件循环起来后再锁一次，不然置灰会被冲掉。
+        QTimer.singleShot(0, self._apply_success_lock)
+        self._refresh_time_hints()
+
+    def _apply_success_lock(self) -> None:
+        """启用时间条件后成功局数上限不参与判定：把这一项置灰并改写说明，免得看着还生效。"""
+        config = self.config
+        if config is None:
+            return
+        locked = config.stop_mode != STOP_MODE_OFF
+        self.success_count.setEnabled(not locked)
+        self.success_card.setContent('时间条件启用时不判定' if locked else '0 为不限')
+
+    def _refresh_time_hints(self) -> None:
+        """两张卡的提示行：启用着的那张写预计停止时间，另一张写未启用；超过 8 小时标红。"""
+        config = self.config
+        if config is None:
+            return
+        now = datetime.now()
+        for card, card_mode in (
+            (self.clock_card, STOP_MODE_CLOCK),
+            (self.duration_card, STOP_MODE_DURATION),
+        ):
+            if config.stop_mode != card_mode:
+                card.set_hint('未启用', warn=False)
+                continue
+            try:
+                plan = time_limit.plan_stop(
+                    start=now, now=now, mode=card_mode,
+                    stop_at_time=config.stop_at_time, max_run_hours=config.max_run_hours,
+                )
+            except time_limit.TimeLimitTooLong as error:
+                card.set_hint(str(error), warn=True)
+                continue
+            text, warn = time_limit.hint_text(plan, now)
+            card.set_hint(text, warn)
+
+    def _normalize_time_settings(self) -> None:
+        """手改配置写坏了结束条件时改回可用值：页面按能跑的值显示，启动校验才放行。
+
+        只处理启用着的那一项；关闭时保留的输入不参与校验，改它没有意义。
+        """
+        config = self.config
+        assert config is not None
+        try:
+            mode = config.stop_mode
+        except ValueError:
+            log.warning('贝果设置：结束条件取值无法识别，已改回不启用时间结束条件')
+            config.stop_mode = STOP_MODE_OFF
+            return
+        if mode == STOP_MODE_CLOCK:
+            try:
+                valid = time_limit.parse_clock(config.stop_at_time) is not None
+            except ValueError:
+                valid = False
+            if not valid:
+                hour, minute = time_limit.default_clock(datetime.now())
+                config.stop_at_time = time_limit.format_clock(hour, minute)
+                log.warning('贝果设置：指定时刻无法识别，已改回 %s', config.stop_at_time)
+        elif mode == STOP_MODE_DURATION:
+            try:
+                hours = config.max_run_hours
+            except ValueError:
+                hours = 0.0
+            if not MIN_RUN_HOURS <= hours <= MAX_RUN_HOURS:
+                config.max_run_hours = DEFAULT_MAX_RUN_HOURS
+                log.warning('贝果设置：运行时长超出范围，已改回 %s 小时', DEFAULT_MAX_RUN_HOURS)
 
     def _make_keycard_cards(self, parent: QWidget) -> list[QWidget]:
         """开房卡：房间、每个房间保留张数、可用卡用完后结束或自动购买。只在开房卡模式显示。"""
@@ -1246,6 +1427,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             # 开房卡存了一张没有房间的地图（手改配置）：改到第一张有房间的地图。
             log.warning('贝果设置：开房卡没有%s的房间，已改到 %s', previous, self.config.map_name)
         self._fill_room_list()
+        self._normalize_time_settings()
         for control, field in (
             (self.success_count, 'max_success_rounds'),
             (self.failure_count, 'max_consecutive_failures'),
@@ -1262,6 +1444,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self._refresh_target()
         self._refresh_low_priority()
         self._config_loaded = True
+        self._sync_time_cards()
         if (
             self.config.auto_clean_warehouse
             and self.config.clean_mode == CLEAN_MODE_CUSTOM

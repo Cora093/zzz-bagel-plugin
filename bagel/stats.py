@@ -327,15 +327,21 @@ class BagelRunStats:
             log.info('贝果出售统计：出售 %s 次，共 %s 齿轮硬币%s', self.sale_count, self.sale_coins,
                      f'（{self.sale_unknown} 次未读到）' if self.sale_unknown else '')
 
-    def summary(self, stop_reason: str | None) -> str | None:
+    def summary(self, stop_reason: str | None, end_reason: str | None = None) -> str | None:
         """推送用的短摘要；一局都没结束时为 None。
 
         Args:
-            stop_reason: 异常停止的原因；正常结束为 None。
+            stop_reason: 异常停止的原因；正常结束为 None，摘要首行写「已停止：」。
+            end_reason: 正常结束的结束条件，如「指定时刻 07:00 到点」；摘要首行写「结束条件：」，
+                让人一眼看出是指定时刻到点还是运行时长已满。为 None 时不写。
         """
         if not self.finished_rounds:
             return None
-        lines = [] if stop_reason is None else [f'已停止：{stop_reason}']
+        lines = []
+        if stop_reason is not None:
+            lines.append(f'已停止：{stop_reason}')
+        elif end_reason is not None:
+            lines.append(f'结束条件：{end_reason}')
         lines.extend(self.progress_lines())
         if (keycard := self._keycard_text()) is not None:
             lines.append(keycard)

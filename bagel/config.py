@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 
 from one_dragon.base.config.config_item import ConfigItem
@@ -31,11 +32,18 @@ from .defs import (
     MAP_JANUS,
     MAP_OUTSKIRTS,
     MAPS,
+    MAX_RUN_HOURS,
+    MIN_RUN_HOURS,
     MODE_DEFAULT_MAPS,
     MODE_KEYCARD,
     MODE_RUN,
     MODES,
+    STOP_MODE_CLOCK,
+    STOP_MODE_DURATION,
+    STOP_MODE_OFF,
+    STOP_MODES,
 )
+from .time_limit import TimeLimitTooLong, format_clock, parse_clock, plan_stop
 
 STRATEGY_DEFAULTS: dict[str, object] = {
     'max_consecutive_failures': 5,
@@ -219,7 +227,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def max_success_rounds(self) -> int:
-        """成功多少局后结束；0 不限制成功局数。"""
+        """成功多少局后结束；0 不限制成功局数。启用时间结束条件时这一项不参与判定。"""
         return self.get('max_success_rounds', 1)
 
     @max_success_rounds.setter
@@ -228,6 +236,49 @@ class BagelConfig(ApplicationConfig):
         if type(value) is not int or not 0 <= value <= 1000:
             raise ValueError('max_success_rounds 必须是 0 至 1000 的整数')
         self.update('max_success_rounds', value)
+
+    @property
+    def stop_mode(self) -> str:
+        """时间结束条件：``''`` 不启用、``clock`` 指定时刻、``duration`` 运行时长；缺项按不启用。
+
+        两种条件互斥，单一取值就是唯一真源；两张卡都关时存 ``''``，旧配置缺项行为完全不变。
+        """
+        return self._text_mode('stop_mode', STOP_MODE_OFF)
+
+    @stop_mode.setter
+    def stop_mode(self, value: str) -> None:
+        """保存时间结束条件，打开一张卡自动关另一张也走这里。"""
+        if value not in STOP_MODES:
+            raise ValueError(f'stop_mode 只能是不启用、{"、".join(STOP_MODES[1:])}')
+        self.update('stop_mode', value)
+
+    @property
+    def stop_at_time(self) -> str:
+        """指定时刻模式的 ``HH:mm``；不启用时也保存，方便切回卡片时恢复上次输入。"""
+        return self._text_mode('stop_at_time', '')
+
+    @stop_at_time.setter
+    def stop_at_time(self, value: str) -> None:
+        """只接受 ``HH:mm``，写入前归一化成两位时刻。"""
+        clock = parse_clock(value)
+        if clock is None:
+            raise ValueError('stop_at_time 必须是 HH:mm')
+        self.update('stop_at_time', format_clock(*clock))
+
+    @property
+    def max_run_hours(self) -> float:
+        """运行时长模式的小时数；0 表示还没填过，启用时页面填 ``DEFAULT_MAX_RUN_HOURS``。"""
+        value = self.get('max_run_hours', 0.0)
+        if type(value) is bool or type(value) not in (int, float):
+            raise ValueError('max_run_hours 必须是数字')
+        return float(value)
+
+    @max_run_hours.setter
+    def max_run_hours(self, value: float) -> None:
+        """保存运行时长，精确到分钟对应的两位小数。"""
+        if type(value) is bool or not MIN_RUN_HOURS <= value <= MAX_RUN_HOURS:
+            raise ValueError(f'max_run_hours 必须是 {MIN_RUN_HOURS:g} 至 {MAX_RUN_HOURS:g} 小时')
+        self.update('max_run_hours', round(float(value), 2))
 
     @property
     def max_consecutive_failures(self) -> int:
@@ -493,6 +544,29 @@ class BagelConfig(ApplicationConfig):
             and (not steps or any(not step.types or not step.qualities for step in steps))
         ):
             raise ValueError('自定义出售每一步都要同时选择类型和品质')
+        self._validate_stop_condition()
+
+    def _validate_stop_condition(self) -> None:
+        """时间结束条件只校验启用着的那一种；关闭时保留的输入不参与校验，免得关着却启动不了。"""
+        mode = self.get('stop_mode', STOP_MODE_OFF)
+        if type(mode) is not str or mode not in STOP_MODES:
+            raise ValueError('stop_mode 只能是不启用、clock、duration')
+        if mode == STOP_MODE_CLOCK:
+            stored = self.get('stop_at_time', '')
+            if type(stored) is not str or parse_clock(stored) is None:
+                raise ValueError('指定时刻结束要填 HH:mm 的停止时刻，例如 22:00')
+            now = datetime.now()
+            try:
+                plan_stop(now, now, mode, stored, self.max_run_hours)
+            except TimeLimitTooLong as error:
+                raise ValueError(str(error)) from None
+        elif mode == STOP_MODE_DURATION:
+            stored = self.get('max_run_hours', 0.0)
+            if (
+                type(stored) is bool or type(stored) not in (int, float)
+                or not MIN_RUN_HOURS <= stored <= MAX_RUN_HOURS
+            ):
+                raise ValueError(f'运行时长结束要填 {MIN_RUN_HOURS:g} 至 {MAX_RUN_HOURS:g} 小时')
 
 
 class BagelMode(Enum):
