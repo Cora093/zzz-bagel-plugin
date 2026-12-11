@@ -159,6 +159,7 @@ def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:
     config = BagelConfig(0, 'test_group')
     config.max_consecutive_failures = 10
     config.sell_interval = 3
+    config.craft_disk_interval = 2
     config.low_priority_mode = 'custom'
     config.low_priority_items = {'材料': ('C', 'B')}
     app, page = _open_settings(empty_work_dir, config)
@@ -169,10 +170,59 @@ def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:
     app.processEvents()
     app.processEvents()
     assert config.max_consecutive_failures == STRATEGY_DEFAULTS['max_consecutive_failures']
-    assert config.sell_interval == 3 and config.low_priority_mode == 'custom'
+    assert config.sell_interval == 3 and config.craft_disk_interval == 2 and config.low_priority_mode == 'custom'
     assert page.failure_count.value() == STRATEGY_DEFAULTS['max_consecutive_failures']
     stop_button = next(button for button, keys in page._reset_buttons if keys == ('max_consecutive_failures',))
     assert stop_button.isHidden()
 
     page._reset_keys(('low_priority_mode',))
     assert config.low_priority_mode == 'default' and config.low_priority_items == {'材料': ('C', 'B')}
+
+
+def test_craft_disk_interval_config_and_ui(empty_work_dir: Path) -> None:
+    """自动合成高速迷宫存盘配置范围 0-4、强绑定自动出售开关，并联动设置页摘要与恢复默认。"""
+    from bagel.config import STRATEGY_DEFAULTS, BagelConfig
+
+    config = BagelConfig(0, 'test_group_craft')
+    assert config.craft_disk_interval == 0 == STRATEGY_DEFAULTS['craft_disk_interval']
+    config.validate()
+
+    for bad in (-1, 5, True, '2'):
+        with pytest.raises(ValueError, match='craft_disk_interval'):
+            config.craft_disk_interval = bad  # type: ignore[assignment]
+        config.update('craft_disk_interval', bad)
+        with pytest.raises(ValueError, match='craft_disk_interval'):
+            config.validate()
+    config.craft_disk_interval = 0
+    config.validate()
+
+    app, page = _open_settings(empty_work_dir, config)
+    assert page.craft_disk_interval.minimum() == 0 and page.craft_disk_interval.maximum() == 4
+    assert not page.sale_advanced_header.isHidden() and page.sale_advanced_body.isHidden()
+    assert '关闭' in page.sale_advanced_header.summary._full_text
+
+    page._set_sale_advanced_visible(True)
+    app.processEvents()
+    assert not page.sale_advanced_body.isHidden()
+
+    page.craft_disk_interval.setValue(2)
+    app.processEvents()
+    assert config.craft_disk_interval == 2
+    assert '每出售 2 次后执行一次' in page.sale_advanced_header.summary._full_text
+    assert '已修改 1' in page.sale_advanced_header.pill.text()
+    assert '已修改 1' in page.sale_pill.text()
+    assert '每 2 次出售后合成高速存盘' in page.sale_card.contentLabel.text()
+
+    page.auto_clean_switch.setChecked(False)
+    app.processEvents()
+    assert page.sale_advanced_header.isHidden() and page.sale_advanced_body.isHidden()
+
+    page.auto_clean_switch.setChecked(True)
+    app.processEvents()
+    assert not page.sale_advanced_header.isHidden() and not page.sale_advanced_body.isHidden()
+
+    page._reset_keys(('craft_disk_interval',))
+    app.processEvents()
+    app.processEvents()
+    assert config.craft_disk_interval == 0 and page.craft_disk_interval.value() == 0
+    assert '默认' in page.sale_advanced_header.pill.text()

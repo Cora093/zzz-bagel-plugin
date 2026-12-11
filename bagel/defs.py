@@ -137,3 +137,6 @@ KEYCARD_TOPUP: int = 3
 #: 自动买卡「本次最多买」的默认张数与上限。
 KEYCARD_BUY_LIMIT_DEFAULT: int = 10
 KEYCARD_BUY_LIMIT_MAX: int = 999
+#: 自动合成「高速迷宫存盘」的出售间隔默认值与上限（0 为不执行，最高每 4 次出售后执行一次）。
+CRAFT_DISK_INTERVAL_DEFAULT: int = 0
+CRAFT_DISK_INTERVAL_MAX: int = 4

@@ -114,6 +114,11 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
                 '一个都没选时无法启动。开房卡模式不卖门禁卡。',
             ),
             ('出售间隔', '带回物品的入仓每满几次卖一次，失败局也算。仓库满了或达到成功局数上限时也会卖。'),
+            (
+                '自动合成高速迷宫存盘',
+                '绑定自动出售，默认关闭（0）。设为 1 至 4 时，每完成对应次数的批量出售，'
+                '返回入口后自动前往解算中心一键合成高速迷宫存盘，再回到主页面。',
+            ),
         ),
     ),
     (
@@ -189,6 +194,8 @@ def log_start(config: BagelConfig, room_names: list[str] | None = None) -> None:
             log.info('开房卡模式不卖门禁卡：已从出售范围中去掉门禁卡。')
         if custom and any('筛选-其他' in areas and '筛选-S' in areas for areas in groups):
             log.warning('出售范围包含「其他」的 S 品质：金色蓝图和 S 品质材料也会卖掉。')
+        if config.craft_disk_interval > 0:
+            log.info('自动合成高速迷宫存盘：每完成 %s 次出售后执行一次。', config.craft_disk_interval)
     else:
         log.info('自动出售：关闭，只入仓。')
     log.info('首次入场会清空携带物：背包和安全箱里的物品转存到仓库，再卸下装备。')
