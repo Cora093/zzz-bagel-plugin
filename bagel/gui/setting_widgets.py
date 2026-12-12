@@ -665,14 +665,14 @@ class CollapseHeader(CardWidget):
 
 
 class RoomCheckList(QWidget):
-    """开房卡房间列表：所选地图的房间逐行勾选，不分先后，行右侧写可去的出生点。至少保留 1 个。"""
+    """开房卡房间列表：多图时按地图分组，每张地图至少保留一个已选房间。"""
 
     changed = Signal(list)
-    """勾选变化后发出，参数为按房间清单顺序的已选房间标识。"""
+    """勾选变化后发出，参数为按显示顺序排列的已选房间标识。"""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self._rooms: list[tuple[str, str]] = []
+        self._groups: dict[str, list[tuple[str, str]]] = {}
         self._boxes: dict[str, CheckBox] = {}
         self._spawns: dict[str, str] = {}
         """房间标识 → 可去的出生点说明；没有的房间不显示。"""
@@ -681,33 +681,41 @@ class RoomCheckList(QWidget):
         self._layout.setSpacing(2)
 
     def set_rooms(
-        self, rooms: list[tuple[str, str]], selected: list[str], spawns: dict[str, str] | None = None,
+        self, groups: dict[str, list[tuple[str, str]]], selected: list[str], spawns: dict[str, str] | None = None,
     ) -> None:
         """换一组房间和勾选，不发出信号。
 
         Args:
-            rooms: 可选房间 ``(标识, 显示名称)``，按房间清单顺序。
-            selected: 已选房间标识；不在 ``rooms`` 里的忽略。
+            groups: 地图名到房间列表的映射，组内 ``(标识, 显示名称)`` 按房间清单顺序排列。
+            selected: 已选房间标识，忽略当前各组之外的房间。
             spawns: 各房间可去的出生点说明，显示在行右侧。
         """
-        self._rooms = list(rooms)
+        self._groups = groups
         self._spawns = dict(spawns or {})
         while self._layout.count():
             item = self._layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
         self._boxes = {}
-        for room_id, name in self._rooms:
-            self._layout.addWidget(self._make_row(room_id, name, room_id in selected))
+        for map_id, rooms in groups.items():
+            if len(groups) > 1:
+                if self._layout.count():
+                    self._layout.addWidget(GroupSeparator(self))
+                title = StrongBodyLabel(map_id, self)
+                title.setContentsMargins(0, 6, 0, 4)
+                self._layout.addWidget(title)
+            for room_id, name in rooms:
+                self._layout.addWidget(self._make_row(room_id, name, room_id in selected))
         self._sync_enabled()
 
     def selected(self) -> list[str]:
-        """按房间清单顺序的已选房间。"""
-        return [room_id for room_id, _name in self._rooms if self._boxes[room_id].isChecked()]
+        """按显示顺序返回各组的已选房间。"""
+        return [room_id for room_id, box in self._boxes.items() if box.isChecked()]
 
     def set_checked(self, room_id: str, checked: bool) -> None:
-        """勾选或取消一个房间，和用户点击一样发出信号；只剩 1 个时不能取消。"""
+        """勾选或取消一个房间，和用户点击一样发出信号；组内只剩 1 个时不能取消。"""
         box = self._boxes.get(room_id)
         if box is not None and box.isEnabled():
             box.setChecked(checked)
@@ -716,7 +724,7 @@ class RoomCheckList(QWidget):
         """一行：勾选框（带房间名）、可去的出生点。"""
         row = QWidget(self)
         layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 2, 0, 2)
+        layout.setContentsMargins(16 if len(self._groups) > 1 else 0, 2, 0, 2)
         layout.setSpacing(10)
         box = CheckBox(name, row)
         box.setChecked(checked)
@@ -733,10 +741,12 @@ class RoomCheckList(QWidget):
         return row
 
     def _sync_enabled(self) -> None:
-        """只剩 1 个已选房间时，它的勾选框不能取消。"""
-        selected = self.selected()
-        for room_id, box in self._boxes.items():
-            box.setEnabled(len(selected) != 1 or room_id not in selected)
+        """每张开启开房卡的地图都需要房间，其他组的勾选不能解除本组的限制。"""
+        for rooms in self._groups.values():
+            boxes = [self._boxes[room_id] for room_id, _name in rooms]
+            checked = sum(box.isChecked() for box in boxes)
+            for box in boxes:
+                box.setEnabled(checked != 1 or not box.isChecked())
 
     def _on_toggled(self) -> None:
         self._sync_enabled()

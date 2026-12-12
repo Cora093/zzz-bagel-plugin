@@ -29,7 +29,12 @@ from bagel.defs import (
 from bagel.operation.check_keycard import BagelCheckKeycard, KeycardStock
 from bagel.operation.enter import BagelEnter
 from bagel.route import route_stats
-from bagel.route.route_model import BagelRoute, BagelRoutePoint, BagelSpawnPoint
+from bagel.route.route_model import (
+    BagelKeycardRoom,
+    BagelRoute,
+    BagelRoutePoint,
+    BagelSpawnPoint,
+)
 from bagel.route.route_stats import BagelRouteRecord
 from bagel.route.route_store import BagelRouteStore
 from bagel.route.route_walker import BagelRouteWalker
@@ -192,6 +197,66 @@ def test_rally_settings_ui_matrix_graying_and_multi_select(empty_work_dir: Path)
     keycard_btn.click()
     assert config.rally_map_modes[MAP_OUTSKIRTS] == ()
     assert skip_btn.isChecked()
+
+
+def test_rally_room_groups_keep_one_selection_per_map(empty_work_dir: Path) -> None:
+    """多图按策略表顺序分组，每组独立换选；退回单图时只保留该图的房间。"""
+    from qfluentwidgets import StrongBodyLabel
+
+    config = BagelConfig(0, 'rally_room_groups')
+    config.mode = MODE_RALLY
+    config.keycard_rooms = ['bunless_storage_2f']
+    _app, page, _ctx = _open_settings(empty_work_dir, config)
+    # 交错排列两张地图的房间，确保分组不依赖房间清单的排列顺序。
+    page._rooms.insert(1, BagelKeycardRoom('a', '房间甲', f'{MAP_JANUS}/0', 1, 1, 1))
+    page._rooms.append(BagelKeycardRoom('b', '房间乙', f'{MAP_JANUS}/0', 2, 2, 1))
+    config.rally_map_modes = {MAP_JANUS: (RALLY_ACTION_KEYCARD,), MAP_OUTSKIRTS: (RALLY_ACTION_KEYCARD,)}
+    page._fill_room_list()
+    rooms = page.room_list
+
+    def headings() -> list[str]:
+        widgets = (rooms.layout().itemAt(i).widget() for i in range(rooms.layout().count()))
+        return [widget.text() for widget in widgets if isinstance(widget, StrongBodyLabel)]
+
+    assert headings() == [MAP_JANUS, MAP_OUTSKIRTS]
+    assert rooms._boxes['a'].text() == '房间甲'
+    assert rooms.selected() == ['a', 'bunless_storage_2f']
+    rooms.set_checked('b', True)
+    rooms.set_checked('bunless_storage_2f', False)
+    rooms.set_checked('a', False)
+    rooms.set_checked('b', False)
+    assert rooms.selected() == config.keycard_rooms == ['b', 'bunless_storage_2f']
+
+    page._on_rally_modes_changed({MAP_OUTSKIRTS: (RALLY_ACTION_KEYCARD,)})
+    assert headings() == []
+    assert 'b' not in rooms._boxes
+    assert rooms.selected() == config.keycard_rooms == ['bunless_storage_2f']
+
+
+def test_rally_settings_preserve_modes_on_route_read_error(empty_work_dir: Path) -> None:
+    """路线暂时无法读取时，刷新设置页不能把已保存的分图策略改成跳过。"""
+    config = BagelConfig(0, 'rally_read_error')
+    config.mode = MODE_RALLY
+    config.rally_map_modes = {
+        MAP_JANUS: (RALLY_ACTION_RUN,),
+        MAP_OUTSKIRTS: (RALLY_ACTION_KEYCARD,),
+        MAP_BLACKWATER: (),
+    }
+    saved = config.rally_map_modes
+    _app, page, _ctx = _open_settings(empty_work_dir, config)
+    with patch.object(BagelRouteStore, 'load_catalog', side_effect=OSError('无法读取路线')):
+        page._refresh_target()
+        assert config.rally_map_modes == saved
+        assert BagelConfig(0, 'rally_read_error').rally_map_modes == saved
+        assert page.rally_matrix.isHidden()
+        assert any(level == 'error' and '无法读取路线' in message for level, message in page._rally_check())
+
+    page._refresh_target()
+    assert not page.rally_matrix.isHidden()
+    assert page.rally_matrix.button(MAP_JANUS, RALLY_ACTION_RUN).isChecked()
+    assert page.rally_matrix.button(MAP_OUTSKIRTS, RALLY_ACTION_KEYCARD).isChecked()
+    assert page.rally_matrix.button(MAP_BLACKWATER, page.rally_matrix.SKIP_KEY).isChecked()
+    assert page._rally_check()[0][0] == 'ok'
 
 
 def test_walker_rally_candidates_and_run_over_keycard_priority() -> None:

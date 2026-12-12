@@ -274,7 +274,7 @@ def test_room_check_list_toggles_rooms() -> None:
     widget = RoomCheckList(None)  # type: ignore[arg-type]
     emitted: list[list[str]] = []
     widget.changed.connect(emitted.append)
-    widget.set_rooms(rooms, ['b', 'a', 'x'], {'a': '东、西'})
+    widget.set_rooms({'城郊幻境': rooms}, ['b', 'a', 'x'], {'a': '东、西'})
     assert widget.selected() == ['a', 'b'] and emitted == []
     assert widget._layout.count() == 3
     widget.set_checked('c', True)
