@@ -665,6 +665,15 @@ class BagelApp(ZApplication):
             return False, f'仓库已满（{used}/{total}），买的门禁卡放不下；请先腾出仓库空位再启动'
         return True, self.STATUS_CARDS_OUT
 
+    def _need_daily_auction_coin(self) -> bool:
+        """今天首次运行且尚未完成每日竞拍硬币检查时返回真。"""
+        if not self.initial_clear_pending or self.run_record is None:
+            return False
+        claimed = getattr(self.run_record, 'is_auction_coin_claimed_today', None)
+        if claimed is None:
+            return False
+        return not bool(claimed)
+
     @node_from(from_name='检查贝果运行条件')
     @node_from(from_name='返回入口')
     @node_from(from_name='判断成功局数', status='继续入场')
@@ -676,6 +685,7 @@ class BagelApp(ZApplication):
         """非支持出生点可继续重开，不受尝试次数限制。"""
         self.screenshot()
         allow_clear_loadout = self.initial_clear_pending
+        claim_daily_auction_coin = self._need_daily_auction_coin()
         # 资格在调用入场前消耗，不能等出生识别增加 attempts 才关闭。
         self.initial_clear_pending = False
         if not allow_clear_loadout and all(
@@ -714,8 +724,13 @@ class BagelApp(ZApplication):
             card_unavailable=frozenset(self._swipe_disabled) if keycard else frozenset(),
             card_need_groups=self._need_buy_groups() if keycard else (),
             card_buy_pending=dict(self._buy_pending) if keycard else None,
+            claim_daily_auction_coin=claim_daily_auction_coin,
         )
         result = operation.execute()
+        if operation.auction_coin_claimed and self.run_record is not None:
+            mark = getattr(self.run_record, 'mark_auction_coin_claimed', None)
+            if callable(mark):
+                mark()
         if result.success:
             self.attempts += 1
             if self._entry_map != map_name:
