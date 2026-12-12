@@ -93,7 +93,7 @@ def test_rally_config_defaults_validation_and_keycard_protection(empty_work_dir:
     assert config.entry_map_name == MAP_RALLY
     assert config.run_difficulty == DIFFICULTY_HAZARD
     assert config.rally_map_modes == DEFAULT_RALLY_MAP_MODES
-    assert config.rally_run_maps == (MAP_JANUS, MAP_BLACKWATER)
+    assert config.rally_run_maps == (MAP_JANUS, MAP_OUTSKIRTS, MAP_BLACKWATER)
     assert config.rally_keycard_maps == (MAP_OUTSKIRTS,)
     assert config.uses_keycard is True
 
@@ -155,34 +155,33 @@ def test_rally_settings_ui_matrix_graying_and_multi_select(empty_work_dir: Path)
     assert page.difficulty_card.isHidden()
     assert not page.keycard_title.isHidden()
 
-    # 默认内置路线：雅努斯/黑水有跑刀无开房卡，城郊有开房卡无跑刀 -> 未开启项必须置灰
     assert page.rally_matrix.button(MAP_JANUS, RALLY_ACTION_RUN).isEnabled()
     assert not page.rally_matrix.button(MAP_JANUS, RALLY_ACTION_KEYCARD).isEnabled()
-    assert not page.rally_matrix.button(MAP_OUTSKIRTS, RALLY_ACTION_RUN).isEnabled()
-    assert page.rally_matrix.button(MAP_OUTSKIRTS, RALLY_ACTION_KEYCARD).isEnabled()
-    assert page.rally_matrix.button(MAP_BLACKWATER, RALLY_ACTION_RUN).isEnabled()
-    assert not page.rally_matrix.button(MAP_BLACKWATER, RALLY_ACTION_KEYCARD).isEnabled()
-
-    # 点击城郊「跳过」后，三图均无开房卡 -> 开房卡分组自动隐藏
-    page.rally_matrix.button(MAP_OUTSKIRTS, page.rally_matrix.SKIP_KEY).click()
-    assert config.rally_map_modes[MAP_OUTSKIRTS] == ()
-    assert page.keycard_title.isHidden()
-    assert page.rally_matrix.button(MAP_OUTSKIRTS, page.rally_matrix.SKIP_KEY).isChecked()
-
-    # 在路线编辑器中为城郊高危出生点开启一条跑刀路线后，刷新界面 -> 城郊跑刀解除置灰，且可与开房卡同时开启
-    store = BagelRouteStore(ctx)
-    catalog = store.load_catalog()
-    outskirts_spawn = next(
-        spawn for spawn in catalog.spawns
-        if spawn.map_id == MAP_OUTSKIRTS and spawn.appears_in(DIFFICULTY_HAZARD, rally=True)
-    )
-    store.create_custom_route('城郊跑刀测试', outskirts_spawn.spawn_id, activate=True)
-    page._refresh_target()
-
     run_btn = page.rally_matrix.button(MAP_OUTSKIRTS, RALLY_ACTION_RUN)
     keycard_btn = page.rally_matrix.button(MAP_OUTSKIRTS, RALLY_ACTION_KEYCARD)
     skip_btn = page.rally_matrix.button(MAP_OUTSKIRTS, page.rally_matrix.SKIP_KEY)
-    assert run_btn.isEnabled()
+    assert run_btn.isEnabled() and run_btn.isChecked()
+    assert keycard_btn.isEnabled() and keycard_btn.isChecked()
+    assert page.rally_matrix.button(MAP_BLACKWATER, RALLY_ACTION_RUN).isEnabled()
+    assert not page.rally_matrix.button(MAP_BLACKWATER, RALLY_ACTION_KEYCARD).isEnabled()
+
+    store = BagelRouteStore(ctx)
+    beach = store.load_catalog().active_ref('suburb_rally_south')
+    assert beach is not None
+    store.set_active_route('suburb_rally_south', None)
+    page._refresh_target()
+    assert not run_btn.isEnabled() and not run_btn.isChecked()
+    assert config.rally_map_modes[MAP_OUTSKIRTS] == (RALLY_ACTION_KEYCARD,)
+
+    # 点击城郊「跳过」后，三图均无开房卡 -> 开房卡分组自动隐藏
+    skip_btn.click()
+    assert config.rally_map_modes[MAP_OUTSKIRTS] == ()
+    assert page.keycard_title.isHidden()
+    assert skip_btn.isChecked()
+
+    store.set_active_route('suburb_rally_south', beach)
+    page._refresh_target()
+    assert run_btn.isEnabled() and skip_btn.isChecked()
     assert keycard_btn.isEnabled()
 
     run_btn.click()

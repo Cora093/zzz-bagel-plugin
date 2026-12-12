@@ -133,7 +133,7 @@ RALLY_ACTION_KEYCARD: str = 'keycard'
 RALLY_ACTIONS: tuple[str, ...] = (RALLY_ACTION_RUN, RALLY_ACTION_KEYCARD)
 DEFAULT_RALLY_MAP_MODES: dict[str, tuple[str, ...]] = {
     MAP_JANUS: (RALLY_ACTION_RUN,),
-    MAP_OUTSKIRTS: (RALLY_ACTION_KEYCARD,),
+    MAP_OUTSKIRTS: (RALLY_ACTION_RUN, RALLY_ACTION_KEYCARD),
     MAP_BLACKWATER: (RALLY_ACTION_RUN,),
 }
 #: 每种模式的默认地图：配置缺 ``map`` 时用。跑刀可选全部地图；开房卡的地图跟着房间走，
