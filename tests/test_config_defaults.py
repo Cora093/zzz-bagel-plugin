@@ -123,7 +123,7 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     app.processEvents()
     assert config.blueprint_priority is False and page.low_priority_ladders['蓝图'].isEnabled()
 
-    # 清空自定义后重开设置页仍保留自定义，且高级区域展开、切默认再切回不覆盖空列表
+    # 清空自定义后重开设置页仍保留自定义，入口摘要标出异常，切默认再切回不覆盖空列表
     config2 = BagelConfig(0, 'test_group_2')
     config2.clean_mode = 'custom'
     config2.low_priority_items = {'材料': ('C',)}
@@ -138,7 +138,10 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     app, page2 = _open_settings(empty_work_dir, config2)
     assert config2.low_priority_items == {} and page2.low_priority_selector.currentRouteKey() == 'custom'
     assert config2.clean_steps == []
-    assert page2.sale_group.isExpand and page2.advanced_header.is_expanded() and not page2.advanced_body.isHidden()
+    assert not page2.is_advanced_page()
+    assert '卖什么' in page2.advanced_entry.summary._full_text
+    page2._open_advanced_page()
+    assert page2.is_advanced_page() and not page2.sale_validation.isHidden()
     page2.clean_mode.setCurrentItem('default')
     page2.clean_mode.setCurrentItem('custom')
     assert config2.clean_steps == []
@@ -150,6 +153,93 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     app.processEvents()
     warning = page2.sale_warning.text()
     assert '门禁卡' not in warning and '「其他」' in warning and '金色和红色蓝图' in warning
+
+
+def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
+    """高级设置走二级页面入口，三组内容平铺展示；返回、快捷键、重置与弹出栈行为互不干扰。"""
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QKeyEvent, QMouseEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from bagel.config import STRATEGY_DEFAULTS, BagelConfig
+
+    config = BagelConfig(0, 'test_group_nav')
+    config.max_consecutive_failures = 8
+    app, page = _open_settings(empty_work_dir, config)
+    host = QWidget()
+    host.resize(960, 720)
+    layout = QVBoxLayout(host)
+    layout.addWidget(page)
+    host.show()
+    app.processEvents()
+
+    assert not page.is_advanced_page()
+
+    # 点击入口卡上的「全部恢复默认」不应跳入二级页面
+    entry_reset = next(btn for btn, _keys in page._reset_buttons if btn.parent() is page.advanced_entry)
+    assert not entry_reset.isHidden()
+    QTest.mouseClick(entry_reset, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    app.processEvents()
+    assert not page.is_advanced_page()
+    assert config.max_consecutive_failures == STRATEGY_DEFAULTS['max_consecutive_failures']
+
+    # 右键不触发进入，左键进入二级页面且三组全部平铺可见
+    QTest.mouseClick(page.advanced_entry, Qt.MouseButton.RightButton, pos=QPoint(40, 28))
+    app.processEvents()
+    assert not page.is_advanced_page()
+
+    QTest.mouseClick(page.advanced_entry, Qt.MouseButton.LeftButton, pos=QPoint(40, 28))
+    QTest.qWait(220)
+    assert page.is_advanced_page()
+    assert page.blueprint_priority.isVisible()
+    assert page.sell_interval.isVisible()
+    assert page.failure_count.isVisible()
+
+    # 二级页内刷新配置仍停留在二级页
+    page.init_config()
+    app.processEvents()
+    assert page.is_advanced_page()
+
+    # 返回按钮、Alt+Left、鼠标侧键都能返回主设置页
+    QTest.mouseClick(page.advanced_back_button, Qt.MouseButton.LeftButton)
+    QTest.qWait(220)
+    assert not page.is_advanced_page()
+
+    page._open_advanced_page()
+    QTest.qWait(220)
+    assert page.is_advanced_page()
+    app.sendEvent(page, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Left, Qt.KeyboardModifier.AltModifier))
+    QTest.qWait(220)
+    assert not page.is_advanced_page()
+
+    page._open_advanced_page()
+    QTest.qWait(220)
+    assert page.is_advanced_page()
+    app.sendEvent(
+        page,
+        QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(100, 100),
+            QPointF(100, 100),
+            Qt.MouseButton.BackButton,
+            Qt.MouseButton.BackButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+    QTest.qWait(220)
+    assert not page.is_advanced_page()
+
+    # 模拟宿主 PageStackWrapper 弹出设置页：脱离父控件后自动重置回主设置页
+    page._open_advanced_page()
+    QTest.qWait(220)
+    assert page.is_advanced_page()
+    layout.removeWidget(page)
+    page.setParent(None)
+    app.processEvents()
+    assert not page.is_advanced_page()
+    host.close()
 
 
 def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:
