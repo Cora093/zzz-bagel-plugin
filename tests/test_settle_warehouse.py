@@ -190,7 +190,7 @@ def test_decide_defeat_rounds_closes_round_on_all_stopping_branches(monkeypatch:
 
         result = app.decide_defeat_rounds()
         assert result.is_fail is (branch != 'cards_out'), branch
-        assert len(recorded) == 1 and app._route_rounds == 1
+        assert len(recorded) == 1 and app._stats.finished_rounds == 1
         ctx.push_service.push_async.assert_called_once()
         pushed = ctx.push_service.push_async.call_args.kwargs
         assert '第 1 次入场 · 失败' in pushed['content'] and pushed['image'] is settle_img

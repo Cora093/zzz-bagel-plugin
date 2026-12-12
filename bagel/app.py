@@ -130,14 +130,11 @@ class BagelApp(ZApplication):
         self._entry_map: str | None = None
         """本次入场核对的地图，与复用的分层对应。"""
         self._route_recorder: BagelRouteRecorder = BagelRouteRecorder(self.ctx)
-        """路线数据记录：每局写一行，任务结束输出按出生点的汇总表。"""
+        """每局写一行，供跨任务分析近七天路线收益。"""
         self._round_map_id: str | None = None
         self._round_spawn: BagelSpawnPoint | None = None
         self._round_route: BagelRoute | None = None
         """本局的地图、出生点和执行的路线；没定位或没跑路线时为 None。"""
-        self._route_rounds: int = 0
-        """本次任务写入的路线数据记录局数；为 0 时不输出汇总表。"""
-        self._route_reported: bool = False
         self._room_names: dict[str, str] = {}
         """开房卡／拉力模式：已选房间标识 -> 显示名称，按房间清单顺序；启动检查时读出。"""
         self._room_maps: dict[str, str] = {}
@@ -164,10 +161,6 @@ class BagelApp(ZApplication):
         self._buy_limit_logged: bool = False
         self._round_room: str | None = None
         """开房卡模式：本局选中的房间；还没选或没有可去的房间时为 None。"""
-        self._room_swipes: dict[str, int] = {}
-        self._room_successes: dict[str, int] = {}
-        """开房卡模式：本次任务各房间的刷卡次数和成功局数，任务结束时输出。"""
-        self._rooms_reported: bool = False
         self._round_card_swiped: bool = False
         """开房卡模式：本局是否已刷开房卡门。"""
         self._round_card_observed: int | None = None
@@ -192,6 +185,9 @@ class BagelApp(ZApplication):
     def execute(self) -> OperationResult:
         """正式应用返回前完成本次运行的事件收尾。"""
         with bagel_run_events(self), foreground_input_mode(self.ctx):
+            # 框架可能在 handle_init 之前返回初始化失败，跳过 after_operation_done。
+            self._stats = BagelRunStats()
+            result = self.op_fail('执行异常')
             try:
                 result = super().execute()
                 if self.run_record is not None:
@@ -203,22 +199,10 @@ class BagelApp(ZApplication):
                         'stop_reason': result.status,
                         'stop_detail': str(result.data) if result.data is not None else None,
                     })
-                log.info(
-                    '贝果任务结束：%s。入场 %s 次，成功 %s 局，失败 %s 局，'
-                    '连续失败 %s/%s，最后一次返回：%s，用时 %.1f 秒',
-                    result.status, self.attempts, self.success_rounds, self.defeat_rounds,
-                    self.consecutive_failures, self.config.max_consecutive_failures,
-                    self.last_return_status or '未记录', self.operation_usage_time,
-                )
                 return result
             finally:
                 release_flow_inputs(self.ctx)
-                try:
-                    self._stats.finish_task()
-                except Exception:
-                    log.error('输出贝果统计总表失败', exc_info=True)
-                self._report_routes()
-                self._report_rooms()
+                self._finish_stats(result)
 
     def after_operation_done(self, result: OperationResult) -> None:
         """正式任务停止也保存现场，程序错误或收尾失败不能只留下旧的局内截图。"""
@@ -241,16 +225,42 @@ class BagelApp(ZApplication):
             self._map_layers = None
             super().after_operation_done(result)
 
+    def _task_conclusion(self, result: OperationResult) -> str:
+        """结论放在总结首行，停止详情留在原始错误日志和运行记录里。"""
+        if not result.success:
+            reason = (result.status or '执行异常').split('；')[0]
+            return f'已停止：{reason}'
+        reason = result.status or '正常结束'
+        if reason == f'已成功 {self.success_rounds} 局':
+            reason = '已达到成功局数上限'
+            if self.last_return_status:
+                reason += f' · {self.last_return_status}'
+        return f'结束原因：{reason}'
+
     def _finish_stats(self, result: OperationResult) -> None:
-        """输出统计总表并推送摘要；只写统计，出错不影响停止流程。"""
+        """在框架发送应用通知前输出一次本次任务总结，保留异常收尾兜底。"""
         try:
-            self._stats.finish_task()
+            if not self._stats.finish_task():
+                return
+            rally = self._is_rally()
+            mode = route_stats.MODE_LABELS[self.config.mode]
+            if not rally:
+                mode = f'{self.config.map_name} · {mode}'
+            lines = [self._task_conclusion(result), f'任务模式：{mode} · {self.config.run_difficulty}']
+            lines.extend(self._stats.summary_lines(rally=rally))
+            # 主程序按日志记录分行显示，方括号内的标题会高亮。
+            log.info('━━━━━━ [贝果任务总结] ━━━━━━')
+            for line in lines:
+                log.info('%s', line)
+            if sale := self._stats.sale_summary():
+                log.info('%s', sale)
+            log.info('━━━━━━━━━━━━━━━━━━')
         except Exception:
             log.error('输出贝果统计总表失败', exc_info=True)
-        self._report_routes()
-        self._report_rooms()
+            return
         try:
-            self._push_summary(result)
+            if self._stats.finished_rounds:
+                self._push_summary('\n'.join(lines))
         except Exception:
             log.error('推送贝果收益摘要失败', exc_info=True)
 
@@ -304,7 +314,6 @@ class BagelApp(ZApplication):
                 containers=self._round_containers,
             )
             self._route_recorder.append(record)
-            self._route_rounds += 1
             return record
         except Exception:
             log.error('记录贝果路线数据失败', exc_info=True)
@@ -343,28 +352,7 @@ class BagelApp(ZApplication):
         except Exception:
             log.error('发送贝果每局通知失败', exc_info=True)
 
-    def _report_routes(self) -> None:
-        """任务结束输出路线数据汇总表；本次任务没写入记录时不输出，重复调用只输出一次。"""
-        if self._route_reported or self._route_rounds == 0:
-            return
-        self._route_reported = True
-        try:
-            catalog = BagelRouteStore(self.ctx).load_catalog()
-            for line in route_stats.report_lines(self._route_recorder.load(), catalog):
-                log.info('贝果路线数据：%s', line)
-        except Exception:
-            log.error('输出贝果路线数据汇总失败', exc_info=True)
-
-    def _report_rooms(self) -> None:
-        """开房卡任务结束时按房间输出刷卡次数和成功局数；重复调用只输出一次。"""
-        if self._rooms_reported or not self._room_names:
-            return
-        self._rooms_reported = True
-        for room_id, name in self._room_names.items():
-            log.info('贝果开房卡房间「%s」：刷卡 %s 次，成功 %s 局', name,
-                     self._room_swipes.get(room_id, 0), self._room_successes.get(room_id, 0))
-
-    def _push_summary(self, result: OperationResult) -> None:
+    def _push_summary(self, summary: str) -> None:
         """任务结束推送收益摘要，按本应用的「应用」通知设置发送。
 
         摘要是应用结束时的通知，所以归「应用」下拉框管：关闭不发；「节点」为合并时放进通知池，
@@ -380,11 +368,6 @@ class BagelApp(ZApplication):
             self.ctx.notify_config.get_app_detail_mode(self.app_id),
         )
         if plan == notify.SUMMARY_OFF:
-            return
-        # 失败原因常带「；」后的细节，推送只取第一段。
-        stop_reason = None if result.success else str(result.status).split('；')[0]
-        summary = self._stats.summary(stop_reason)
-        if summary is None:
             return
         title = f'{gt("任务")}「{gt(const.APP_NAME)}」{gt("收益统计")}'
         content = f'{title}\n{summary}'
@@ -423,12 +406,9 @@ class BagelApp(ZApplication):
         self._spawn_hud_misses = 0
         self.initial_clear_pending = True
         self.last_return_status = None
-        self._stats = BagelRunStats()
         self._round_ledger = None
         self._round_survey = 0
         self._reset_round_route()
-        self._route_rounds = 0
-        self._route_reported = False
         self._room_names = {}
         self._room_maps = {}
         self._has_rally_run_routes = False
@@ -442,9 +422,6 @@ class BagelApp(ZApplication):
         self._buy_unconfirmed = []
         self._cards_bought = 0
         self._buy_limit_logged = False
-        self._room_swipes = {}
-        self._room_successes = {}
-        self._rooms_reported = False
         self._round_card_swiped = False
         self._warehouse_capacity = None
         self._route_recorder.prune()
@@ -826,7 +803,7 @@ class BagelApp(ZApplication):
             self.failure_retry_pending = False
             log.warning('贝果失败重开：%s；%s', self.failure_reason, self._failure_progress())
         log.info('贝果：准备第 %s 次入场', self.attempts + 1)
-        self._stats.start_round(self.attempts + 1)
+        started = self._stats.clock()
         self._round_ledger = None
         self._round_survey = 0
         self._reset_round_route()
@@ -849,6 +826,7 @@ class BagelApp(ZApplication):
         result = operation.execute()
         if result.success:
             self.attempts += 1
+            self._stats.start_round(self.attempts, started)
             if self._entry_map != map_name:
                 self._map_layers = None
                 self._entry_map = map_name
@@ -898,7 +876,6 @@ class BagelApp(ZApplication):
         if decision == self.STATUS_CONTINUE:
             return self.round_success('继续入场')
         if decision != self.STATUS_BUY_CARDS:
-            log.info('贝果开房卡：%s，任务结束。已成功 %s 局。', self.STATUS_CARDS_OUT, self.success_rounds)
             return self.round_success(self.STATUS_CARDS_OUT)
         return self.round_success(decision)
 
@@ -1027,8 +1004,11 @@ class BagelApp(ZApplication):
         self._round_room = walker.keycard_room_id
         if self._round_room is not None:
             self._stats.set_keycard(self._room_names.get(self._round_room, self._round_room), walker.card_swiped)
-        if self._round_room is not None and walker.card_swiped:
-            self._room_swipes[self._round_room] = self._room_swipes.get(self._round_room, 0) + 1
+        if is_rally and self._stats.current is not None:
+            # 同一地图可同时开启两种策略。只有实际选中路线才计入对应策略。
+            self._stats.current.map_id = self._round_map_id if self._round_map_id in MAPS else None
+            if self._round_route is not None:
+                self._stats.current.strategy = '开房卡' if self._round_room is not None else '跑刀'
         self._round_pickup_presses = walker.pickup_presses
         self._round_needs_organize = walker.needs_backpack_organize
         if walker.last_screenshot is not None:
@@ -1157,8 +1137,6 @@ class BagelApp(ZApplication):
             self.success_rounds += 1
             self.consecutive_failures = 0
             self._stats.set_outcome(stats.OUTCOME_SUCCESS)
-            if self._round_room is not None and self._round_card_swiped:
-                self._room_successes[self._round_room] = self._room_successes.get(self._round_room, 0) + 1
             # 本局之后达到成功上限就要结束，不再核对库存；仅本局执行了开房卡路线时结算后查卡包。
             if not finishing and self._round_room is not None:
                 self._read_card_stock()
@@ -1208,17 +1186,10 @@ class BagelApp(ZApplication):
     def decide_success_rounds(self) -> OperationRoundResult:
         """只有正常走完并通过结算核验的局数计入上限。"""
         if self.config.max_success_rounds > 0 and self.success_rounds >= self.config.max_success_rounds:
-            location = {'已返回贝果入口': '贝果入口', '已返回大世界': '大世界'}.get(self.last_return_status)
-            if location is not None:
-                log.info('已达到成功局数上限：成功 %s 局，已结算并返回%s，任务结束。', self.success_rounds, location)
-            else:
-                log.info('已达到成功局数上限：成功 %s 局，返回结果：%s，任务结束。', self.success_rounds, self.last_return_status or '位置未确认')
             return self.round_success(f'已成功 {self.success_rounds} 局')
         ok, decision = self._card_decision()
         if not ok:
             return self.round_fail(decision)
-        if decision == self.STATUS_CARDS_OUT:
-            log.info('贝果开房卡：%s，任务结束。已成功 %s 局。', self.STATUS_CARDS_OUT, self.success_rounds)
         return self.round_success(decision)
 
     @node_from(from_name='识别出生点', success=False, status=BagelOperation.STATUS_DEFEATED)
@@ -1309,7 +1280,6 @@ class BagelApp(ZApplication):
                         return self._finish_failed_round(returned, '返回入口')
                     return self.round_success(self.STATUS_BUY_CARDS)
                 self._close_round()
-                log.info('贝果开房卡：%s，任务结束。最后一局失败：%s', self.STATUS_CARDS_OUT, self.failure_reason)
                 return self.round_success(self.STATUS_CARDS_OUT)
             self.failure_retry_pending = True
             return self.round_success('继续入场')

@@ -121,7 +121,7 @@ def test_run_stats_keycard_lines() -> None:
         run.start_round(1)
         run.set_outcome(OUTCOME_SUCCESS)
         run.finish_round()
-        assert '开房卡' not in (run.summary(None) or '')
+        assert '开房卡' not in '\n'.join(run.summary_lines(rally=False))
         run.start_round(2)
         run.set_keycard('风蚀公路汽车旅馆二层', True)
         run.set_outcome(OUTCOME_SUCCESS)
@@ -135,8 +135,10 @@ def test_run_stats_keycard_lines() -> None:
     assert ' · 成功 · 风蚀公路汽车旅馆二层 · 用卡 1 · ' in rounds[1]
     assert ' · 失败局 · 无力野人镇芝邦邦餐厅 · 未刷门 · ' in rounds[2]
     run.record_cards_bought(3)
-    summary = run.summary(None)
-    assert summary is not None and '开房卡：用卡 1 张 · 买卡 3 张' in summary
+    summary = run.summary_lines(rally=False)
+    assert '开房卡：用卡 1 张 · 买卡 3 张' in summary
+    assert '风蚀公路汽车旅馆二层 · 刷卡 1 次 · 成功 1 局' in summary
+    assert '无力野人镇芝邦邦餐厅' not in '\n'.join(summary)
 
 
 def test_failures_and_containers_in_route_row(tmp_path: Path) -> None:
