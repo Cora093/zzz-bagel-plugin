@@ -255,6 +255,8 @@ class BagelSpawnPoint:
     """首次安装时默认开启的默认路线标识；None 表示首次安装时不开启任何路线。"""
     difficulties: tuple[str, ...] = ()
     """会出现该出生点的难度；空表示各难度都会出现。"""
+    rally_only: bool = False
+    """是否只在拉力调查模式出现；普通模式不参与出生点识别与统计。"""
 
     @property
     def map_id(self) -> str:
@@ -265,8 +267,10 @@ class BagelSpawnPoint:
         """与某个全局坐标的距离。"""
         return hypot(self.x - x, self.y - y)
 
-    def appears_in(self, difficulty: str | None) -> bool:
+    def appears_in(self, difficulty: str | None, *, rally: bool = False) -> bool:
         """该难度下是否会出现这个出生点；难度未知时一律算出现。"""
+        if self.rally_only and not rally:
+            return False
         return difficulty is None or not self.difficulties or difficulty in self.difficulties
 
     def to_json(self) -> dict[str, Any]:
@@ -279,6 +283,7 @@ class BagelSpawnPoint:
             'x': round(self.x),
             'y': round(self.y),
             'radius': self.radius,
+            'rally_only': self.rally_only,
         }
 
 

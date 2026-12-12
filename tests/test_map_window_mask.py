@@ -38,11 +38,12 @@ def _spawns_data() -> list[dict]:
 
 
 def _spawn_anchors(prefix: str, difficulty: str | None = None) -> list[tuple[str, tuple[int, int], int]]:
-    """按出生点清单生成限定搜索的锚点：所选地图、该难度会出现的出生点，半径取各点的识别半径。"""
+    """按出生点清单生成限定搜索的锚点：所选地图、该难度会出现的普通出生点，半径取各点的识别半径。"""
     return [
         (item['layer'], (item['x'], item['y']), item['radius'])
         for item in _spawns_data()
         if item['layer'].startswith(prefix)
+        and not item.get('rally_only', False)
         and (difficulty is None or difficulty in (item.get('difficulties') or [difficulty]))
     ]
 
@@ -116,8 +117,9 @@ def test_spawn_baseline_anchored_search() -> None:
     """三张地图全部登记出生点在锚定搜索下认回自己；异常图全层不误锁；跨地图锚点拒绝误配。"""
     directory = ROOT / 'docs/materials/spawn_points/baseline'
     spawns = {item['id']: item for item in _spawns_data()}
+    regular_spawns = {sid for sid, item in spawns.items() if not item.get('rally_only', False)}
     index = json.loads((directory / 'index.json').read_text(encoding='utf-8'))
-    assert {record['spawn_id'] for record in index} == set(spawns)
+    assert {record['spawn_id'] for record in index} == regular_spawns
     assert len(_spawn_anchors('黑水基地/')) == 5 and len(_spawn_anchors('黑水基地/', '困难')) == 3
 
     for record in index:

@@ -351,19 +351,24 @@ class BagelRouteStore:
         """
         try:
             data = yaml.safe_load(self.spawn_path.read_text(encoding='utf-8'))
-            spawns = [
-                BagelSpawnPoint(
-                    spawn_id=str(item['id']),
-                    name=str(item['name']),
-                    layer=str(item['layer']),
-                    x=float(item['x']),
-                    y=float(item['y']),
-                    radius=float(item['radius']),
-                    initial_route=item.get('initial_route') or None,
-                    difficulties=tuple(str(value) for value in item.get('difficulties') or ()),
+            spawns = []
+            for item in data['spawn_points']:
+                rally_only = item.get('rally_only', False)
+                if type(rally_only) is not bool:
+                    raise TypeError('rally_only 必须是布尔值')
+                spawns.append(
+                    BagelSpawnPoint(
+                        spawn_id=str(item['id']),
+                        name=str(item['name']),
+                        layer=str(item['layer']),
+                        x=float(item['x']),
+                        y=float(item['y']),
+                        radius=float(item['radius']),
+                        initial_route=item.get('initial_route') or None,
+                        difficulties=tuple(str(value) for value in item.get('difficulties') or ()),
+                        rally_only=rally_only,
+                    )
                 )
-                for item in data['spawn_points']
-            ]
         except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as error:
             raise BagelRouteConfigError(f'出生点清单无法读取：{error}') from error
         ids = [item.spawn_id for item in spawns]
