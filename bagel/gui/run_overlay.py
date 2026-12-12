@@ -41,7 +41,9 @@ MAP_SIZE = 200
 KIND_COLORS: dict[str, QColor] = {
     'beacon': QColor('#7B8CF0'),
     'electronic_safe': QColor('#FFA033'),
+    'electronic_safe_optional': QColor('#FFA033'),
     'mechanical_safe': QColor('#C77DFF'),
+    'mechanical_safe_optional': QColor('#C77DFF'),
     'data_chassis': QColor('#C77DFF'),
     'box': QColor('#4ED07A'),
     'cardboard_box': QColor('#4ED07A'),
@@ -70,7 +72,9 @@ KIND_COLORS: dict[str, QColor] = {
 KIND_LABELS: dict[str, str] = {
     'beacon': '途径点',
     'electronic_safe': '电子箱',
+    'electronic_safe_optional': '电子箱(概率)',
     'mechanical_safe': '机械箱',
+    'mechanical_safe_optional': '机械箱(概率)',
     'data_chassis': '数据机箱',
     'box': '普通箱',
     'cardboard_box': '纸箱',
