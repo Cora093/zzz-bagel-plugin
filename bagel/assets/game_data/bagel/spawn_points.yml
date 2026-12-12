@@ -143,12 +143,3 @@ spawn_points:
     initial_route: null
     difficulties: [高危]
     rally_only: true
-  - id: blackwater_control_hub
-    name: 总控枢纽
-    layer: 黑水基地/Layer01_3
-    x: 157
-    y: 263
-    radius: 16
-    initial_route: null
-    difficulties: [高危]
-    rally_only: true

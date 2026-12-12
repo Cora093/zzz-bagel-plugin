@@ -429,4 +429,3 @@ def test_settle_reads_card_stock_only_for_keycard_route(empty_work_dir: Path) ->
         app.consecutive_failures = 1
         assert app.settle_after_defeat().is_success
         assert fake_check.call_count == 2
-

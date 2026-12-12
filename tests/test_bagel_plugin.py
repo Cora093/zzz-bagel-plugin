@@ -116,7 +116,7 @@ def test_resources_and_default_routes_survive_work_dir_change(empty_work_dir: Pa
     assert hard == ['blackwater_maintenance_tops', 'blackwater_maintenance_sewer', 'blackwater_maintenance_d23']
     normal = [spawn for spawn in spawns if not spawn.rally_only]
     rally = [spawn for spawn in spawns if spawn.rally_only]
-    assert {spawn.spawn_id for spawn in rally} == {'suburb_rally_south', 'janus_commercial_walk', 'blackwater_control_hub'}
+    assert {spawn.spawn_id for spawn in rally} == {'suburb_rally_south', 'janus_commercial_walk'}
     assert all(spawn.appears_in(None) for spawn in normal)
     assert all(not spawn.appears_in('高危') and spawn.appears_in('高危', rally=True) for spawn in rally)
 
