@@ -1021,14 +1021,16 @@ class BagelRouteWalker(BagelOperation):
 
     def spawn_candidates(self) -> list[BagelSpawnPoint]:
         """出生点识别参与比较的出生点：本局难度会出现的那些；试跑只比较路线所在地图。"""
-        trial_map = next(
-            (spawn.map_id for spawn in self.spawns
+        trial_spawn = next(
+            (spawn for spawn in self.spawns
              if self.trial_route is not None and spawn.spawn_id == self.trial_route.spawn_id),
             None,
         )
+        rally = trial_spawn is not None and trial_spawn.rally_only
         return [
             spawn for spawn in self.spawns
-            if spawn.appears_in(self.difficulty) and (trial_map is None or spawn.map_id == trial_map)
+            if spawn.appears_in(self.difficulty, rally=rally)
+            and (trial_spawn is None or spawn.map_id == trial_spawn.map_id)
         ]
 
     def locate_at_spawns(self, candidates: list[BagelSpawnPoint]) -> tuple[float, float] | None:
