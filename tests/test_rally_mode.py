@@ -444,6 +444,55 @@ def test_route_stats_renders_rally_mode_and_rally_only_spawns(empty_work_dir: Pa
     assert rally_spawn.name in joined
 
 
+@pytest.mark.parametrize('failed_maps', [(MAP_JANUS,), (MAP_OUTSKIRTS,), (MAP_JANUS, MAP_OUTSKIRTS)])
+def test_rally_rechecks_incomplete_stock_before_buying_or_entering(
+    empty_work_dir: Path, failed_maps: tuple[str, ...],
+) -> None:
+    """结算缺任一地图的库存时，先在备战重读，不能按旧库存补卡、结束或选房。"""
+    config = BagelConfig(0, 'rally_stock_retry')
+    config.mode = MODE_RALLY
+    config.rally_map_modes = {MAP_JANUS: (RALLY_ACTION_KEYCARD,), MAP_OUTSKIRTS: (RALLY_ACTION_KEYCARD,)}
+    config.keycard_rooms = ['a', 'b']
+    config.max_success_rounds = 0
+    app = bagel_app.BagelApp(Mock(), config, Mock())
+    app._room_names = {'a': '房间甲', 'b': '房间乙'}
+    app._room_maps = {'a': MAP_JANUS, 'b': MAP_OUTSKIRTS}
+    app._spawn_rooms = {'x': ['a'], 'y': ['b']}
+    app._round_room = 'a'
+    app._stock_known = True
+    app._card_stocks = {'a': 1, 'b': 0}
+    app.screenshot = Mock()
+    app.round_by_find_area = Mock(return_value=Mock(is_success=False))
+
+    # 没有可用卡也属于有效读数，只有整页读取失败才缺少该页的房间。
+    results = [
+        OperationResult(False, '读取失败') if map_id in failed_maps else
+        OperationResult(False, BagelCheckKeycard.STATUS_NONE_AVAILABLE, data=KeycardStock({room_id: 0}, (50, 200)))
+        for room_id, map_id in app._room_maps.items()
+    ]
+    with patch.object(bagel_app, 'BagelCheckKeycard') as check:
+        check.return_value.execute.side_effect = results
+        app._read_card_stock()
+    assert not app._stock_known
+    assert app._card_stocks == {
+        room_id: None if map_id in failed_maps else 0 for room_id, map_id in app._room_maps.items()
+    }
+    assert app._available_rooms() == []
+    assert not app._cards_out()
+    assert app.decide_success_rounds().status == app.STATUS_CONTINUE
+    config.auto_buy_keycard = True
+    assert app._purchase_orders() == []
+    assert app.decide_success_rounds().status == app.STATUS_CONTINUE
+
+    config.auto_buy_keycard = False
+    with patch.object(bagel_app, 'BagelEnter') as enter:
+        enter.return_value.card_stock = KeycardStock({'a': 0, 'b': 2}, (50, 200))
+        enter.return_value.execute.return_value = OperationResult(True, '已入场')
+        assert app.enter().is_success
+        assert enter.call_args.kwargs['check_card_stock'] is True
+    assert app._stock_known and app._available_rooms() == ['b']
+
+
 def test_settle_reads_card_stock_only_for_keycard_route(empty_work_dir: Path) -> None:
     """结算后仅当本局实际执行了开房卡路线时才查卡包；跑刀局或未选定房卡路线失败时均不查。"""
     ctx = Mock()

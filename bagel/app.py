@@ -150,9 +150,9 @@ class BagelApp(ZApplication):
         self._spawn_names: dict[str, str] = {}
         """开房卡模式：出生点标识 -> 显示名称，用于日志。"""
         self._card_stocks: dict[str, int | None] = {}
-        """开房卡模式：最近一次核对到的各房间门禁卡持有张数（卡包读数）；未知为 None，按可用处理。"""
+        """已选房间的门禁卡持有张数。所有地图核对完成后，张数未知的房间按可用处理。"""
         self._stock_known: bool = False
-        """开房卡模式：最近一次核对是否读到库存；为 False 时下次入场前在备战核对。"""
+        """本次核对是否覆盖所有已选房间。缺少任一地图的读数时，下次入场前在备战重新核对。"""
         self._swipe_disabled: set[str] = set()
         """开房卡模式：本次运行刷卡处显示没卡的房间；买到卡之前不再去，读到有卡也不恢复。"""
         self._buy_pending: dict[str, int] = {}
@@ -685,6 +685,8 @@ class BagelApp(ZApplication):
 
         可用卡多的在前，张数未知的排最后，一样多时按房间清单顺序；路线执行器按出生点取第一个开了入口段的。
         """
+        if not self._stock_known:
+            return []
         rooms = [
             room_id for room_id in self._room_names
             if room_id not in self._swipe_disabled and ((usable := self._usable(room_id)) is None or usable > 0)
@@ -718,7 +720,7 @@ class BagelApp(ZApplication):
 
         没开自动买卡、没有无房可去的出生点、额度用完或仓库没空位时为空。
         """
-        if not self._uses_keycard() or not self.config.auto_buy_keycard:
+        if not self._uses_keycard() or not self._stock_known or not self.config.auto_buy_keycard:
             return []
         rooms = self._rooms_to_buy()
         if not rooms:
@@ -734,15 +736,16 @@ class BagelApp(ZApplication):
         return plan_keycard_orders(needs, quota, self._warehouse_capacity)
 
     def _cards_out(self) -> bool:
-        """开房卡／拉力模式已选房间都没有可用的卡；启动检查读出房间之前恒为 False。"""
-        return self._uses_keycard() and bool(self._room_names) and not self._available_rooms()
+        """仅在所有地图核对完成后判定已选房间是否都没有可用的卡。"""
+        return self._uses_keycard() and self._stock_known and bool(self._room_names) and not self._available_rooms()
 
     def _apply_stock(self, stock: KeycardStock) -> None:
         """记下一次卡包读数，并核对自动买过卡的房间张数是否增加；刷卡处显示没卡的房间仍停用。"""
-        self._stock_known = True
+        # 卡包页读完会返回该页全部房间，个别张数看不清时值为 None。缺键表示整页未读完，不能沿用旧张数。
+        self._stock_known = self._room_names.keys() <= stock.counts.keys()
+        self._card_stocks = {room_id: stock.counts.get(room_id) for room_id in self._room_names}
         self._warehouse_capacity = stock.capacity
         for room_id, count in stock.counts.items():
-            self._card_stocks[room_id] = count
             if count is None or room_id not in self._buy_pending:
                 continue
             before = self._buy_pending.pop(room_id)
@@ -762,6 +765,8 @@ class BagelApp(ZApplication):
         if self._buy_unconfirmed:
             names = '、'.join(self._room_names.get(room_id, room_id) for room_id in self._buy_unconfirmed)
             return False, f'自动买卡后「{names}」的门禁卡张数没有增加，停止任务；请到仓库核对门禁卡和齿轮硬币'
+        if not self._stock_known:
+            return True, self.STATUS_CONTINUE
         orders = self._purchase_orders()
         if orders:
             log.info('贝果开房卡：%s 能去的房间都没有可用的卡，准备去商店给 %s 补卡',
@@ -861,14 +866,13 @@ class BagelApp(ZApplication):
     def _read_card_stock(self) -> None:
         """开房卡／拉力模式：本局执行了开房卡路线时，结算入仓后就地读卡包里各已选房间的卡张数。
 
-        本局为跑刀路线或未进入开房卡路线时跳过；一个房间都没读到时只写日志，下一局入场前在备战再核对一次。
+        跑刀局或未进入开房卡路线时跳过。任一地图读取失败时保留其他地图的读数，下一局入场前重新核对。
         """
         if not self._uses_keycard() or not self._room_names or self._round_room is None:
             return
         self.screenshot()
         merged_counts: dict[str, int | None] = {}
         capacity: tuple[int, int] | None = None
-        any_read = False
         for map_id, rooms in self._card_rooms_by_map():
             result = BagelCheckKeycard(
                 self.ctx, map_id, rooms, from_prepare=False,
@@ -879,12 +883,9 @@ class BagelApp(ZApplication):
                 merged_counts.update(result.data.counts)
                 if result.data.capacity is not None:
                     capacity = result.data.capacity
-                any_read = True
             else:
-                self._stock_known = False
                 log.warning('贝果开房卡：结算后读%s卡包未完成（%s），下一局入场前再读', map_id, result.status)
-        if any_read:
-            self._apply_stock(KeycardStock(merged_counts, capacity))
+        self._apply_stock(KeycardStock(merged_counts, capacity))
 
     @node_from(from_name='零携带入场', status=STATUS_CARDS_OUT, ignore_status=False)
     @node_from(from_name='没有门禁卡退出', status=STATUS_CARDS_OUT, ignore_status=False)
