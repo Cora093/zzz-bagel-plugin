@@ -5,6 +5,7 @@
 # initial_route：首次使用时默认开启的默认路线标识；null 表示不开启。
 # difficulties：会出现该出生点的难度（常规、困难、高危）；省略表示各难度都会出现。
 #   出生点识别只在本局难度会出现的出生点之间比较。
+# rally_only：是否只在拉力调查模式出现；省略表示普通模式也会出现。
 version: 1
 spawn_points:
   - id: janus_video_store
@@ -124,3 +125,21 @@ spawn_points:
     radius: 16
     initial_route: 仓储区左下角-默认
     difficulties: [高危]
+  - id: suburb_rally_south
+    name: 绮梦沙滩
+    layer: 城郊幻境/05_1_1
+    x: 644
+    y: 835
+    radius: 16
+    initial_route: null
+    difficulties: [高危]
+    rally_only: true
+  - id: janus_commercial_walk
+    name: 商业步道
+    layer: 雅努斯幻境/Custom
+    x: 585
+    y: 1478
+    radius: 16
+    initial_route: null
+    difficulties: [高危]
+    rally_only: true

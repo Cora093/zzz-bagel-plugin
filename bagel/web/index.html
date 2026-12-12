@@ -53,6 +53,7 @@
   .group-head.active { background: #dceafd; }
   .group-head .count { margin-left: auto; color: #6f839b; font-size: 12px; }
   .group-head .problem { color: #b83838; font-size: 12px; }
+  .group-head .rally-tag { font-size: 11px; color: #365f91; background: #e8f0fb; padding: 1px 5px; border-radius: 3px; }
   .spawnNumber { width: 20px; height: 20px; display: grid; place-items: center; border: 1px solid #afc0d4; border-radius: 4px; font-size: 11px; color: #59718e; background: #fff; flex: none; }
   .coord-hint { font-size: 12px; color: #6b7684; font-variant-numeric: tabular-nums; }
   .group-route { display: flex; align-items: center; gap: 7px; padding: 8px 14px 8px 42px; border-bottom: 1px solid #e5ecf4; cursor: pointer; background: #fff; }
@@ -1040,6 +1041,7 @@ function renderRouteList() {
     const owned = routesForSpawn(s.spawn_id);
     head.innerHTML = '<span class="spawnNumber' + (s.isRoom ? ' room' : '') + '">' + (s.isRoom ? '卡' : i + 1) + '</span>'
       + '<strong>' + escapeHtml(s.name) + '</strong>'
+      + (s.rally_only ? '<span class="rally-tag" title="仅拉力调查模式出现">拉力</span>' : '')
       + '<span class="coord-hint">(' + s.x + ', ' + s.y + ')</span>'
       + (s.problem ? '<span class="problem" title="' + escapeHtml(s.problem) + '">选择无效</span>' : '')
       + '<span class="count">' + owned.length + (s.isRoom ? ' 条房间段 ' : ' 条路线 ') + (expanded ? '▾' : '▸') + '</span>';
