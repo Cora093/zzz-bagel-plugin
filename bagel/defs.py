@@ -97,6 +97,7 @@ DEFAULT_LOW_PRIORITY_ITEMS: dict[str, tuple[str, ...]] = {
 # 低出货跳过：路线点类型 -> 出货格数上限，不超过上限就直接关面板，不搬运也不全部拾取。
 LOW_YIELD_SKIP_MAX: dict[str, int] = {
     'mechanical_safe': 3,
+    'mechanical_safe_optional': 3,
     'data_chassis': 3,
     'briefcase': 1,
 }
