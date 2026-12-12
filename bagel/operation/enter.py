@@ -30,6 +30,7 @@ from ..vision.screen import (
     zero_containers,
 )
 from .check_keycard import BagelCheckKeycard, KeycardStock
+from .claim_auction_coin import BagelClaimAuctionCoin
 from .clear_loadout import LOADOUT_CENTERS, BagelClearLoadout
 from .exit import BagelExit
 from .go_back import BagelReturn
@@ -69,6 +70,7 @@ class BagelEnter(BagelOperation):
         check_card_stock: bool = False, card_rooms: Sequence[tuple[str, str]] = (), card_reserve: int = 0,
         card_unavailable: Collection[str] = (), card_need_groups: Sequence[Collection[str]] = (),
         card_buy_pending: Mapping[str, int] | None = None,
+        claim_daily_auction_coin: bool = False,
     ) -> None:
         """正式应用首次入场允许清空并重建快捷手册入口；独立工具默认复用现有贝果页。
 
@@ -80,9 +82,16 @@ class BagelEnter(BagelOperation):
             card_unavailable: 照常读张数、但不算作可用的房间。
             card_need_groups: 各出生点能去的房间；某组都没有可用的卡时不入场，由调用方先买卡。
             card_buy_pending: 已自动买卡、尚未核验到账的房间 -> 买前张数；入场前必须读清并确认增加。
+            claim_daily_auction_coin: 首次来到贝果计划-主页面时是否先进入拍卖大亨领取每日竞拍硬币。
         """
         timeout = 660 if allow_clear_loadout else 240
-        super().__init__(ctx, op_name='贝果-入场', timeout_seconds=timeout + (120 if check_card_stock else 0))
+        super().__init__(
+            ctx,
+            op_name='贝果-入场',
+            timeout_seconds=timeout + (120 if check_card_stock else 0) + (45 if claim_daily_auction_coin else 0),
+        )
+        self.claim_daily_auction_coin: bool = claim_daily_auction_coin
+        self.auction_coin_claimed: bool = False
         self.card_rooms: tuple[tuple[str, str], ...] = tuple(card_rooms)
         self.card_reserve: int = card_reserve
         self.card_unavailable: frozenset[str] = frozenset(card_unavailable)
@@ -139,6 +148,7 @@ class BagelEnter(BagelOperation):
         self._resume_check = False
         self.card_stock = None
         self.stock_checked = False
+        self.auction_coin_claimed = False
 
     def _map_state(self) -> str:
         """读选图页：``ok`` 地图与难度都对，``wrong`` 明确选错，``unknown`` 读数不明。"""
@@ -344,6 +354,22 @@ class BagelEnter(BagelOperation):
 
     @node_from(from_name='从快捷手册进入贝果')
     @node_from(from_name='打开贝果主页面')
+    @operation_node(name='领取每日竞拍硬币', screenshot_before_round=False)
+    def claim_daily_auction_coin_step(self) -> OperationRoundResult:
+        """每日首次进入贝果主页面时，进拍卖大亨领取每日竞拍硬币后返回主页面。"""
+        if not self.claim_daily_auction_coin or self.auction_coin_claimed:
+            return self.round_success()
+        self.screenshot()
+        if not self._at_main_page():
+            return self.round_success()
+        result = BagelClaimAuctionCoin(self.ctx).execute()
+        self.screenshot()
+        if result.success:
+            self.auction_coin_claimed = True
+            return self.round_success(result.status)
+        return self.round_by_op_result(result)
+
+    @node_from(from_name='领取每日竞拍硬币')
     @operation_node(name='打开贝果选图', timeout_seconds=20)
     def open_map(self) -> OperationRoundResult:
         """只接受主页面或选图页，不从未知备战直接进局。"""
