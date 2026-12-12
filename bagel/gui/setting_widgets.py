@@ -5,7 +5,9 @@ from __future__ import annotations
 from one_dragon_qt.widgets.adapter_init_mixin import AdapterInitMixin
 from PySide6 import QtCore
 from PySide6.QtCore import (
+    QPointF,
     QRectF,
+    QSize,
     Qt,
     Signal,
 )
@@ -13,6 +15,7 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QPainter,
+    QPainterPath,
     QPaintEvent,
     QPen,
     QResizeEvent,
@@ -39,6 +42,7 @@ from qfluentwidgets import (
     IndicatorPosition,
     RadioButton,
     SegmentedWidget,
+    SimpleCardWidget,
     SpinBox,
     StrongBodyLabel,
     SwitchButton,
@@ -48,6 +52,7 @@ from qfluentwidgets import (
     setFont,
     themeColor,
 )
+from qfluentwidgets.components.settings.expand_setting_card import GroupSeparator
 
 from ..config import (
     BagelCleanMode,
@@ -57,6 +62,10 @@ from ..defs import (
     CLEAN_MODE_DEFAULT,
     CLEAN_QUALITIES,
     CLEAN_TYPES,
+    MAPS,
+    RALLY_ACTION_KEYCARD,
+    RALLY_ACTION_RUN,
+    RALLY_ACTIONS,
 )
 
 QUALITY_COLORS: dict[str, tuple[tuple[str, str, str], tuple[str, str, str]]] = {
@@ -507,6 +516,29 @@ class ElidedCaption(CaptionLabel):
         self.setText(self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, self.width()))
 
 
+class _FlowHost(QWidget):
+    """承接流式布局的容器：按当前宽度计算换行后的高度，避免胶囊被截断。"""
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        layout = self.layout()
+        if layout is not None and layout.hasHeightForWidth() and self.width() > 0:
+            hint.setHeight(layout.totalHeightForWidth(self.width()))
+        return hint
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        layout = self.layout()
+        if layout is not None and layout.hasHeightForWidth() and self.width() > 0:
+            hint.setHeight(layout.totalHeightForWidth(self.width()))
+        return hint
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self.updateGeometry()
+
+
 class ModeChoiceCard(CardWidget):
     """运行模式的选择卡：图标、名称、单选圈、简介和适用范围标签。选中时描主题色边框。"""
 
@@ -521,7 +553,7 @@ class ModeChoiceCard(CardWidget):
         self.key: str = key
         self._selected: bool = False
         self.setBorderRadius(8)
-        self.setMinimumHeight(104)
+        self.setMinimumHeight(112)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(f'运行模式-{title}')
         icon_widget = IconWidget(icon, self)
@@ -532,9 +564,13 @@ class ModeChoiceCard(CardWidget):
         self._radio.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._desc: CaptionLabel = CaptionLabel(self)
         self._desc.setWordWrap(True)
-        self._tags: QHBoxLayout = QHBoxLayout()
-        self._tags.setSpacing(6)
-        self._tags.addStretch(1)
+        self._tags_host: _FlowHost = _FlowHost(self)
+        self._tags_host.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._tags: FlowLayout = FlowLayout(self._tags_host, needAni=False)
+        self._tags.setContentsMargins(0, 0, 0, 0)
+        self._tags.setHorizontalSpacing(6)
+        self._tags.setVerticalSpacing(6)
+        self._tag_widgets: list[StatePill] = []
         top = QHBoxLayout()
         top.setSpacing(8)
         top.addWidget(icon_widget)
@@ -547,19 +583,22 @@ class ModeChoiceCard(CardWidget):
         layout.addLayout(top)
         layout.addWidget(self._desc)
         layout.addStretch(1)
-        layout.addLayout(self._tags)
+        layout.addWidget(self._tags_host)
 
     def set_content(self, desc: str, tags: tuple[str, ...]) -> None:
         """设置简介和适用范围标签。"""
         self._desc.setText(desc)
-        while self._tags.count() > 1:
-            item = self._tags.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
-        for index, text in enumerate(tags):
-            pill = StatePill(self, dot=False)
+        for pill in self._tag_widgets:
+            self._tags.removeWidget(pill)
+            pill.hide()
+            pill.deleteLater()
+        self._tag_widgets = []
+        for text in tags:
+            pill = StatePill(self._tags_host, dot=False)
             pill.set_state(text, 'neutral')
-            self._tags.insertWidget(index, pill)
+            self._tags.addWidget(pill)
+            self._tag_widgets.append(pill)
+        self._tags_host.updateGeometry()
 
     def set_selected(self, selected: bool) -> None:
         """切换选中状态，不发出信号。"""
@@ -626,14 +665,14 @@ class CollapseHeader(CardWidget):
 
 
 class RoomCheckList(QWidget):
-    """开房卡房间列表：所选地图的房间逐行勾选，不分先后，行右侧写可去的出生点。至少保留 1 个。"""
+    """开房卡房间列表：多图时按地图分组，每张地图至少保留一个已选房间。"""
 
     changed = Signal(list)
-    """勾选变化后发出，参数为按房间清单顺序的已选房间标识。"""
+    """勾选变化后发出，参数为按显示顺序排列的已选房间标识。"""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self._rooms: list[tuple[str, str]] = []
+        self._groups: dict[str, list[tuple[str, str]]] = {}
         self._boxes: dict[str, CheckBox] = {}
         self._spawns: dict[str, str] = {}
         """房间标识 → 可去的出生点说明；没有的房间不显示。"""
@@ -642,33 +681,41 @@ class RoomCheckList(QWidget):
         self._layout.setSpacing(2)
 
     def set_rooms(
-        self, rooms: list[tuple[str, str]], selected: list[str], spawns: dict[str, str] | None = None,
+        self, groups: dict[str, list[tuple[str, str]]], selected: list[str], spawns: dict[str, str] | None = None,
     ) -> None:
         """换一组房间和勾选，不发出信号。
 
         Args:
-            rooms: 可选房间 ``(标识, 显示名称)``，按房间清单顺序。
-            selected: 已选房间标识；不在 ``rooms`` 里的忽略。
+            groups: 地图名到房间列表的映射，组内 ``(标识, 显示名称)`` 按房间清单顺序排列。
+            selected: 已选房间标识，忽略当前各组之外的房间。
             spawns: 各房间可去的出生点说明，显示在行右侧。
         """
-        self._rooms = list(rooms)
+        self._groups = groups
         self._spawns = dict(spawns or {})
         while self._layout.count():
             item = self._layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
         self._boxes = {}
-        for room_id, name in self._rooms:
-            self._layout.addWidget(self._make_row(room_id, name, room_id in selected))
+        for map_id, rooms in groups.items():
+            if len(groups) > 1:
+                if self._layout.count():
+                    self._layout.addWidget(GroupSeparator(self))
+                title = StrongBodyLabel(map_id, self)
+                title.setContentsMargins(0, 6, 0, 4)
+                self._layout.addWidget(title)
+            for room_id, name in rooms:
+                self._layout.addWidget(self._make_row(room_id, name, room_id in selected))
         self._sync_enabled()
 
     def selected(self) -> list[str]:
-        """按房间清单顺序的已选房间。"""
-        return [room_id for room_id, _name in self._rooms if self._boxes[room_id].isChecked()]
+        """按显示顺序返回各组的已选房间。"""
+        return [room_id for room_id, box in self._boxes.items() if box.isChecked()]
 
     def set_checked(self, room_id: str, checked: bool) -> None:
-        """勾选或取消一个房间，和用户点击一样发出信号；只剩 1 个时不能取消。"""
+        """勾选或取消一个房间，和用户点击一样发出信号；组内只剩 1 个时不能取消。"""
         box = self._boxes.get(room_id)
         if box is not None and box.isEnabled():
             box.setChecked(checked)
@@ -677,7 +724,7 @@ class RoomCheckList(QWidget):
         """一行：勾选框（带房间名）、可去的出生点。"""
         row = QWidget(self)
         layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 2, 0, 2)
+        layout.setContentsMargins(16 if len(self._groups) > 1 else 0, 2, 0, 2)
         layout.setSpacing(10)
         box = CheckBox(name, row)
         box.setChecked(checked)
@@ -694,11 +741,264 @@ class RoomCheckList(QWidget):
         return row
 
     def _sync_enabled(self) -> None:
-        """只剩 1 个已选房间时，它的勾选框不能取消。"""
-        selected = self.selected()
-        for room_id, box in self._boxes.items():
-            box.setEnabled(len(selected) != 1 or room_id not in selected)
+        """每张开启开房卡的地图都需要房间，其他组的勾选不能解除本组的限制。"""
+        for rooms in self._groups.values():
+            boxes = [self._boxes[room_id] for room_id, _name in rooms]
+            checked = sum(box.isChecked() for box in boxes)
+            for box in boxes:
+                box.setEnabled(checked != 1 or not box.isChecked())
 
     def _on_toggled(self) -> None:
         self._sync_enabled()
         self.changed.emit(self.selected())
+
+
+class _RallyOptionButton(QPushButton):
+    """拉力模式策略表中的单个策略按钮：选中描主题色边框，不可用时置灰。"""
+
+    def __init__(self, text: str, *, multi: bool, parent: QWidget) -> None:
+        super().__init__(text, parent)
+        self._multi: bool = multi
+        self._hovered: bool = False
+        self.setCheckable(True)
+        self.setFixedHeight(34)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        setFont(self, 13)
+        qconfig.themeChanged.connect(self.update)
+
+    def setEnabled(self, enabled: bool) -> None:
+        """禁用时恢复普通指针并重绘置灰态。"""
+        super().setEnabled(enabled)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def enterEvent(self, event: QtCore.QEnterEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        """自绘圆角胶囊框、多选/单选指示器与文字，自动适配明暗主题与禁用态。"""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        dark = isDarkTheme()
+        enabled = self.isEnabled()
+        checked = self.isChecked() and enabled
+        accent = themeColor()
+
+        if checked:
+            fill = QColor(accent.red(), accent.green(), accent.blue(), 34 if dark else 22)
+            border = accent
+            border_width = 1.5
+            text_color = QColor('#ffffff') if dark else QColor('#1a1a1a')
+        elif not enabled:
+            fill = QColor(255, 255, 255, 5) if dark else QColor(0, 0, 0, 5)
+            border = QColor(255, 255, 255, 18) if dark else QColor(0, 0, 0, 18)
+            border_width = 1.0
+            text_color = QColor(255, 255, 255, 76) if dark else QColor(0, 0, 0, 82)
+        else:
+            alpha = 18 if self._hovered else 8
+            fill = QColor(255, 255, 255, alpha) if dark else QColor(0, 0, 0, alpha)
+            border = QColor(255, 255, 255, 42 if self._hovered else 30) if dark else QColor(
+                0, 0, 0, 48 if self._hovered else 32,
+            )
+            border_width = 1.0
+            text_color = QColor('#e6e6e6') if dark else QColor('#262626')
+
+        rect = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        painter.setPen(QPen(border, border_width))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(rect, 6.0, 6.0)
+
+        # 左侧指示器：跑刀／开房卡为可多选圆角方框，跳过为互斥圆圈。
+        size = 14.0
+        iy = (self.height() - size) / 2.0
+        indicator = QRectF(12.0, iy, size, size)
+        if self._multi:
+            if checked:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(accent)
+                painter.drawRoundedRect(indicator, 3.5, 3.5)
+                check_ink = QColor('#111111') if accent.lightness() > 145 else QColor('#ffffff')
+                pen = QPen(check_ink, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                path = QPainterPath(QPointF(indicator.left() + 3.2, indicator.center().y() + 0.2))
+                path.lineTo(QPointF(indicator.left() + 5.8, indicator.bottom() - 3.3))
+                path.lineTo(QPointF(indicator.right() - 2.9, indicator.top() + 3.6))
+                painter.drawPath(path)
+            else:
+                ring_color = (
+                    QColor(255, 255, 255, 55 if not enabled else 110)
+                    if dark else QColor(0, 0, 0, 55 if not enabled else 100)
+                )
+                painter.setPen(QPen(ring_color, 1.2))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(indicator, 3.5, 3.5)
+        elif checked:
+            painter.setPen(QPen(accent, 1.6))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(indicator)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(accent)
+            painter.drawEllipse(indicator.adjusted(3.6, 3.6, -3.6, -3.6))
+        else:
+            ring_color = QColor(255, 255, 255, 110) if dark else QColor(0, 0, 0, 100)
+            painter.setPen(QPen(ring_color, 1.2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(indicator)
+
+        painter.setPen(text_color)
+        painter.setFont(self.font())
+        text_rect = QRectF(34.0, 0.0, max(0.0, self.width() - 42.0), float(self.height()))
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
+
+
+class RallyMapMatrix(SimpleCardWidget):
+    """拉力模式分地图策略表：每张地图可同时开启跑刀与开房卡，或互斥选择跳过；未开路线项置灰。"""
+
+    SKIP_KEY: str = 'skip'
+    changed = Signal(dict)
+    """策略变更时发出，参数为 ``{地图名: ('run', ...)}``（跳过为空元组）。"""
+
+    _MAP_COL_WIDTH: int = 160
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setBorderRadius(8)
+        self._modes: dict[str, tuple[str, ...]] = dict.fromkeys(MAPS, ())
+        self._buttons: dict[tuple[str, str], _RallyOptionButton] = {}
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        header = QWidget(self)
+        header_row = QHBoxLayout(header)
+        header_row.setContentsMargins(16, 10, 16, 10)
+        header_row.setSpacing(10)
+        map_head = CaptionLabel('地图', header)
+        map_head.setFixedWidth(self._MAP_COL_WIDTH)
+        header_row.addWidget(map_head)
+        for title in ('跑刀', '开房卡', '跳过'):
+            label = CaptionLabel(title, header)
+            header_row.addWidget(label, 1)
+        layout.addWidget(header)
+
+        for map_id in MAPS:
+            layout.addWidget(GroupSeparator(self))
+            row_widget = QWidget(self)
+            row_layout = QHBoxLayout(row_widget)
+            row_layout.setContentsMargins(16, 8, 16, 8)
+            row_layout.setSpacing(10)
+
+            map_cell = QWidget(row_widget)
+            map_cell.setFixedWidth(self._MAP_COL_WIDTH)
+            map_box = QHBoxLayout(map_cell)
+            map_box.setContentsMargins(0, 0, 0, 0)
+            map_box.setSpacing(8)
+            icon = IconWidget(FluentIcon.GLOBE, map_cell)
+            icon.setFixedSize(16, 16)
+            map_box.addWidget(icon)
+            map_box.addWidget(BodyLabel(map_id, map_cell))
+            map_box.addStretch(1)
+            row_layout.addWidget(map_cell)
+
+            for key, label, multi in (
+                (RALLY_ACTION_RUN, '跑刀', True),
+                (RALLY_ACTION_KEYCARD, '开房卡', True),
+                (self.SKIP_KEY, '跳过', False),
+            ):
+                btn = _RallyOptionButton(label, multi=multi, parent=row_widget)
+                btn.setAccessibleName(f'拉力-{map_id}-{label}')
+                btn.clicked.connect(
+                    lambda _checked=False, target_map=map_id, target_key=key: self._on_clicked(target_map, target_key),
+                )
+                row_layout.addWidget(btn, 1)
+                self._buttons[(map_id, key)] = btn
+            layout.addWidget(row_widget)
+
+        layout.addWidget(GroupSeparator(self))
+        footer = QWidget(self)
+        footer_row = QHBoxLayout(footer)
+        footer_row.setContentsMargins(16, 8, 16, 10)
+        hint = CaptionLabel(
+            '同一地图可同时开启跑刀与开房卡；同出生点两种路线均开启时优先使用跑刀路线。未在路线编辑器中开启的模式会置灰。',
+            footer,
+        )
+        hint.setWordWrap(True)
+        footer_row.addWidget(hint)
+        layout.addWidget(footer)
+
+    def button(self, map_id: str, action: str) -> _RallyOptionButton:
+        """取指定地图和策略列（``run`` / ``keycard`` / ``skip``）对应的按钮。"""
+        return self._buttons[(map_id, action)]
+
+    def set_state(
+        self,
+        modes: dict[str, tuple[str, ...]],
+        availability: dict[str, tuple[bool, bool]],
+        reasons: dict[str, tuple[str, str]],
+    ) -> None:
+        """刷新三张地图的选中与可用态，不发出变更信号。"""
+        self._modes = {
+            map_id: tuple(action for action in RALLY_ACTIONS if action in modes.get(map_id, ()))
+            for map_id in MAPS
+        }
+        for map_id in MAPS:
+            can_run, can_keycard = availability.get(map_id, (False, False))
+            run_reason, keycard_reason = reasons.get(map_id, ('', ''))
+            run_btn = self._buttons[(map_id, RALLY_ACTION_RUN)]
+            keycard_btn = self._buttons[(map_id, RALLY_ACTION_KEYCARD)]
+            skip_btn = self._buttons[(map_id, self.SKIP_KEY)]
+
+            active = self._modes[map_id]
+            run_on = can_run and RALLY_ACTION_RUN in active
+            keycard_on = can_keycard and RALLY_ACTION_KEYCARD in active
+            self._modes[map_id] = tuple(
+                action for action, on in (
+                    (RALLY_ACTION_RUN, run_on),
+                    (RALLY_ACTION_KEYCARD, keycard_on),
+                ) if on
+            )
+            with QtCore.QSignalBlocker(run_btn), QtCore.QSignalBlocker(keycard_btn), QtCore.QSignalBlocker(skip_btn):
+                run_btn.setEnabled(can_run)
+                run_btn.setToolTip('' if can_run else run_reason)
+                run_btn.setChecked(run_on)
+                keycard_btn.setEnabled(can_keycard)
+                keycard_btn.setToolTip('' if can_keycard else keycard_reason)
+                keycard_btn.setChecked(keycard_on)
+                skip_btn.setEnabled(True)
+                skip_btn.setChecked(not run_on and not keycard_on)
+            run_btn.update()
+            keycard_btn.update()
+            skip_btn.update()
+
+    def _on_clicked(self, map_id: str, key: str) -> None:
+        """处理单个按钮点击：跑刀与开房卡可同时开启，跳过与之互斥，全取消自动回落跳过。"""
+        run_btn = self._buttons[(map_id, RALLY_ACTION_RUN)]
+        keycard_btn = self._buttons[(map_id, RALLY_ACTION_KEYCARD)]
+        skip_btn = self._buttons[(map_id, self.SKIP_KEY)]
+        current = set(self._modes.get(map_id, ()))
+        if key == self.SKIP_KEY:
+            current.clear()
+        elif key in current:
+            current.remove(key)
+        else:
+            current.add(key)
+        new_actions = tuple(action for action in RALLY_ACTIONS if action in current)
+        self._modes[map_id] = new_actions
+        with QtCore.QSignalBlocker(run_btn), QtCore.QSignalBlocker(keycard_btn), QtCore.QSignalBlocker(skip_btn):
+            run_btn.setChecked(RALLY_ACTION_RUN in new_actions)
+            keycard_btn.setChecked(RALLY_ACTION_KEYCARD in new_actions)
+            skip_btn.setChecked(not new_actions)
+        run_btn.update()
+        keycard_btn.update()
+        skip_btn.update()
+        self.changed.emit(dict(self._modes))

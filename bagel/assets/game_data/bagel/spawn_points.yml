@@ -131,7 +131,7 @@ spawn_points:
     x: 644
     y: 835
     radius: 16
-    initial_route: null
+    initial_route: 绮梦沙滩-拉力跑刀
     difficulties: [高危]
     rally_only: true
   - id: janus_commercial_walk
@@ -140,6 +140,6 @@ spawn_points:
     x: 585
     y: 1478
     radius: 16
-    initial_route: null
+    initial_route: 商业步道-拉力
     difficulties: [高危]
     rally_only: true

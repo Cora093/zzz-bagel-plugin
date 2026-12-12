@@ -89,7 +89,8 @@ def _app(reserve: int = 0, auto_buy: bool = True) -> bagel_app.BagelApp:
     app._room_names = {'a': '房间甲', 'b': '房间乙', 'c': '房间丙'}
     app._spawn_rooms = {'x': ['a', 'b'], 'y': ['c']}
     app._spawn_names = {'x': '出生点X', 'y': '出生点Y'}
-    app._card_stocks = dict.fromkeys(app._room_names)
+    # 这些用例从入场核对完成后开始，房间张数可未知，卡包页已读完。
+    app._apply_stock(KeycardStock(dict.fromkeys(app._room_names), None))
     return app
 
 
@@ -274,7 +275,7 @@ def test_room_check_list_toggles_rooms() -> None:
     widget = RoomCheckList(None)  # type: ignore[arg-type]
     emitted: list[list[str]] = []
     widget.changed.connect(emitted.append)
-    widget.set_rooms(rooms, ['b', 'a', 'x'], {'a': '东、西'})
+    widget.set_rooms({'城郊幻境': rooms}, ['b', 'a', 'x'], {'a': '东、西'})
     assert widget.selected() == ['a', 'b'] and emitted == []
     assert widget._layout.count() == 3
     widget.set_checked('c', True)

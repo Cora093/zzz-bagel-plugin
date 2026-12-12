@@ -16,6 +16,7 @@ from .defs import (
     DEFAULT_DIFFICULTY,
     DEFAULT_LOW_PRIORITY_ITEMS,
     DEFAULT_MODE,
+    DEFAULT_RALLY_MAP_MODES,
     DIFFICULTIES,
     DIFFICULTY_HARD,
     DIFFICULTY_HAZARD,
@@ -30,11 +31,17 @@ from .defs import (
     MAP_BLACKWATER,
     MAP_JANUS,
     MAP_OUTSKIRTS,
+    MAP_RALLY,
     MAPS,
     MODE_DEFAULT_MAPS,
     MODE_KEYCARD,
+    MODE_RALLY,
     MODE_RUN,
     MODES,
+    RALLY_ACTION_KEYCARD,
+    RALLY_ACTION_RUN,
+    RALLY_ACTIONS,
+    RALLY_DIFFICULTY,
 )
 
 STRATEGY_DEFAULTS: dict[str, object] = {
@@ -70,7 +77,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def mode(self) -> str:
-        """运行模式：run 跑刀，keycard 开房卡；默认跑刀，旧配置缺项也按跑刀。"""
+        """运行模式：run 跑刀，keycard 开房卡，rally 拉力模式；默认跑刀，旧配置缺项也按跑刀。"""
         value = self.get('mode', DEFAULT_MODE)
         if value not in MODES:
             return DEFAULT_MODE
@@ -87,6 +94,59 @@ class BagelConfig(ApplicationConfig):
     def is_keycard(self) -> bool:
         """当前是否为开房卡模式。"""
         return self.mode == MODE_KEYCARD
+
+    @property
+    def is_rally(self) -> bool:
+        """当前是否为拉力模式。"""
+        return self.mode == MODE_RALLY
+
+    @property
+    def rally_map_modes(self) -> dict[str, tuple[str, ...]]:
+        """拉力模式每张地图的执行策略：含 ``run``／``keycard``，空元组表示跳过。"""
+        raw = self.get('rally_map_modes', None)
+        if raw is None:
+            return {map_id: DEFAULT_RALLY_MAP_MODES[map_id] for map_id in MAPS}
+        if type(raw) is not dict:
+            return dict.fromkeys(MAPS, ())
+        result: dict[str, tuple[str, ...]] = {}
+        for map_id in MAPS:
+            actions = raw.get(map_id, ())
+            if type(actions) in (list, tuple):
+                result[map_id] = tuple(action for action in RALLY_ACTIONS if action in actions)
+            else:
+                result[map_id] = ()
+        return result
+
+    @rally_map_modes.setter
+    def rally_map_modes(self, value: dict[str, tuple[str, ...] | list[str]]) -> None:
+        """保存拉力模式各图策略；允许每图同时开启跑刀与开房卡，空列表表示跳过。"""
+        _check_rally_map_modes(value)
+        self.update('rally_map_modes', {
+            map_id: [action for action in RALLY_ACTIONS if action in value.get(map_id, ())]
+            for map_id in MAPS
+        })
+
+    @property
+    def rally_run_maps(self) -> tuple[str, ...]:
+        """拉力模式下启用了跑刀的地图。"""
+        modes = self.rally_map_modes
+        return tuple(map_id for map_id in MAPS if RALLY_ACTION_RUN in modes[map_id])
+
+    @property
+    def rally_keycard_maps(self) -> tuple[str, ...]:
+        """拉力模式下启用了开房卡的地图。"""
+        modes = self.rally_map_modes
+        return tuple(map_id for map_id in MAPS if RALLY_ACTION_KEYCARD in modes[map_id])
+
+    @property
+    def uses_keycard(self) -> bool:
+        """当前配置是否会用到开房卡（开房卡模式，或拉力模式中至少一张图启用了开房卡）。"""
+        return self.is_keycard or (self.is_rally and bool(self.rally_keycard_maps))
+
+    @property
+    def entry_map_name(self) -> str:
+        """选图页要点击并核对的入口名称：拉力模式为「拉力调查模式」，其余为所选地图。"""
+        return MAP_RALLY if self.is_rally else self.map_name
 
     @property
     def map_name(self) -> str:
@@ -192,7 +252,9 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def run_difficulty(self) -> str:
-        """本次实际进入的难度：开房卡固定高危，跑刀按 ``difficulty``。"""
+        """本次实际进入的难度：开房卡与拉力模式固定高危，跑刀按 ``difficulty``。"""
+        if self.is_rally:
+            return RALLY_DIFFICULTY
         return KEYCARD_DIFFICULTY if self.is_keycard else self.difficulty
 
     @property
@@ -374,13 +436,13 @@ class BagelConfig(ApplicationConfig):
     def clean_filter_groups(self) -> tuple[tuple[str, ...], ...]:
         """每步快速选择要点中的区域名，默认与自定义都保留步骤边界。
 
-        开房卡模式去掉 ``KEYCARD_KEEP_TYPES`` 里的类型；去掉后一步不剩任何类型时整步跳过，
+        用到门禁卡的模式去掉 ``KEYCARD_KEEP_TYPES`` 里的类型；去掉后一步不剩任何类型时整步跳过，
         不能只留品质，否则会卖掉该品质的全部类型。
         """
         if self.clean_mode != CLEAN_MODE_CUSTOM:
             return DEFAULT_CLEAN_FILTER_GROUPS
         steps = self.clean_steps
-        if self.is_keycard:
+        if self.uses_keycard:
             steps = [
                 BagelCleanStep(tuple(name for name in step.types if name not in KEYCARD_KEEP_TYPES), step.qualities)
                 for step in steps
@@ -392,8 +454,8 @@ class BagelConfig(ApplicationConfig):
         )
 
     def keycard_skipped_steps(self) -> list[int]:
-        """开房卡模式下因只含门禁卡而整步跳过的自定义步骤序号（从 1 起）。"""
-        if not self.is_keycard or self.clean_mode != CLEAN_MODE_CUSTOM:
+        """用到门禁卡的模式下因只含门禁卡而整步跳过的自定义步骤序号（从 1 起）。"""
+        if not self.uses_keycard or self.clean_mode != CLEAN_MODE_CUSTOM:
             return []
         return [
             index for index, step in enumerate(self.clean_steps, start=1)
@@ -439,7 +501,13 @@ class BagelConfig(ApplicationConfig):
         problem = self.stored_mode_map_problem()
         if problem is not None:
             raise ValueError(f'{problem}；打开设置页会改回默认值，确认后再运行')
-        if self.is_keycard:
+        if self.is_rally:
+            stored_rally = self.get('rally_map_modes', None)
+            if stored_rally is not None:
+                _check_rally_map_modes(stored_rally)
+            if not self.rally_run_maps and not self.rally_keycard_maps:
+                raise ValueError('拉力模式至少要为一张地图开启跑刀或开房卡')
+        if self.uses_keycard:
             stored = self.get('keycard_rooms', None)
             if stored is not None and (
                 type(stored) is not list or any(type(item) is not str or not item for item in stored)
@@ -448,7 +516,7 @@ class BagelConfig(ApplicationConfig):
             if stored is not None and len(set(stored)) != len(stored):
                 raise ValueError('keycard_rooms 不能重复')
             if not self.keycard_rooms:
-                raise ValueError('开房卡模式还没有选择房间')
+                raise ValueError('开房卡模式还没有选择房间' if self.is_keycard else '拉力模式开启了开房卡，但还没有选择房间')
         reserve = self.get('keycard_reserve', 0)
         if type(reserve) is not int or not 0 <= reserve <= 999:
             raise ValueError('keycard_reserve 必须是 0 至 999 的整数')
@@ -500,6 +568,7 @@ class BagelMode(Enum):
 
     RUN = ConfigItem('跑刀', MODE_RUN, '按路线开箱，把物品带出来卖钱')
     KEYCARD = ConfigItem('开房卡', MODE_KEYCARD, '用仓库里的门禁卡开房间，适合补图鉴')
+    RALLY = ConfigItem('拉力模式', MODE_RALLY, '三图随机入场，按各图配置跑刀或开房卡')
 
 
 class BagelMap(Enum):
@@ -523,6 +592,19 @@ class BagelCleanMode(Enum):
 
     DEFAULT = ConfigItem('默认', CLEAN_MODE_DEFAULT, '贵重物品、战术棱镜卖 C/B/A/S；其他只卖 C/B/A')
     CUSTOM = ConfigItem('自定义', CLEAN_MODE_CUSTOM, '按每种类型点选的品质出售')
+
+
+def _check_rally_map_modes(value: object) -> None:
+    """拉力模式各图配置必须是「已知地图 -> 已知执行方式列表」的对象。"""
+    if type(value) is not dict:
+        raise ValueError('rally_map_modes 必须是对象')
+    for map_id, actions in value.items():
+        if map_id not in MAPS:
+            raise ValueError(f'拉力模式包含未知地图：{map_id}')
+        if type(actions) not in (list, tuple) or any(action not in RALLY_ACTIONS for action in actions):
+            raise ValueError(f'拉力模式 {map_id} 的策略只能包含 {"、".join(RALLY_ACTIONS)}')
+        if len(set(actions)) != len(actions):
+            raise ValueError(f'拉力模式 {map_id} 的策略不能重复')
 
 
 def _check_low_priority_items(value: object) -> None:

@@ -17,7 +17,14 @@ from typing import TYPE_CHECKING
 
 from one_dragon.utils.log_utils import log
 
-from ..defs import DIFFICULTIES, MODE_KEYCARD, MODE_RUN, PLUGIN_DIR, get_plugin_data_dir
+from ..defs import (
+    DIFFICULTIES,
+    MODE_KEYCARD,
+    MODE_RALLY,
+    MODE_RUN,
+    PLUGIN_DIR,
+    get_plugin_data_dir,
+)
 from ..operation.operation import BagelOperation
 from ..stats import (
     OUTCOME_FAILED,
@@ -45,7 +52,7 @@ FAIL_REASON_MAX: int = 120
 FAILURE_CATEGORIES: tuple[str, ...] = ('出生识别', '导航', '电梯', '刷卡', '开箱', '阵亡', '路线后')
 """汇总表里失败分类的显示顺序，判据见 ``failure_category``。"""
 
-MODE_LABELS: dict[str, str] = {MODE_RUN: '跑刀', MODE_KEYCARD: '开房卡'}
+MODE_LABELS: dict[str, str] = {MODE_RUN: '跑刀', MODE_KEYCARD: '开房卡', MODE_RALLY: '拉力模式'}
 """汇总表里模式的显示名。"""
 
 RETENTION_DAYS: int = 7
@@ -316,11 +323,12 @@ def _group_lines(
         f'全局每小时 {hourly_text} · {restart_text}{capacity}'
     ]
 
+    rally = mode == MODE_RALLY
     for spawn in catalog.spawns:
         if spawn.map_id != map_id:
             continue
         own = [record for record in restarts if record.spawn_id == spawn.spawn_id]
-        if not spawn.appears_in(difficulty) and not own:
+        if not spawn.appears_in(difficulty, rally=rally) and not own:
             continue
         routes = _spawn_routes(catalog, spawn.spawn_id, mode)
         for route in routes:
@@ -342,12 +350,15 @@ def _group_lines(
 
 
 def _spawn_routes(catalog: BagelRouteCatalog, spawn_id: str, mode: str) -> list[BagelRoute]:
-    """列出出生点在本模式下开启的路线：跑刀是开启的跑刀路线，开房卡是各房间可执行的组合路线。"""
+    """列出出生点在本模式下开启的路线：跑刀是跑刀路线，开房卡是组合路线，拉力模式两者都列。"""
+    routes: list[BagelRoute] = []
     if mode != MODE_KEYCARD:
         ref = catalog.active_ref(spawn_id)
         route = catalog.route(ref) if ref is not None else None
-        return [route] if route is not None and catalog.selection_problem(spawn_id) is None else []
-    routes: list[BagelRoute] = []
+        if route is not None and catalog.selection_problem(spawn_id) is None:
+            routes.append(route)
+    if mode == MODE_RUN:
+        return routes
     for room_id, selection in catalog.keycard.items():
         if selection.entries.get(spawn_id) is None:
             continue

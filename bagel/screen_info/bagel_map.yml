@@ -36,6 +36,14 @@ area_list:
   - 786
   text: 黑水基地
   lcs_percent: 0.7
+- area_name: 拉力调查模式
+  pc_rect:
+  - 240
+  - 930
+  - 480
+  - 1000
+  text: 拉力调查模式
+  lcs_percent: 0.7
 - area_name: 选中地图
   pc_rect:
   - 630

@@ -250,26 +250,56 @@ class BagelRouteCatalog:
         problems = [self.selection_problem(spawn_id) for spawn_id in self.active]
         return [item for item in problems if item is not None]
 
-    def active_count(self, map_id: str | None = None, difficulty: str | None = None) -> int:
+    def active_count(
+        self, map_id: str | None = None, difficulty: str | None = None, *, rally: bool = False,
+    ) -> int:
         """开启了跑刀路线的出生点个数。
 
         Args:
             map_id: 只数这张地图的出生点；None 表示全部地图。
             difficulty: 只数这个难度下会出现的出生点；None 表示不限难度。
+            rally: 是否计入只在拉力调查模式出现的出生点。
         """
         return sum(
             1 for spawn in self.spawns
             if self.active.get(spawn.spawn_id) is not None
             and (map_id is None or spawn.map_id == map_id)
-            and spawn.appears_in(difficulty)
+            and spawn.appears_in(difficulty, rally=rally)
         )
 
-    def validate_run_selection(self, map_id: str, difficulty: str | None = None) -> int:
+    def has_active_keycard(
+        self, map_id: str, difficulty: str | None = None, *, rally: bool = False,
+    ) -> bool:
+        """这张地图是否至少有一个开房卡房间同时开启了房间段与可用出生点的入口段。"""
+        spawn_ids = {
+            spawn.spawn_id for spawn in self.spawns
+            if spawn.map_id == map_id and spawn.appears_in(difficulty, rally=rally)
+        }
+        if not spawn_ids:
+            return False
+        for room in self.rooms:
+            if room.map_id != map_id:
+                continue
+            selection = self.keycard_selection(room.room_id)
+            if selection.room is None or self.route(selection.room) is None:
+                continue
+            if any(
+                spawn_id in spawn_ids
+                and ref is not None
+                and self.route(ref) is not None
+                for spawn_id, ref in selection.entries.items()
+            ):
+                return True
+        return False
+
+    def validate_run_selection(
+        self, map_id: str, difficulty: str | None = None, *, rally: bool = False,
+    ) -> int:
         """校验全部跑刀开启选择，返回所选地图与难度下的可用出生点数。"""
         problems = self.selection_problems()
         if problems:
             raise BagelRouteConfigError('；'.join(problems))
-        count = self.active_count(map_id, difficulty)
+        count = self.active_count(map_id, difficulty, rally=rally)
         if not count:
             target = f'{map_id}{difficulty}' if difficulty else map_id
             raise BagelRouteConfigError(f'{target}没有开启的跑刀路线，请先在路线编辑器中开启路线')
