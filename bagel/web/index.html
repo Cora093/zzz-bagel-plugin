@@ -165,13 +165,16 @@
 // 电子=橙、机械=紫、普通箱=绿，是用户指定的语义色，不要随意换。
 // 其余四类按色相环尽量拉开：途径点深蓝、门青蓝、电梯玫红、房卡门黄绿，
 // 任意两类的色相至少差 41 度，肉眼可辨。
-// 普通箱子、机械保险箱的具体容器类别沿用所属类型的颜色：执行上没有区别，只用来标注。
+// 普通箱子、电子保险箱、机械保险箱的具体容器类别沿用所属类型的颜色。
+const ELECTRONIC_COLOR = '#d97400';
 const BOX_COLOR = '#1f8a4c';
 const MECHANICAL_COLOR = '#8b3fc4';
 const KIND_COLORS = {
   beacon: '#2233b4',
-  electronic_safe: '#d97400',
+  electronic_safe: ELECTRONIC_COLOR,
+  electronic_safe_optional: ELECTRONIC_COLOR,
   mechanical_safe: MECHANICAL_COLOR,
+  mechanical_safe_optional: MECHANICAL_COLOR,
   data_chassis: MECHANICAL_COLOR,
   box: BOX_COLOR,
   cardboard_box: BOX_COLOR,
@@ -193,7 +196,9 @@ const KIND_COLORS = {
 const KIND_LABELS = {
   beacon: '途径点',
   electronic_safe: '电子保险箱',
+  electronic_safe_optional: '电子保险箱（概率出现）',
   mechanical_safe: '机械保险箱',
+  mechanical_safe_optional: '机械保险箱（概率出现）',
   data_chassis: '数据机箱',
   box: '普通箱子',
   cardboard_box: '纸箱',
@@ -212,10 +217,11 @@ const KIND_LABELS = {
   elevator: '电梯',
   keycard_door: '房卡门'
 };
-// 路线内容的类型下拉按组排列；具体容器类别归在「普通箱子」或「机械保险箱」下面。
+// 路线内容的类型下拉按组排列；具体容器类别归在所属容器分组下面。
 const KIND_GROUPS = [
-  { label: '', kinds: ['beacon', 'electronic_safe'] },
-  { label: '机械保险箱', kinds: ['mechanical_safe', 'data_chassis'] },
+  { label: '', kinds: ['beacon'] },
+  { label: '电子保险箱', kinds: ['electronic_safe', 'electronic_safe_optional'] },
+  { label: '机械保险箱', kinds: ['mechanical_safe', 'mechanical_safe_optional', 'data_chassis'] },
   { label: '普通箱子', kinds: ['box', 'cardboard_box', 'crate', 'trash_can', 'medical_station', 'suitcase', 'handbag', 'cabinet',
     'briefcase', 'weapon_box', 'toolbox', 'file_cabinet', 'locker'] },
   { label: '', kinds: ['door', 'elevator', 'keycard_door'] }

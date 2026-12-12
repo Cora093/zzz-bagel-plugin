@@ -1518,3 +1518,204 @@ def test_card_verify_retries_when_still_selected_and_fails_after_retry(scene: Sc
     failed = walker.interact()
     assert failed.is_fail
     assert '刷卡条目仍处于选中状态' in failed.status
+
+
+def test_optional_safes_interact_like_regular_safes_when_present(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """概率出现的电子与机械保险箱刷出时，交互类型、低出货跳过、雅努斯短步和误开解锁接管与原版一致。"""
+    walker = scene.walker
+    walker.skip_low_yield = True
+    walker.routes = [BagelRoute('r', '测试', 's', points=[
+        BagelRoutePoint(100, 100, f'{MAP_JANUS}/Custom', 'electronic_safe_optional'),
+        BagelRoutePoint(120, 100, f'{MAP_BLACKWATER}/Layer01_1', 'mechanical_safe_optional'),
+    ])]
+
+    # 概率电子保险箱：识别电子箱提示、雅努斯 15px 内进入短步、移动中已进解锁直接接手
+    walker._enter_point(0, 0)
+    scene.show(100.0, ELECTRONIC)
+    assert walker._nearby_kind() == 'electronic_safe'
+    assert walker._low_yield_max() is None
+    monkeypatch.setattr(walker, '_check_hud', Mock(return_value=None))
+    monkeypatch.setattr(walker, '_pickup_fast_round', Mock(return_value=None))
+    monkeypatch.setattr(walker, '_recover_pickup_panel', Mock(return_value=None))
+    monkeypatch.setattr(walker, '_slow_step', Mock(return_value=Mock(status='短步前进')))
+    monkeypatch.setattr(walker, 'locate', lambda: (90.0, 100.0))
+    scene.show(100.1, None)
+    walker._move_toward()
+    assert walker.electronic_small_steps is True
+    scene.panels.add('大保险解锁提示')
+    stray = walker._handle_stray_unlock(walker._current_point())
+    assert stray is not None and stray.is_success and stray.status == '提示已出现'
+    assert walker.current_kind == 'electronic_safe'
+
+    # 概率机械保险箱：识别机械箱提示并套用 3 格低出货跳过
+    walker._enter_point(0, 1)
+    scene.show(101.0, MECHANICAL)
+    assert walker._nearby_kind() == 'mechanical_safe'
+    assert walker._low_yield_max() == 3
+
+
+@pytest.mark.parametrize('kind', ['electronic_safe_optional', 'mechanical_safe_optional'])
+def test_optional_safe_reduced_wait_oscillation_and_budgets_skip_cleanly(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    """概率保险箱贴点等待、近点折返超时、单点超时与输入上限都缩短并跳过此点，不判本局失败。"""
+    walker = scene.walker
+    pts = [
+        BagelRoutePoint(0, 0, '测试/L', BEACON),
+        BagelRoutePoint(20, 0, '测试/L', kind),
+        BagelRoutePoint(40, 0, '测试/L', BEACON),
+    ]
+    walker.routes = [BagelRoute('r', '测试', 's', points=pts)]
+    walker._init_network()
+
+    # 1. 原地等提示 0.5 秒即跳过（原版需 1.0 秒）
+    walker._enter_point(0, 1)
+    scene.show(100.0, None)
+    assert walker._wait_here(pts[1]).result == OperationRoundResultEnum.WAIT
+    scene.show(100.0 + route_walker.OPTIONAL_BOX_PROMPT_SECONDS, None)
+    skipped = walker._wait_here(pts[1])
+    assert skipped.is_success and skipped.status == '跳过此点'
+    assert walker.cursor == 2
+    walker._current_node = walker._node_map['碎步移动']
+    assert walker._get_next_node(skipped).cn == '点调度'
+
+    # 2. 进入 3px 后短步迈过头回到 3.5px 也不清空近点计时，满 2 秒直接跳过
+    scene.show(200.0, None)
+    walker._enter_point(0, 1)
+    monkeypatch.setattr(walker, '_check_hud', Mock(return_value=None))
+    monkeypatch.setattr(walker, '_pickup_fast_round', Mock(return_value=None))
+    monkeypatch.setattr(walker, '_recover_pickup_panel', Mock(return_value=None))
+    monkeypatch.setattr(walker, '_short_step', Mock(return_value=Mock(status='短步前进')))
+    monkeypatch.setattr(walker, '_slow_step', Mock(return_value=Mock(status='慢步前进')))
+    pos = [(17.5, 0.0)]
+    monkeypatch.setattr(walker, 'locate', lambda: pos[0])
+    assert walker._move_toward().status == '短步前进'
+    assert walker.small_step_since == 200.0
+    pos[0] = (23.5, 0.0)  # 迈过头到 3.5px 外
+    scene.show(201.0, None)
+    assert walker._move_toward().status == '慢步前进'
+    assert walker.small_step_since == 200.0
+    scene.show(200.0 + route_walker.OPTIONAL_SMALL_STEP_TIMEOUT, None)
+    over = walker._move_toward()
+    assert over.is_success and over.status == '跳过此点'
+    assert walker.cursor == 2
+
+    # 3. 单点超时（25s）与单点输入上限（40 次）均跳过此点，不判失败
+    walker._enter_point(0, 1)
+    walker.point_started_at = 300.0
+    scene.show(300.0 + route_walker.OPTIONAL_POINT_TIMEOUT, None)
+    timed = walker._check_timeout(pts[1])
+    assert timed is not None and timed.is_success and timed.status == '跳过此点'
+    assert walker.cursor == 2
+
+    walker._enter_point(0, 1)
+    walker.steps = route_walker.OPTIONAL_ACTION_LIMIT
+    limited = walker._fail_if_action_limit()
+    assert limited is not None and limited.is_success and limited.status == '跳过此点'
+    assert walker.cursor == 2
+
+
+def test_optional_safe_blocked_retreats_less_and_skips_while_regular_safe_keeps_retries(
+    scene: Scene,
+) -> None:
+    """概率保险箱在近点内受阻直接跳过、远处最多退回 1 次再跳过；能量屏障仍判失败；原版保险箱保留 2 次退回并判失败。"""
+    walker = scene.walker
+    walker.last_map_id = MAP_BLACKWATER
+    walker.last_screenshot = np.zeros((1080, 1920, 3), np.uint8)
+    pts = [
+        BagelRoutePoint(0, 0, '黑水基地/Layer01_1', BEACON),
+        BagelRoutePoint(30, 0, '黑水基地/Layer01_1', 'electronic_safe_optional'),
+        BagelRoutePoint(50, 0, '黑水基地/Layer01_1', BEACON),
+    ]
+    walker.routes = [BagelRoute('r', '测试', 's', points=pts)]
+
+    # 近点内（距目标 4px <= 8px）：满 3 秒慢步卡位直接跳过，不退回
+    walker._enter_point(0, 1)
+    walker.last_position = (26.0, 0.0)
+    scene.show(100.0, None)
+    assert walker._check_slow_stuck((26.0, 0.0)) is None
+    scene.show(100.0 + route_walker.OPTIONAL_SLOW_STUCK_SECONDS, None)
+    near_res = walker._check_slow_stuck((26.0, 0.0))
+    assert near_res is not None and near_res.is_success and near_res.status == '跳过此点'
+    assert walker.retreats == 0 and walker.cursor == 2
+
+    # 远离目标（距目标 20px > 8px）：最多退回 1 次，再次受阻直接跳过不判失败
+    walker._enter_point(0, 1)
+    walker.last_position = (10.0, 0.0)
+    scene.show(200.0, None)
+    first = walker._blocked('慢步前进但位置未变化')
+    assert first.result == OperationRoundResultEnum.WAIT and walker.retreats == 1
+    walker.retreat_point = None
+    second = walker._blocked('慢步前进但位置未变化')
+    assert second.is_success and second.status == '跳过此点'
+    assert walker.cursor == 2
+
+    # 能量屏障挡路：即使目标是概率保险箱，仍立即判本局失败
+    walker._enter_point(0, 1)
+    barrier_frame = np.zeros((1080, 1920, 3), np.uint8)
+    barrier_frame[300:500, 860:1060] = (60, 220, 200)
+    walker.last_screenshot = barrier_frame
+    walker.last_position = (26.0, 0.0)
+    scene.show(300.0, None)
+    assert walker._check_slow_stuck((26.0, 0.0)) is None
+    scene.show(300.0 + route_walker.OPTIONAL_SLOW_STUCK_SECONDS, None)
+    barrier_res = walker._check_slow_stuck((26.0, 0.0))
+    assert barrier_res is not None and barrier_res.is_fail
+    assert barrier_res.status == '前方有能量屏障挡路'
+
+    # 原版电子保险箱：仍保留 2 次退回，耗尽后判可恢复失败
+    walker.last_screenshot = np.zeros((1080, 1920, 3), np.uint8)
+    regular_pts = [
+        BagelRoutePoint(0, 0, '黑水基地/Layer01_1', BEACON),
+        BagelRoutePoint(30, 0, '黑水基地/Layer01_1', 'electronic_safe'),
+        BagelRoutePoint(50, 0, '黑水基地/Layer01_1', BEACON),
+    ]
+    walker.routes = [BagelRoute('r', '测试', 's', points=regular_pts)]
+    walker._enter_point(0, 1)
+    walker.last_position = (26.0, 0.0)
+    scene.show(400.0, None)
+    assert walker._blocked('慢步前进但位置未变化').result == OperationRoundResultEnum.WAIT
+    walker.retreat_point = None
+    assert walker._blocked('慢步前进但位置未变化').result == OperationRoundResultEnum.WAIT
+    assert walker.retreats == 2
+    walker.retreat_point = None
+    failed = walker._blocked('慢步前进但位置未变化')
+    assert failed.is_fail and walker.cursor == 1
+
+
+def test_optional_mechanical_safe_prompt_lost_limit_reduced_to_one(scene: Scene) -> None:
+    """概率机械保险箱按键前与长按中提示消失均只回碎步重靠 1 次（原版 2 次）。"""
+    walker = scene.walker
+    scene.target('mechanical_safe_optional')
+    walker._enter_point(0, 0)
+
+    # 按键前提示消失：第 1 次回碎步，第 2 次不再回碎步
+    walker.current_kind = 'mechanical_safe'
+    scene.show(100.0, None)
+    walker.interact()
+    scene.show(100.6, None)
+    assert walker.interact().status == '交互提示消失'
+    assert walker.prompt_lost_count == 1
+    walker.current_kind = 'mechanical_safe'
+    scene.show(200.0, None)
+    walker.interact()
+    scene.show(200.6, None)
+    assert walker.interact().status == '等待选中行稳定'
+
+    # 长按中提示消失：第 1 次松手回碎步，第 2 次不再回碎步
+    walker._enter_point(0, 0)
+    walker.current_kind = 'mechanical_safe'
+    walker.mechanical_hold_until = 500.0
+    scene.show(300.0, None)
+    walker.interact()
+    scene.show(300.6, None)
+    assert walker.interact().status == '机械保险箱提示消失'
+    assert walker.mechanical_lost_count == 1
+    walker.current_kind = 'mechanical_safe'
+    walker.mechanical_hold_until = 500.0
+    scene.show(310.0, None)
+    walker.interact()
+    scene.show(310.6, None)
+    assert walker.interact().status == '长按F等待面板'
