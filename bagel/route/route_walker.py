@@ -35,6 +35,8 @@ from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 
 from ..defs import (
+    AUCTION_CARD_OFF,
+    AUCTION_CARD_SKIP,
     INTERACT_TAP_SECONDS,
     LOW_YIELD_FIRST_ITEM_SKIP,
     LOW_YIELD_SKIP_MAX,
@@ -599,6 +601,7 @@ class BagelRouteWalker(BagelOperation):
         difficulty: str | None = None,
         keycard_reserve: int = 0,
         keycard_stocks: Mapping[str, int | None] | None = None,
+        auction_card_priority: str = AUCTION_CARD_OFF,
     ) -> None:
         """加载出生点清单并准备定位。
 
@@ -673,7 +676,8 @@ class BagelRouteWalker(BagelOperation):
         self.spawn_streak: int = 0
         """连续得出相同出生点结论的新截图次数。"""
         self.blueprint_priority: bool = blueprint_priority
-        self.low_priority: Mapping[str, Collection[str]] = low_priority or {}
+        self.low_priority: Mapping[str, Collection[str]] | None = low_priority
+        self.auction_card_priority: str = auction_card_priority
         self.skip_low_yield: bool = skip_low_yield
         self.locator: MultiMapLocator = MultiMapLocator(
             load_map_locators() if map_layers is None else map_layers,
@@ -2328,6 +2332,7 @@ class BagelRouteWalker(BagelOperation):
             self.ctx, blueprint_priority=self.blueprint_priority, ledger=self.ledger,
             low_priority=low_priority, low_yield_max=self._low_yield_max(),
             low_yield_first_item=self._low_yield_first_item(),
+            auction_card_priority=self.auction_card_priority,
         )
         result = op.execute()
         self._adopt_screenshot(op)
@@ -2417,6 +2422,7 @@ class BagelRouteWalker(BagelOperation):
             in_search_panel=True,
             pickup_at=self._last_pick_all_at,
             low_priority=low_priority,
+            auction_card_priority=self.auction_card_priority,
         )
         result = op.execute()
         self._adopt_screenshot(op)
@@ -2426,7 +2432,10 @@ class BagelRouteWalker(BagelOperation):
             self.organized_at_ground_presses = self.ground_pickup_presses
             # 带低优先级限制的中途整理会把这些物品留在背包，不清平 organized_at_presses，
             # 让最后一个容器或退出前兜底仍能再做一次不带限制的整理、把空位填满。
-            if not low_priority:
+            deferred = low_priority is not None and (
+                bool(low_priority) or self.auction_card_priority == AUCTION_CARD_SKIP
+            )
+            if not deferred:
                 self.organized_at_presses = self.pickup_presses
             return self.round_success('容器内背包整理完成')
         log.warning('贝果容器内整理背包未完成：%s；留待退出前处理', result.status)

@@ -94,6 +94,16 @@ DEFAULT_LOW_PRIORITY_ITEMS: dict[str, tuple[str, ...]] = {
 }
 """低优先级物品的默认方案：A 及以下的装备、战术道具和材料。首次切到自定义时也从这里开始。"""
 
+# 竞拍金卡优先级调整：off 按原优先级，skip 仅安全箱有空位时放入，purple_material 与紫色材料同优先级。
+AUCTION_CARD_OFF: str = 'off'
+AUCTION_CARD_SKIP: str = 'skip'
+AUCTION_CARD_PURPLE_MATERIAL: str = 'purple_material'
+AUCTION_CARD_MODES: tuple[str, ...] = (
+    AUCTION_CARD_OFF,
+    AUCTION_CARD_SKIP,
+    AUCTION_CARD_PURPLE_MATERIAL,
+)
+
 # 低出货跳过：路线点类型 -> 出货格数上限，不超过上限就直接关面板，不搬运也不全部拾取。
 LOW_YIELD_SKIP_MAX: dict[str, int] = {
     'mechanical_safe': 3,

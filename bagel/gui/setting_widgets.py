@@ -50,10 +50,12 @@ from qfluentwidgets import (
 )
 
 from ..config import (
+    BagelAuctionCardPriority,
     BagelCleanMode,
     BagelCleanStep,
 )
 from ..defs import (
+    AUCTION_CARD_OFF,
     CLEAN_MODE_DEFAULT,
     CLEAN_QUALITIES,
     CLEAN_TYPES,
@@ -253,6 +255,34 @@ class SchemeSelector(SegmentedWidget, AdapterInitMixin):
         if self.adapter is not None:
             self.adapter.set_value(value)
         self.state_changed.emit(True)
+
+
+class AuctionCardSelector(SegmentedWidget, AdapterInitMixin):
+    """「竞拍金卡优先级调整」三项切换：关闭、不拾取、与紫色材料相同优先级。"""
+
+    state_changed = Signal()
+
+    def __init__(self, parent: QWidget) -> None:
+        SegmentedWidget.__init__(self, parent)
+        AdapterInitMixin.__init__(self)
+        for item in BagelAuctionCardPriority:
+            self.addItem(item.value.value, item.value.ui_text)
+        self.setCurrentItem(AUCTION_CARD_OFF)
+        self.setAccessibleName('竞拍金卡优先级调整')
+        self.currentItemChanged.connect(self._save_value)
+
+    def _set_value_from_adapter(self, value: str) -> None:
+        """载入配置，不发送保存信号。"""
+        with QtCore.QSignalBlocker(self):
+            self.setCurrentItem(value if value in self.items else AUCTION_CARD_OFF)
+        self.setEnabled(True)
+        self.state_changed.emit()
+
+    def _save_value(self, value: str) -> None:
+        """保存当前方案，再刷新说明与状态。"""
+        if self.adapter is not None:
+            self.adapter.set_value(value)
+        self.state_changed.emit()
 
 
 class CardsOutSelector(SegmentedWidget, AdapterInitMixin):

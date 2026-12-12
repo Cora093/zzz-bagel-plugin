@@ -44,6 +44,7 @@ from qfluentwidgets import (
 from .. import usage
 from ..config import (
     STRATEGY_DEFAULTS,
+    BagelAuctionCardPriority,
     BagelCleanStep,
     BagelDifficulty,
     BagelMap,
@@ -51,6 +52,7 @@ from ..config import (
 )
 from ..const import APP_ID
 from ..defs import (
+    AUCTION_CARD_OFF,
     CLEAN_MODE_CUSTOM,
     CLEAN_QUALITIES,
     CLEAN_TYPE_NOTES,
@@ -76,6 +78,7 @@ from ..defs import (
 )
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
 from .setting_widgets import (
+    AuctionCardSelector,
     AutoSaleSwitch,
     CardsOutSelector,
     ChoiceSegment,
@@ -248,7 +251,12 @@ _CHECK_STYLES: dict[str, tuple[InfoBarIcon, str, str]] = {
 }
 """启动检查各级别的图标与文字颜色（亮色、暗色）。"""
 
-_PICKUP_KEYS: tuple[str, ...] = ('blueprint_priority', 'low_priority_mode', 'skip_low_yield')
+_PICKUP_KEYS: tuple[str, ...] = (
+    'blueprint_priority',
+    'low_priority_mode',
+    'skip_low_yield',
+    'auction_card_priority',
+)
 _SALE_KEYS: tuple[str, ...] = ('sell_interval', 'clean_mode')
 _STOP_KEYS: tuple[str, ...] = ('max_consecutive_failures',)
 """高级设置里各分组对照 ``STRATEGY_DEFAULTS`` 判断「已修改」的配置键。"""
@@ -260,6 +268,7 @@ _KEY_NAMES: dict[str, str] = {
     'auto_clean_warehouse': '自动出售',
     'blueprint_priority': '蓝图优先',
     'low_priority_mode': '低优先级物品',
+    'auction_card_priority': '竞拍金卡优先级调整',
     'skip_low_yield': '低出货跳过',
     'sell_interval': '出售间隔',
     'clean_mode': '出售范围',
@@ -821,6 +830,16 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.skip_low_yield: SettingSwitch = SettingSwitch('低出货跳过', group)
         self.blueprint_priority.state_changed.connect(self._refresh_low_priority)
         self.skip_low_yield.state_changed.connect(self._refresh_summaries)
+        self.auction_card_selector: AuctionCardSelector = AuctionCardSelector(group)
+        self.auction_card_selector.state_changed.connect(self._refresh_auction_card)
+        self.auction_card_card: SettingCardBase = _row_card(
+            FluentIcon.MIX_VOLUMES,
+            '竞拍金卡优先级调整',
+            BagelAuctionCardPriority.OFF.value.desc,
+            group,
+            [self.auction_card_selector],
+            _ROW_INDENT,
+        )
         group.addSettingCards([
             _row_card(
                 FluentIcon.DOCUMENT, '蓝图优先', '安全箱优先放蓝图', group, [self.blueprint_priority],
@@ -832,8 +851,19 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
                 group, [self.skip_low_yield], _ROW_INDENT,
             ),
             *self._make_low_priority(group),
+            self.auction_card_card,
         ])
         return group
+
+    def _refresh_auction_card(self) -> None:
+        """按所选竞拍金卡方案刷新说明与状态摘要。"""
+        key = self.auction_card_selector.currentRouteKey()
+        desc = next(
+            (item.value.desc for item in BagelAuctionCardPriority if item.value.value == key),
+            BagelAuctionCardPriority.OFF.value.desc,
+        )
+        self.auction_card_card.setContent(desc)
+        self._refresh_summaries()
 
     def _make_low_priority(self, parent: QWidget) -> list[QWidget]:
         """低优先级物品：一行选方案；自定义时下面多一块，每种类型点一个品质上限。"""
@@ -1129,9 +1159,20 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             self.sale_card.setContent(f'每入仓 {config.sell_interval} 次批量出售一次 · {scope}')
         else:
             self.sale_card.setContent('只入仓，不出售')
+        auction_note = ''
+        if config.auction_card_priority != AUCTION_CARD_OFF:
+            label = next(
+                (
+                    item.value.ui_text
+                    for item in BagelAuctionCardPriority
+                    if item.value.value == config.auction_card_priority
+                ),
+                config.auction_card_priority,
+            )
+            auction_note = f' · 竞拍金卡 {label}'
         self.pickup_group.card.setContent(
             f'蓝图优先 {_on_off(config.blueprint_priority)} · 低出货跳过 {_on_off(config.skip_low_yield)}'
-            f' · 低优先级物品 {self._low_priority_summary()}'
+            f' · 低优先级物品 {self._low_priority_summary()}{auction_note}'
         )
         if enabled:
             scope = '自定义范围' if config.clean_mode == CLEAN_MODE_CUSTOM else '默认范围'
@@ -1253,6 +1294,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             (self.auto_clean_switch, 'auto_clean_warehouse'),
             (self.clean_mode, 'clean_mode'),
             (self.low_priority_selector, 'low_priority_mode'),
+            (self.auction_card_selector, 'auction_card_priority'),
             (self.keycard_reserve, 'keycard_reserve'),
             (self.auto_buy_keycard, 'auto_buy_keycard'),
             (self.buy_keycard_limit, 'buy_keycard_limit'),

@@ -8,6 +8,10 @@ from one_dragon.base.operation.application.application_config import Application
 
 from .const import APP_ID
 from .defs import (
+    AUCTION_CARD_MODES,
+    AUCTION_CARD_OFF,
+    AUCTION_CARD_PURPLE_MATERIAL,
+    AUCTION_CARD_SKIP,
     CLEAN_MODE_CUSTOM,
     CLEAN_MODE_DEFAULT,
     CLEAN_QUALITIES,
@@ -42,6 +46,7 @@ STRATEGY_DEFAULTS: dict[str, object] = {
     'blueprint_priority': True,
     'low_priority_items': {},
     'low_priority_mode': CLEAN_MODE_DEFAULT,
+    'auction_card_priority': AUCTION_CARD_OFF,
     'skip_low_yield': False,
     'auto_clean_warehouse': True,
     'sell_interval': 5,
@@ -309,6 +314,18 @@ class BagelConfig(ApplicationConfig):
         return items
 
     @property
+    def auction_card_priority(self) -> str:
+        """竞拍金卡优先级调整：off 按原优先级，skip 仅安全箱有空位时放入，purple_material 与紫色材料同优先级。"""
+        return self._text_mode('auction_card_priority', str(STRATEGY_DEFAULTS['auction_card_priority']))
+
+    @auction_card_priority.setter
+    def auction_card_priority(self, value: str) -> None:
+        """保存竞拍金卡优先级调整方案。"""
+        if value not in AUCTION_CARD_MODES:
+            raise ValueError(f'auction_card_priority 只能是 {"、".join(AUCTION_CARD_MODES)}')
+        self.update('auction_card_priority', value)
+
+    @property
     def skip_low_yield(self) -> bool:
         """是否跳过低出货容器：机械保险箱和数据机箱不超过 3 格、公文包不超过 1 格；缺项关闭。"""
         return self.get('skip_low_yield', STRATEGY_DEFAULTS['skip_low_yield'])
@@ -473,6 +490,8 @@ class BagelConfig(ApplicationConfig):
         _check_low_priority_items(self.get('low_priority_items', {}))
         if self.low_priority_mode not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
             raise ValueError('low_priority_mode 只能是 default 或 custom')
+        if self.auction_card_priority not in AUCTION_CARD_MODES:
+            raise ValueError(f'auction_card_priority 只能是 {"、".join(AUCTION_CARD_MODES)}')
         if type(self.skip_low_yield) is not bool:
             raise ValueError('skip_low_yield 必须是布尔值')
         if type(self.auto_clean_warehouse) is not bool:
@@ -523,6 +542,18 @@ class BagelCleanMode(Enum):
 
     DEFAULT = ConfigItem('默认', CLEAN_MODE_DEFAULT, '贵重物品、战术棱镜卖 C/B/A/S；其他只卖 C/B/A')
     CUSTOM = ConfigItem('自定义', CLEAN_MODE_CUSTOM, '按每种类型点选的品质出售')
+
+
+class BagelAuctionCardPriority(Enum):
+    """竞拍金卡优先级调整方案。"""
+
+    OFF = ConfigItem('关闭', AUCTION_CARD_OFF, '按原金色品质优先级入箱')
+    SKIP = ConfigItem('不拾取', AUCTION_CARD_SKIP, '仅在安全箱有空位时放入，不替换箱内物品')
+    PURPLE_MATERIAL = ConfigItem(
+        '与紫色材料相同优先级',
+        AUCTION_CARD_PURPLE_MATERIAL,
+        '与紫色材料同等优先级，并沿用低优先级设置',
+    )
 
 
 def _check_low_priority_items(value: object) -> None:

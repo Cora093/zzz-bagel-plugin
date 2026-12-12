@@ -176,3 +176,42 @@ def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:
 
     page._reset_keys(('low_priority_mode',))
     assert config.low_priority_mode == 'default' and config.low_priority_items == {'材料': ('C', 'B')}
+
+
+def test_auction_card_priority_config_and_ui(empty_work_dir: Path) -> None:
+    """竞拍金卡优先级调整默认关闭，校验拒绝非法值；设置页切换即时保存并计入已修改与恢复默认。"""
+    from bagel.config import STRATEGY_DEFAULTS, BagelConfig
+    from bagel.defs import (
+        AUCTION_CARD_OFF,
+        AUCTION_CARD_PURPLE_MATERIAL,
+        AUCTION_CARD_SKIP,
+    )
+
+    config = BagelConfig(0, 'test_group_auction')
+    assert config.auction_card_priority == AUCTION_CARD_OFF
+    config.validate()
+
+    config.update('auction_card_priority', 'bad_mode')
+    with pytest.raises(ValueError, match='auction_card_priority'):
+        config.validate()
+    config.auction_card_priority = AUCTION_CARD_OFF
+
+    app, page = _open_settings(empty_work_dir, config)
+    assert page.auction_card_selector.currentRouteKey() == AUCTION_CARD_OFF
+
+    page.auction_card_selector.setCurrentItem(AUCTION_CARD_PURPLE_MATERIAL)
+    app.processEvents()
+    assert config.auction_card_priority == AUCTION_CARD_PURPLE_MATERIAL
+    assert '与紫色材料相同优先级' in page.pickup_group.card.contentLabel.text()
+    assert '已修改 1' in page.pickup_pill.text()
+
+    page.auction_card_selector.setCurrentItem(AUCTION_CARD_SKIP)
+    app.processEvents()
+    assert config.auction_card_priority == AUCTION_CARD_SKIP
+    assert '空位' in page.auction_card_card.contentLabel.text()
+
+    page._reset_keys(('auction_card_priority',))
+    app.processEvents()
+    app.processEvents()
+    assert config.auction_card_priority == STRATEGY_DEFAULTS['auction_card_priority']
+    assert page.auction_card_selector.currentRouteKey() == AUCTION_CARD_OFF

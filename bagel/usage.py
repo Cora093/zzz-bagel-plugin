@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING
 from one_dragon.utils.log_utils import log
 
 from .defs import (
+    AUCTION_CARD_OFF,
+    AUCTION_CARD_PURPLE_MATERIAL,
+    AUCTION_CARD_SKIP,
     CLEAN_MODE_CUSTOM,
     CLEAN_QUALITIES,
     CLEAN_TYPES,
@@ -93,6 +96,11 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
                 '给贵重物品和门禁卡留位置。',
             ),
             (
+                '竞拍金卡优先级调整',
+                '默认关闭，按原金色品质入箱。选「不拾取」时仅在安全箱有空位时放入，不替换箱内物品；'
+                '选「与紫色材料相同优先级」时与紫色材料同等排序，并沿用低优先级设置。',
+            ),
+            (
                 '低出货跳过',
                 '默认关闭。打开后不搜出货少的容器：机械保险箱和数据机箱 3 格以内，'
                 '公文包 1 格，或 2 格且第 1 格是紫色材料。公文包要在路线里标成「公文包」。',
@@ -165,11 +173,17 @@ def log_start(config: BagelConfig, room_names: list[str] | None = None) -> None:
     low_priority_text = '；'.join(
         f'{name} {"、".join(low_priority[name])}' for name in LOW_PRIORITY_TYPES if name in low_priority
     ) or '无'
+    auction_label = {
+        AUCTION_CARD_OFF: '关闭',
+        AUCTION_CARD_SKIP: '不拾取',
+        AUCTION_CARD_PURPLE_MATERIAL: '与紫色材料相同优先级',
+    }.get(config.auction_card_priority, config.auction_card_priority)
     log.info(
-        '带什么：蓝图优先 %s · 低出货跳过 %s · 低优先级物品 %s',
+        '带什么：蓝图优先 %s · 低出货跳过 %s · 低优先级物品 %s · 竞拍金卡优先级调整 %s',
         '开' if config.blueprint_priority else '关',
         '开' if config.skip_low_yield else '关',
         low_priority_text,
+        auction_label,
     )
     if config.auto_clean_warehouse:
         groups = config.clean_filter_groups()
