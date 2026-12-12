@@ -40,6 +40,8 @@ from ..defs import (
     LOW_YIELD_SKIP_MAX,
     MAP_BLACKWATER,
     MAP_JANUS,
+    RALLY_ACTION_KEYCARD,
+    RALLY_ACTION_RUN,
 )
 from ..diag import diag
 from ..operation.close_search import BagelCloseSearch
@@ -599,6 +601,8 @@ class BagelRouteWalker(BagelOperation):
         difficulty: str | None = None,
         keycard_reserve: int = 0,
         keycard_stocks: Mapping[str, int | None] | None = None,
+        rally: bool = False,
+        rally_map_modes: Mapping[str, Collection[str]] | None = None,
     ) -> None:
         """加载出生点清单并准备定位。
 
@@ -634,7 +638,15 @@ class BagelRouteWalker(BagelOperation):
         self.keycard_rooms: tuple[str, ...] | None = (
             tuple(keycard_rooms) if keycard_rooms is not None and route_ref is None else None
         )
-        """正式运行开房卡模式本局可去的房间，可用卡多的在前；跑刀与试跑为 None。"""
+        """正式运行开房卡或拉力模式本局可去的房间，可用卡多的在前；纯跑刀与试跑为 None。"""
+        self.rally: bool = rally and route_ref is None
+        """是否为拉力调查模式正式运行：出生点识别纳入三图全部常规与拉力专属出生点。"""
+        self.rally_map_modes: dict[str, tuple[str, ...]] | None = (
+            {map_id: tuple(actions) for map_id, actions in rally_map_modes.items()}
+            if rally_map_modes is not None and route_ref is None
+            else None
+        )
+        """拉力模式各图策略（地图 -> 执行方式元组）；非拉力或试跑为 None。"""
         self.keycard_room_id: str | None = None
         """开房卡模式本局选中的房间；还没选或没有可去的房间时为 None。"""
         self.keycard_reserve: int = max(0, keycard_reserve)
@@ -1026,7 +1038,7 @@ class BagelRouteWalker(BagelOperation):
              if self.trial_route is not None and spawn.spawn_id == self.trial_route.spawn_id),
             None,
         )
-        rally = trial_spawn is not None and trial_spawn.rally_only
+        rally = self.rally or (trial_spawn is not None and trial_spawn.rally_only)
         return [
             spawn for spawn in self.spawns
             if spawn.appears_in(self.difficulty, rally=rally)
@@ -1130,6 +1142,36 @@ class BagelRouteWalker(BagelOperation):
             return self.round_fail(self.STATUS_SPAWN_FAILED, data=match.describe())
         return self._start_route_at(match.spawn)
 
+    def _pick_rally_route(self, spawn: BagelSpawnPoint) -> BagelRoute | OperationRoundResult:
+        """拉力模式按出生点所在地图的策略选路线；同出生点同时开启跑刀与开房卡时优先跑刀。"""
+        assert self.rally_map_modes is not None
+        actions = self.rally_map_modes.get(spawn.map_id, ())
+        if not actions:
+            log.info('贝果拉力模式：%s（%s）设为跳过，退出重开', spawn.map_id, spawn.name)
+            return self.round_fail(self.STATUS_ANCHOR_MISS)
+        if RALLY_ACTION_RUN in actions:
+            try:
+                route = self.store.active_route(spawn.spawn_id)
+            except BagelRouteConfigError as error:
+                log.error('贝果出生点 %s 的路线配置无效：%s', spawn.name, error)
+                return self.round_fail(self.STATUS_CONFIG_INVALID, data=str(error))
+            if route is not None:
+                self.keycard_room_id = None
+                log.info('贝果拉力模式：%s 优先使用跑刀路线「%s」', spawn.name, route.name)
+                return route
+        if RALLY_ACTION_KEYCARD in actions and self.keycard_rooms:
+            try:
+                picked = self.store.pick_keycard_route(spawn.spawn_id, self.keycard_rooms)
+            except BagelRouteConfigError as error:
+                log.error('贝果开房卡房间 %s 的路线配置无效：%s', '、'.join(self.keycard_rooms), error)
+                return self.round_fail(self.STATUS_CONFIG_INVALID, data=str(error))
+            if picked is not None:
+                self.keycard_room_id, route = picked
+                log.info('贝果拉力模式：%s 选中开房卡房间 %s', spawn.name, self.keycard_room_id)
+                return route
+        log.info('贝果拉力模式：%s（%s）在当前启用策略下没有可执行路线，退出重开', spawn.map_id, spawn.name)
+        return self.round_fail(self.STATUS_ANCHOR_MISS)
+
     def _room_anchor(self, route: BagelRoute) -> BagelSpawnPoint:
         """房间段试跑用的起点：所属房间的入口。
 
@@ -1164,6 +1206,11 @@ class BagelRouteWalker(BagelOperation):
                     self.STATUS_SPAWN_FAILED,
                     data=f'角色在{spawn.name}，路线「{route.name}」绑定的是{bound}',
                 )
+        elif self.rally_map_modes is not None:
+            chosen = self._pick_rally_route(spawn)
+            if not isinstance(chosen, BagelRoute):
+                return chosen
+            route = chosen
         elif self.keycard_rooms is not None:
             try:
                 picked = self.store.pick_keycard_route(spawn.spawn_id, self.keycard_rooms)

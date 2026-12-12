@@ -68,11 +68,16 @@ from ..defs import (
     LOW_PRIORITY_BLUEPRINT,
     LOW_PRIORITY_TYPES,
     MAP_JANUS,
+    MAPS,
     MODE_DEFAULT_MAPS,
     MODE_DIFFICULTIES,
     MODE_KEYCARD,
+    MODE_RALLY,
     MODE_RUN,
     PLUGIN_DIR,
+    RALLY_ACTION_KEYCARD,
+    RALLY_ACTION_RUN,
+    RALLY_DIFFICULTY,
 )
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
 from .setting_widgets import (
@@ -84,6 +89,7 @@ from .setting_widgets import (
     ModeChoiceCard,
     QualityHintLabel,
     QualityLadder,
+    RallyMapMatrix,
     RoomCheckList,
     SchemeSelector,
     SettingSwitch,
@@ -512,7 +518,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
 
 
     def _make_target_cards(self, parent: QWidget) -> list[QWidget]:
-        """目标：两张模式选择卡，地图和难度各一行。"""
+        """目标：三张模式选择卡，拉力分图策略表，以及单图模式用的地图与难度行。"""
         modes = QWidget(parent)
         row = QHBoxLayout(modes)
         row.setContentsMargins(0, 0, 0, 0)
@@ -520,10 +526,13 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.mode_cards: dict[str, ModeChoiceCard] = {
             MODE_RUN: ModeChoiceCard(MODE_RUN, FluentIcon.GAME, BagelMode.RUN.value.ui_text, modes),
             MODE_KEYCARD: ModeChoiceCard(MODE_KEYCARD, FluentIcon.HOME, BagelMode.KEYCARD.value.ui_text, modes),
+            MODE_RALLY: ModeChoiceCard(MODE_RALLY, FluentIcon.FLAG, BagelMode.RALLY.value.ui_text, modes),
         }
         for key, card in self.mode_cards.items():
             card.clicked.connect(lambda value=key: self._on_mode_changed(value))
             row.addWidget(card, 1)
+        self.rally_matrix: RallyMapMatrix = RallyMapMatrix(parent)
+        self.rally_matrix.changed.connect(self._on_rally_modes_changed)
         self.map_segment: ChoiceSegment = ChoiceSegment(
             [(item.value.value, item.value.ui_text) for item in BagelMap], '地图', parent,
         )
@@ -537,7 +546,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         )
         self.map_segment.currentItemChanged.connect(self._on_map_changed)
         self.difficulty_segment.currentItemChanged.connect(self._on_difficulty_changed)
-        return [modes, self.map_card, self.difficulty_card]
+        return [modes, self.rally_matrix, self.map_card, self.difficulty_card]
 
     def _make_run_cards(self, parent: QWidget) -> list[QWidget]:
         """运行：成功次数、自动出售开关，以及自动出售开启时的库存提醒。"""
@@ -587,48 +596,106 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         return self.keycard_cards
 
     def _refresh_buy_keycard_options(self) -> None:
-        """开房卡且选了自动购买时才显示「本次最多买」，说明随选项变。"""
+        """用到开房卡且选了自动购买时才显示「本次最多买」，说明随选项变。"""
         buy = self.auto_buy_keycard.is_buy()
-        self.buy_limit_card.setVisible(buy and self.config is not None and self.config.is_keycard)
+        self.buy_limit_card.setVisible(buy and self.config is not None and self.config.uses_keycard)
         self.buy_card.setContent(f'每次补到 {KEYCARD_TOPUP} 张可用' if buy else '不再去这个房间，全部用完时结束')
 
+    def _rally_availability(self) -> tuple[dict[str, tuple[bool, bool]], dict[str, tuple[str, str]]]:
+        """对照路线编辑器检查三张地图在拉力高危下能否开启跑刀与开房卡。"""
+        availability: dict[str, tuple[bool, bool]] = {}
+        reasons: dict[str, tuple[str, str]] = {}
+        try:
+            catalog = BagelRouteStore(self.ctx).load_catalog()
+        except (OSError, ValueError, BagelRouteConfigError) as error:
+            reason = f'读取路线失败：{error}'
+            for map_id in MAPS:
+                availability[map_id] = (False, False)
+                reasons[map_id] = (reason, reason)
+            return availability, reasons
+        for map_id in MAPS:
+            can_run = catalog.active_count(map_id, RALLY_DIFFICULTY, rally=True) > 0
+            can_keycard = catalog.has_active_keycard(map_id, RALLY_DIFFICULTY, rally=True)
+            availability[map_id] = (can_run, can_keycard)
+            reasons[map_id] = (
+                f'路线编辑器中未开启{map_id}{RALLY_DIFFICULTY}的跑刀路线',
+                f'路线编辑器中未开启{map_id}的开房卡路线',
+            )
+        return availability, reasons
+
+    def _sync_rally_modes(self) -> None:
+        """按路线编辑器开启情况同步拉力策略表，去掉不可用的已选项，避免置灰项被当作已开启。"""
+        if self.config is None:
+            return
+        availability, reasons = self._rally_availability()
+        stored = self.config.rally_map_modes
+        effective: dict[str, tuple[str, ...]] = {}
+        for map_id in MAPS:
+            can_run, can_keycard = availability[map_id]
+            actions = stored.get(map_id, ())
+            effective[map_id] = tuple(
+                action for action, allowed in (
+                    (RALLY_ACTION_RUN, can_run),
+                    (RALLY_ACTION_KEYCARD, can_keycard),
+                ) if allowed and action in actions
+            )
+        if self.config.is_rally and effective != stored:
+            self.config.rally_map_modes = effective
+        self.rally_matrix.set_state(effective, availability, reasons)
+
     def _refresh_target(self) -> None:
-        """按配置刷新模式、地图、难度的选中与置灰，开房卡行的显示，以及启动检查。"""
+        """按配置刷新模式、拉力分图策略表、地图、难度的选中与置灰，开房卡行的显示，以及启动检查。"""
         if self.config is None:
             return
         mode = self.config.mode
         is_keycard = self.config.is_keycard
+        is_rally = self.config.is_rally
+        if is_rally:
+            self._sync_rally_modes()
+        uses_keycard = self.config.uses_keycard
+        if uses_keycard:
+            self._fill_room_list()
         maps = self._allowed_maps()
-        difficulties = MODE_DIFFICULTIES[mode] if is_keycard else self.config.map_difficulties
+        difficulties = MODE_DIFFICULTIES[mode] if (is_keycard or is_rally) else self.config.map_difficulties
         all_maps = tuple(item.value.value for item in BagelMap)
         keycard_maps = tuple(name for name in all_maps if name in {room.map_id for room in self._rooms})
         for key, card in self.mode_cards.items():
             card.set_selected(key == mode)
-            card_maps = keycard_maps if key == MODE_KEYCARD else all_maps
-            card.set_content(BagelMode.KEYCARD.value.desc if key == MODE_KEYCARD else BagelMode.RUN.value.desc, (
-                ' / '.join(card_maps or (MODE_DEFAULT_MAPS[key],)),
-                ' / '.join(MODE_DIFFICULTIES[key]) if len(MODE_DIFFICULTIES[key]) > 1 else f'固定{MODE_DIFFICULTIES[key][0]}',
-            ))
+            if key == MODE_RALLY:
+                card.set_content(BagelMode.RALLY.value.desc, ('三图随机', f'固定{RALLY_DIFFICULTY}', '跑刀 / 开房卡'))
+            elif key == MODE_KEYCARD:
+                card.set_content(BagelMode.KEYCARD.value.desc, (
+                    ' / '.join(keycard_maps or (MODE_DEFAULT_MAPS[key],)),
+                    f'固定{KEYCARD_DIFFICULTY}',
+                ))
+            else:
+                card.set_content(BagelMode.RUN.value.desc, (
+                    ' / '.join(all_maps),
+                    ' / '.join(MODE_DIFFICULTIES[key]),
+                ))
+        self.rally_matrix.setVisible(is_rally)
+        self.map_card.setVisible(not is_rally)
+        self.difficulty_card.setVisible(not is_rally)
         self.map_segment.set_value(self.config.map_name)
         self.difficulty_segment.set_value(self.config.run_difficulty)
         disabled = [item.value.value for item in BagelMap if item.value.value not in maps]
         map_reason = f'{"、".join(disabled)}还没有开房卡房间' if disabled else ''
         self.map_segment.set_allowed(maps, map_reason)
-        self.keycard_title.setVisible(is_keycard)
+        self.keycard_title.setVisible(uses_keycard)
         if is_keycard:
             self.map_card.setContent('只能选有开房卡房间的地图')
         else:
             self.map_card.setContent('')
         self.difficulty_segment.set_allowed(difficulties, f'{self.config.map_name}可选{"、".join(difficulties)}')
-        self.difficulty_segment.setVisible(not is_keycard)
-        self.difficulty_fixed.setVisible(is_keycard)
+        self.difficulty_segment.setVisible(not is_keycard and not is_rally)
+        self.difficulty_fixed.setVisible(is_keycard or is_rally)
         difficulty = self.config.run_difficulty
         value = DIFFICULTY_RECOMMENDED_VALUES[difficulty]
         self.difficulty_card.setContent(f'推荐装备价值 {value}')
         for card in self.keycard_cards:
-            card.setVisible(is_keycard)
+            card.setVisible(uses_keycard)
         self._refresh_buy_keycard_options()
-        # 出售阶梯随模式变：开房卡不卖门禁卡。这里会顺带刷新启动检查。
+        # 出售阶梯随模式变：用到开房卡时不卖门禁卡。这里会顺带刷新启动检查。
         self._refresh_clean_options()
 
     def _refresh_status(self) -> None:
@@ -636,7 +703,9 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         if self.config is None:
             return
         items: list[tuple[str, str]] = []
-        if self.config.is_keycard:
+        if self.config.is_rally:
+            items.extend(self._rally_check())
+        elif self.config.is_keycard:
             items.extend(self._keycard_check())
         else:
             items.append(self._run_route_check())
@@ -651,6 +720,88 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
                 items.append(('error', f'自动出售：{validation}'))
             items.extend(('warn', f'自动出售：{text}') for text in warnings)
         self.start_check.set_items(items)
+
+    def _rally_check(self) -> list[tuple[str, str]]:
+        """拉力模式启动检查：逐图校验跑刀路线与开房卡房间，汇总就绪摘要。"""
+        assert self.config is not None
+        try:
+            catalog = BagelRouteStore(self.ctx).load_catalog()
+        except (OSError, ValueError, BagelRouteConfigError) as error:
+            return [('error', f'拉力模式：{error}')]
+        modes = self.config.rally_map_modes
+        run_maps = self.config.rally_run_maps
+        keycard_maps = self.config.rally_keycard_maps
+        if not run_maps and not keycard_maps:
+            return [('error', '无法启动：拉力模式至少要为一张地图开启跑刀或开房卡。')]
+
+        errors: list[str] = []
+        summary: list[str] = []
+        difficulty = self.config.run_difficulty
+        if run_maps:
+            problems = catalog.selection_problems()
+            if problems:
+                errors.append('；'.join(problems))
+        selected_rooms = self.config.keycard_rooms
+        for map_id in MAPS:
+            actions = modes.get(map_id, ())
+            if not actions:
+                summary.append(f'{map_id} 跳过')
+                continue
+            parts: list[str] = []
+            run_spawns: set[str] = set()
+            if RALLY_ACTION_RUN in actions:
+                run_spawns = {
+                    spawn.spawn_id for spawn in catalog.spawns
+                    if spawn.map_id == map_id
+                    and spawn.appears_in(difficulty, rally=True)
+                    and catalog.active_ref(spawn.spawn_id) is not None
+                }
+                if not run_spawns:
+                    errors.append(f'{map_id}{difficulty}没有开启的跑刀路线')
+                else:
+                    parts.append(f'跑刀({len(run_spawns)}点)')
+            if RALLY_ACTION_KEYCARD in actions:
+                map_room_ids = [
+                    room_id for room_id in selected_rooms
+                    if (room := catalog.room(room_id)) is not None and room.map_id == map_id
+                ]
+                if not map_room_ids:
+                    errors.append(f'{map_id}开启了开房卡，但未选择房间')
+                else:
+                    valid_rooms = 0
+                    overlap = False
+                    for room_id in map_room_ids:
+                        room = catalog.room(room_id)
+                        assert room is not None
+                        problem = catalog.keycard_problem(room_id)
+                        selection = catalog.keycard_selection(room_id)
+                        spawns = [
+                            spawn for spawn in catalog.spawns
+                            if spawn.map_id == map_id
+                            and spawn.appears_in(difficulty, rally=True)
+                            and selection.entries.get(spawn.spawn_id) is not None
+                        ]
+                        room_problems: list[str] = []
+                        if problem is not None:
+                            room_problems.append(problem)
+                        if selection.room is None or catalog.route(selection.room) is None:
+                            room_problems.append('未开启房间段')
+                        if not spawns:
+                            room_problems.append('没有出生点开启入口段')
+                        if room_problems:
+                            errors.append(f'{room.name}：{"；".join(room_problems)}')
+                        else:
+                            valid_rooms += 1
+                            if any(spawn.spawn_id in run_spawns for spawn in spawns):
+                                overlap = True
+                    if valid_rooms:
+                        suffix = '，同点优先跑刀' if overlap else ''
+                        parts.append(f'开房卡({valid_rooms}房{suffix})')
+            if parts:
+                summary.append(f'{map_id} {"+".join(parts)}')
+        if errors:
+            return [('error', f'无法启动：{msg}') for msg in errors]
+        return [('ok', f'拉力模式高危就绪：{" · ".join(summary)}。')]
 
     def _run_route_check(self) -> tuple[str, str]:
         """按正式启动规则校验跑刀路线，显示错误原因或所选地图与难度下可用的出生点数。"""
@@ -749,16 +900,33 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         return previous
 
     def _fill_room_list(self) -> None:
-        """房间列表只列所选地图的房间。开房卡模式下去掉不在这张图上的已选房间，都去掉时选第一个，有变化就保存。"""
+        """房间列表只列当前目标地图的房间；开房卡与拉力启用开房卡时自动对齐并保存已选房间。"""
         if self.config is None:
             return
-        rooms = [(room.room_id, room.name) for room in self._rooms if room.map_id == self.config.map_name]
+        if self.config.is_rally:
+            target_maps = self.config.rally_keycard_maps
+        else:
+            target_maps = (self.config.map_name,)
+        multi_map = len(target_maps) > 1
+        rooms = [
+            (room.room_id, f'{room.map_id} · {room.name}' if multi_map else room.name)
+            for room in self._rooms if room.map_id in target_maps
+        ]
         ids = [room_id for room_id, _name in rooms]
         stored = self.config.keycard_rooms
         selected = [room_id for room_id in stored if room_id in ids]
-        if not selected and ids:
-            selected = [ids[0]]
-        if self.config.is_keycard and selected and selected != stored:
+        # 确保每张启用了开房卡的目标地图至少选中 1 个房间。
+        selected_maps = {
+            room.map_id for room in self._rooms if room.room_id in selected
+        }
+        for map_id in target_maps:
+            if map_id in selected_maps:
+                continue
+            first = next((room.room_id for room in self._rooms if room.map_id == map_id), None)
+            if first is not None and first not in selected:
+                selected.append(first)
+                selected_maps.add(map_id)
+        if self.config.uses_keycard and selected and selected != stored:
             self.config.keycard_rooms = selected
         self.room_list.set_rooms(rooms, selected, self._room_spawns())
 
@@ -769,13 +937,26 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         except (OSError, ValueError, BagelRouteConfigError):
             log.error('贝果设置页读取房间出生点失败', exc_info=True)
             return {}
+        difficulty = self.config.run_difficulty if self.config is not None else KEYCARD_DIFFICULTY
+        is_rally = self.config is not None and self.config.is_rally
         spawns: dict[str, str] = {}
         for room in self._rooms:
             selection = catalog.keycard_selection(room.room_id)
-            names = [spawn.name for spawn in catalog.spawns if selection.entries.get(spawn.spawn_id) is not None]
+            names = [
+                spawn.name for spawn in catalog.spawns
+                if spawn.appears_in(difficulty, rally=is_rally)
+                and selection.entries.get(spawn.spawn_id) is not None
+            ]
             if names:
                 spawns[room.room_id] = '、'.join(names)
         return spawns
+
+    def _on_rally_modes_changed(self, modes: dict[str, tuple[str, ...]]) -> None:
+        """保存拉力模式各图策略，并同步开房卡区域与启动检查。"""
+        if not self._config_loaded or self.config is None:
+            return
+        self.config.rally_map_modes = modes
+        self._refresh_target()
 
     def _on_mode_changed(self, mode: str) -> None:
         """切换模式；切到开房卡时，所选地图没有房间就跳到第一张有房间的地图。"""
@@ -783,7 +964,6 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             return
         self.config.mode = mode
         self._fit_map()
-        self._fill_room_list()
         self._refresh_target()
 
     def _on_map_changed(self, map_name: str) -> None:
@@ -802,8 +982,8 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self._refresh_status()
 
     def _on_difficulty_changed(self, difficulty: str) -> None:
-        """保存跑刀难度；选困难或常规时弹出 10 秒倒计时路线切换提醒。开房卡固定高危，不写入。"""
-        if not self._config_loaded or self.config is None or self.config.is_keycard:
+        """保存跑刀难度；选困难或常规时弹出 10 秒倒计时路线切换提醒。开房卡与拉力固定高危，不写入。"""
+        if not self._config_loaded or self.config is None or self.config.is_keycard or self.config.is_rally:
             return
         self.config.difficulty = difficulty
         self._refresh_target()
@@ -1066,7 +1246,7 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             validation = '还没选要卖的品质，无法启动'
         else:
             validation = ''
-        protected = KEYCARD_KEEP_TYPES if self.config is not None and self.config.is_keycard else ()
+        protected = KEYCARD_KEEP_TYPES if self.config is not None and self.config.uses_keycard else ()
 
         def sells(name: str, quality: str) -> bool:
             return name not in protected and any(name in step.types and quality in step.qualities for step in steps)
@@ -1094,14 +1274,15 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.custom_scope.setVisible(custom)
         steps = [] if self.config is None else self.config.clean_steps
         sets = {name: group.qualities for group in scope_groups(steps) for name in group.types}
-        is_keycard = self.config is not None and self.config.is_keycard
+        uses_keycard = self.config is not None and self.config.uses_keycard
+        keep_label = '开房卡模式不卖' if (self.config is not None and self.config.is_keycard) else '拉力开房卡不卖'
         for name, ladder in self.sale_ladders.items():
             qualities = sets.get(name, ())
-            keep = is_keycard and name in KEYCARD_KEEP_TYPES
+            keep = uses_keycard and name in KEYCARD_KEEP_TYPES
             ladder.setEnabled(not keep)
             if keep:
                 # 不显示已存的品质：填色会被读成「要卖」。切回跑刀时恢复显示。
-                ladder.set_state((), '开房卡模式不卖')
+                ladder.set_state((), keep_label)
             else:
                 ladder.set_state(qualities, _sale_text(qualities), warn='Z' in qualities)
         validation, warnings = self._sale_messages(steps)
@@ -1212,8 +1393,8 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             return
         editor.exec()
         editor.deleteLater()
-        self._fill_room_list()
-        self._refresh_status()
+        self._read_rooms()
+        self._refresh_target()
 
     def on_interface_shown(self) -> None:
         """进入页面后绑定当前账号和应用组。"""
