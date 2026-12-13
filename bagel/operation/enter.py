@@ -30,7 +30,7 @@ from ..vision.screen import (
     zero_containers,
 )
 from .check_keycard import BagelCheckKeycard, KeycardStock
-from .claim_auction_coin import BagelClaimAuctionCoin
+from .claim_auction_coin import BagelClaimAuctionCoin, in_auction_lobby
 from .clear_loadout import LOADOUT_CENTERS, BagelClearLoadout
 from .exit import BagelExit
 from .go_back import BagelReturn
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 _ENTRY_RECLICK_SECONDS: float = 3
 #: 同一入场提示点击后仍未消失、零投资点击后投资页仍未消失的等待上限。
 _ENTRY_DIALOG_TIMEOUT_SECONDS: float = 15
+_AUCTION_RECOVERY_SECONDS: float = 8
 
 
 class BagelEnter(BagelOperation):
@@ -60,6 +61,7 @@ class BagelEnter(BagelOperation):
     """
 
     STATUS_NEED_STOCK_CHECK: str = '需要核对房卡库存'
+    STATUS_RECOVER_AUCTION: str = '每日领币未完成，尝试返回贝果主页面'
 
     def __init__(
         self, ctx: ZContext, *, allow_clear_loadout: bool = False,
@@ -89,11 +91,11 @@ class BagelEnter(BagelOperation):
             claim_daily_auction_coin: 首次来到贝果计划-主页面时是否先进入拍卖大亨领取每日竞拍硬币。
         """
         timeout = 660 if allow_clear_loadout else 240
-        super().__init__(
-            ctx,
-            op_name='贝果-入场',
-            timeout_seconds=timeout + (120 if check_card_stock else 0) + (45 if claim_daily_auction_coin else 0),
-        )
+        if check_card_stock:
+            timeout += 120
+        if claim_daily_auction_coin:
+            timeout += BagelClaimAuctionCoin.TIMEOUT_SECONDS + _AUCTION_RECOVERY_SECONDS
+        super().__init__(ctx, op_name='贝果-入场', timeout_seconds=timeout)
         self.claim_daily_auction_coin: bool = claim_daily_auction_coin
         self.auction_coin_claimed: bool = False
         self.card_rooms: tuple[tuple[str, str], ...] = tuple(card_rooms)
@@ -372,13 +374,30 @@ class BagelEnter(BagelOperation):
         if not self._at_main_page():
             return self.round_success()
         result = BagelClaimAuctionCoin(self.ctx).execute()
-        self.screenshot()
         if result.success:
-            self.auction_coin_claimed = True
+            self.auction_coin_claimed = result.status in (
+                BagelClaimAuctionCoin.STATUS_CLAIMED, BagelClaimAuctionCoin.STATUS_ALREADY_CLAIMED,
+            )
             return self.round_success(result.status)
-        return self.round_by_op_result(result)
+        if result.status in ('人工结束', '异常', '初始化失败') or self.ctx.run_context.is_context_stop:
+            return self.round_by_op_result(result)
+        return self.round_fail(self.STATUS_RECOVER_AUCTION, data=result.status)
+
+    @node_from(from_name='领取每日竞拍硬币', success=False, status=STATUS_RECOVER_AUCTION)
+    @operation_node(name='领币异常返回主页面', timeout_seconds=_AUCTION_RECOVERY_SECONDS)
+    def recover_auction(self) -> OperationRoundResult:
+        """领币失败后只从已知大厅返回，不在未知页面或弹窗上发送输入。"""
+        if self._at_main_page():
+            return self.round_success('已返回贝果主页面，跳过本次领币')
+        if not self.node_clicked and in_auction_lobby(self):
+            result = self.round_by_click_area('贝果-拍卖大亨', '返回', pre_delay=0.15)
+            if not result.is_success:
+                return result
+            self.node_clicked = True
+        return self.round_wait('等待返回贝果主页面', wait=0.5)
 
     @node_from(from_name='领取每日竞拍硬币')
+    @node_from(from_name='领币异常返回主页面')
     @operation_node(name='打开贝果选图', timeout_seconds=20)
     def open_map(self) -> OperationRoundResult:
         """只接受主页面或选图页，不从未知备战直接进局。"""

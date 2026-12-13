@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from unittest.mock import Mock, patch
 
+import pytest
+from one_dragon.base.operation.operation_base import OperationResult
+from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
+
 from bagel.app import BagelApp
 from bagel.operation.claim_auction_coin import BagelClaimAuctionCoin
 from bagel.operation.enter import BagelEnter
@@ -12,15 +16,9 @@ from bagel.run_record import BagelRunRecord
 
 def _claim_op() -> BagelClaimAuctionCoin:
     """构造不依赖真实控制器的 BagelClaimAuctionCoin 实例。"""
-    op = BagelClaimAuctionCoin.__new__(BagelClaimAuctionCoin)
-    op.ctx = Mock()
+    op = BagelClaimAuctionCoin(Mock())
     op.last_screenshot = object()
-    op.node_clicked = False
-    op._hub_misses = 0
-    op._lobby_clear_frames = 0
-    op._confirm_clicked = False
-    op._confirm_clicks = 0
-    op.coin_claimed = False
+    op.last_screenshot_time = 1.0
     op.round_wait = Mock(side_effect=lambda status=None, wait=None: ('wait', status))
     op.round_retry = Mock(side_effect=lambda status=None, wait=None: ('retry', status))
     op.round_success = Mock(side_effect=lambda status=None, wait=None: ('success', status))
@@ -71,7 +69,7 @@ def test_confirm_daily_coins_with_popup_then_lobby() -> None:
     op.round_by_find_and_click_area = Mock(return_value=Mock(is_success=True))
 
     assert op.confirm_daily_coins() == ('wait', '已点击每日竞拍硬币确认按钮')
-    assert op._confirm_clicked is True
+    op.round_by_find_and_click_area.assert_called_once()
 
     op._has = Mock(
         side_effect=lambda area, screen=None: (
@@ -79,7 +77,6 @@ def test_confirm_daily_coins_with_popup_then_lobby() -> None:
         ),
     )
     assert op.confirm_daily_coins() == ('success', BagelClaimAuctionCoin.STATUS_CLAIMED)
-    assert op.coin_claimed is True
 
 
 def test_confirm_daily_coins_when_already_claimed_no_popup() -> None:
@@ -92,15 +89,16 @@ def test_confirm_daily_coins_when_already_claimed_no_popup() -> None:
     )
 
     assert op.confirm_daily_coins() == ('wait', '等待确认拍卖大亨每日竞拍硬币弹窗')
+    op.last_screenshot_time += 0.6
     assert op.confirm_daily_coins() == ('wait', '等待确认拍卖大亨每日竞拍硬币弹窗')
+    op.last_screenshot_time += 0.6
     assert op.confirm_daily_coins() == ('success', BagelClaimAuctionCoin.STATUS_ALREADY_CLAIMED)
-    assert op.coin_claimed is False
 
 
 def test_return_to_hub_clicks_back_until_main_page() -> None:
     """在拍卖大亨大厅点击返回，确认回到贝果计划-主页面后结束。"""
     op = _claim_op()
-    op.coin_claimed = True
+    op._confirm_clicks = 1
     op._at_main_page = Mock(return_value=False)
     op._has = Mock(
         side_effect=lambda area, screen=None: (
@@ -114,6 +112,98 @@ def test_return_to_hub_clicks_back_until_main_page() -> None:
 
     op._at_main_page = Mock(return_value=True)
     assert op.return_to_hub() == ('success', BagelClaimAuctionCoin.STATUS_CLAIMED)
+
+
+def test_lobby_needs_three_consecutive_fresh_frames() -> None:
+    op = _claim_op()
+    for stamp, lobby in [(1, True), (2, True), (3, False), (4, True), (4, True), (5, True), (6, True)]:
+        op.last_screenshot_time = stamp
+        op._has = lambda area, screen, lobby=lobby: lobby and area in ('标题', '匹配')
+        assert op.confirm_daily_coins()[0] == ('success' if stamp == 6 else 'wait')
+
+
+def test_late_popup_counts_as_claimed_after_return() -> None:
+    op = _claim_op()
+    op._at_main_page = Mock(side_effect=[False, False, True])
+    op.round_by_find_and_click_area = Mock(return_value=Mock(is_success=True))
+    op.round_by_click_area = Mock(return_value=Mock(is_success=True))
+    op._has = lambda area, screen: area in ('获得标题', '获得货币')
+    assert op.return_to_hub()[0] == 'wait'
+    op._has = lambda area, screen: area in ('标题', '匹配')
+    assert op.return_to_hub()[0] == 'wait'
+    assert op.return_to_hub() == ('success', BagelClaimAuctionCoin.STATUS_CLAIMED)
+    op.round_by_find_and_click_area.assert_called_once()
+    op.round_by_click_area.assert_called_once()
+
+
+def _enter() -> BagelEnter:
+    op = BagelEnter(Mock(), claim_daily_auction_coin=True)
+    op.ctx.run_context.is_context_stop = False
+    op.screenshot = Mock()
+    op._at_main_page = Mock(return_value=True)
+    op.need_check_game_win = False
+    op._init_network()
+    op._current_node = op._node_map['领取每日竞拍硬币']
+    return op
+
+
+@pytest.mark.parametrize(('status', 'recorded'), [
+    (BagelClaimAuctionCoin.STATUS_SKIPPED, False),
+    (BagelClaimAuctionCoin.STATUS_CLAIMED, True),
+    (BagelClaimAuctionCoin.STATUS_ALREADY_CLAIMED, True),
+])
+def test_only_completed_checks_mark_the_game_day(status: str, recorded: bool) -> None:
+    op = _enter()
+    with patch.object(BagelClaimAuctionCoin, 'execute', return_value=OperationResult(True, status)):
+        result = op.claim_daily_auction_coin_step()
+    assert op._get_next_node(result).cn == '打开贝果选图'
+    assert op.auction_coin_claimed is recorded
+
+
+def test_recovery_waits_for_known_page_and_only_returns_from_lobby() -> None:
+    op = _enter()
+    with patch.object(BagelClaimAuctionCoin, 'execute', return_value=OperationResult(False, '执行超时')):
+        recovery = op._get_next_node(op.claim_daily_auction_coin_step())
+    assert recovery is not None and recovery.timeout_seconds > 0
+    op._current_node = recovery
+    op._reset_status_for_new_node()
+    op._at_main_page.return_value = False
+    op.round_by_click_area = Mock(return_value=op.round_success())
+    for visible in ((), ('标题',), ('标题', '匹配', '获得标题'), ('标题', '匹配', '获得货币'), ('标题', '匹配', '获得标题', '获得货币')):
+        op._has = lambda area, screen, visible=visible: area in visible
+        assert recovery.op_method(op).result == OperationRoundResultEnum.WAIT
+        op.round_by_click_area.assert_not_called()
+    op._has = lambda area, screen: area in ('标题', '匹配')
+    for _ in range(2):
+        assert recovery.op_method(op).result == OperationRoundResultEnum.WAIT
+    op.round_by_click_area.assert_called_once_with('贝果-拍卖大亨', '返回', pre_delay=0.15)
+    op._at_main_page.return_value = True
+    assert op._get_next_node(recovery.op_method(op)).cn == '打开贝果选图'
+    assert op.auction_coin_claimed is False
+
+
+def test_only_hub_can_resume_entry_after_failure() -> None:
+    op = _enter()
+    with patch.object(BagelClaimAuctionCoin, 'execute', return_value=OperationResult(False, '执行超时')):
+        op._current_node = op._get_next_node(op.claim_daily_auction_coin_step())
+    op._reset_status_for_new_node()
+    op.round_by_click_area = Mock()
+    result = op.recover_auction()
+    assert result.is_success and op._get_next_node(result).cn == '打开贝果选图'
+    op._at_main_page.return_value = False
+    op._current_node_start_time = 0
+    result = op._execute_one_round()
+    assert result.is_fail and op._get_next_node(result) is None
+    op.round_by_click_area.assert_not_called()
+
+
+@pytest.mark.parametrize('status', ['人工结束', '异常', '初始化失败'])
+def test_stop_or_internal_error_does_not_start_recovery(status: str) -> None:
+    op = _enter()
+    with patch.object(BagelClaimAuctionCoin, 'execute', return_value=OperationResult(False, status)):
+        result = op.claim_daily_auction_coin_step()
+    assert result.is_fail and op._get_next_node(result) is None
+    assert op.auction_coin_claimed is False
 
 
 def test_run_record_daily_auction_coin_flag(tmp_path) -> None:
@@ -154,4 +244,4 @@ def test_app_and_enter_wiring() -> None:
     from_names = {e.node_from.cn for e in edge_list if e.node_to.cn == '领取每日竞拍硬币'}
     to_names = {e.node_to.cn for e in edge_list if e.node_from.cn == '领取每日竞拍硬币'}
     assert from_names == {'从快捷手册进入贝果', '打开贝果主页面'}
-    assert to_names == {'打开贝果选图'}
+    assert to_names == {'打开贝果选图', '领币异常返回主页面'}
