@@ -1,6 +1,6 @@
 """贝果收益统计：每局一行日志，任务结束输出总表并生成推送摘要，不参与流程判断。
 
-一局指从「零携带入场」到返回入口。收益取局内 HUD 背包图标旁的调查收益，
+确认入场后才记一局，计时包含入场准备。收益取局内 HUD 背包图标旁的调查收益，
 游戏只显示到 0.1K 一级，例如「198.5K」记为 198500。失败局的收益也计入合计。
 出售所得齿轮硬币只写日志：出售会连同已有库存一起卖，不能摊到单局。
 
@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 
 from one_dragon.utils.log_utils import log
 
+from .defs import MAPS
 from .vision.item_vision import TYPE_RANK
 
 OUTCOME_SUCCESS: str = '成功入仓'
@@ -44,6 +46,16 @@ def outcome_label(outcome: str) -> str:
         显示名；成功局显示「成功」，其余与记录值相同。
     """
     return _OUTCOME_LABELS.get(outcome, outcome)
+
+
+def _counts_text(counts: dict[str, int], *, compact: bool = False) -> str:
+    """任务总数固定列出成功、失败和跳过；分图只列有记录的结果。"""
+    names = ((OUTCOME_SUCCESS, '成功'), (OUTCOME_FAILED, '失败'),
+             (OUTCOME_UNSUPPORTED, '跳过'), (OUTCOME_UNFINISHED, '未完成'))
+    return ' · '.join(
+        f'{label} {counts.get(key, 0)} 局' for key, label in names
+        if counts.get(key) or (not compact and key != OUTCOME_UNFINISHED)
+    )
 
 
 def parse_value(text: str) -> int | None:
@@ -185,6 +197,10 @@ class BagelRound:
     """本局刷卡完成，用掉了一张门禁卡。"""
     sold: bool = False
     """本局结算时触发了出售。"""
+    map_id: str | None = None
+    """拉力模式实际识别到的地图，未识别时留空。"""
+    strategy: str | None = None
+    """实际执行的跑刀或开房卡，未选择路线时留空。"""
 
 
 class BagelRunStats:
@@ -195,7 +211,11 @@ class BagelRunStats:
         self._paused_since: float | None = None
         self.task_started: float = self._now()
         self.current: BagelRound | None = None
-        self.outcome_counts: dict[str, int] = {}
+        self.outcome_counts: Counter[str] = Counter()
+        self._map_counts: dict[tuple[str | None, str | None], Counter[str]] = {}
+        """本次任务按地图和实际策略分组的局数，不依赖历史记录写入成功。"""
+        self._room_swipes: Counter[tuple[str | None, str]] = Counter()
+        self._room_successes: Counter[tuple[str | None, str]] = Counter()
         self.finished_rounds: int = 0
         self.total_income: int = 0
         self.income_unknown_rounds: int = 0
@@ -208,18 +228,19 @@ class BagelRunStats:
         """去了房间的开房卡局数。"""
         self.cards_used: int = 0
         self.cards_bought: int = 0
-        self._finished: bool = False
-        """总表已输出；任务收尾的多个入口只输出一次。"""
+        self._ended: float | None = None
+        """首次结束时固定用时，避免重复收尾。"""
 
-    def start_round(self, attempt: int) -> None:
+    def start_round(self, attempt: int, started: float | None = None) -> None:
         """开始新的一局；上一局没收尾时按未完成记账。
 
         Args:
             attempt: 本局是第几次入场。
+            started: 对应这次入场的准备开始时间，已扣除暂停。
         """
         if self.current is not None:
             self.finish_round()
-        self.current = BagelRound(attempt=attempt, started=self._now())
+        self.current = BagelRound(attempt=attempt, started=self._now() if started is None else started)
 
     def clock(self) -> float:
         """扣除暂停后的时钟（秒），用于量某一段的用时。"""
@@ -284,7 +305,9 @@ class BagelRunStats:
         seconds = self._now() - current.started
         current.seconds = seconds
         self.finished_rounds += 1
-        self.outcome_counts[current.outcome] = self.outcome_counts.get(current.outcome, 0) + 1
+        self.outcome_counts[current.outcome] += 1
+        group = current.map_id, current.strategy
+        self._map_counts.setdefault(group, Counter())[current.outcome] += 1
         if current.income is not None:
             self.total_income += current.income
         elif current.outcome != OUTCOME_UNFINISHED:
@@ -296,6 +319,10 @@ class BagelRunStats:
         if current.room is not None:
             self.keycard_rounds += 1
             self.cards_used += int(current.card_used)
+            if current.card_used:
+                key = current.map_id, current.room
+                self._room_swipes[key] += 1
+                self._room_successes[key] += int(current.outcome == OUTCOME_SUCCESS)
             room = f' · {current.room} · {"用卡 1" if current.card_used else "未刷门"}'
         log.info(
             '贝果本局统计：第 %s 次入场 · %s%s · 调查收益 %s · 用时 %s · 红色：%s',
@@ -304,46 +331,53 @@ class BagelRunStats:
         )
         return current
 
-    def finish_task(self) -> None:
-        """任务结束：收尾未完成的局，输出总表；重复调用只输出一次。"""
-        if self._finished:
-            return
-        self._finished = True
-        if self.current is not None:
-            self.finish_round()
-        if not self.finished_rounds:
-            return
-        counts = ' / '.join(
-            f'{outcome_label(name)} {self.outcome_counts[name]}'
-            for name in (OUTCOME_SUCCESS, OUTCOME_FAILED, OUTCOME_UNSUPPORTED, OUTCOME_UNFINISHED)
-            if self.outcome_counts.get(name)
-        )
-        log.info('贝果收益统计：共 %s 局（%s）· 用时 %s', self.finished_rounds, counts, format_duration(self._elapsed()))
-        log.info('贝果收益统计：%s', self._income_text())
-        if (keycard := self._keycard_text()) is not None:
-            log.info('贝果收益统计：%s', keycard)
-        log.info('贝果收益统计：红色物品：%s', format_red(self.red_totals))
-        if self.sale_count:
-            log.info('贝果出售统计：出售 %s 次，共 %s 齿轮硬币%s', self.sale_count, self.sale_coins,
-                     f'（{self.sale_unknown} 次未读到）' if self.sale_unknown else '')
+    def finish_task(self) -> bool:
+        """首次收尾时结清已入场的最后一局并返回真。"""
+        if self._ended is not None:
+            return False
+        self._ended = self._now()
+        self.finish_round()
+        return True
 
-    def summary(self, stop_reason: str | None) -> str | None:
-        """推送用的短摘要；一局都没结束时为 None。
-
-        Args:
-            stop_reason: 异常停止的原因；正常结束为 None。
-        """
-        if not self.finished_rounds:
-            return None
-        lines = [] if stop_reason is None else [f'已停止：{stop_reason}']
-        lines.extend(self.progress_lines())
+    def summary_lines(self, *, rally: bool) -> list[str]:
+        """本次任务的日志和推送共用同一份统计。"""
+        lines = [
+            f'运行时间 {format_duration(self._elapsed())}',
+            f'入场 {self.finished_rounds} 次 · {_counts_text(self.outcome_counts)}',
+        ]
+        if self.finished_rounds:
+            lines.append(self._income_text())
         if (keycard := self._keycard_text()) is not None:
             lines.append(keycard)
-        lines.append(f'红色物品：{format_red(self.red_totals)}')
-        return '\n'.join(lines)
+        if self.finished_rounds:
+            lines.append(f'红色物品：{format_red(self.red_totals)}')
+        if rally and self._map_counts:
+            lines.append('分图统计')
+            for map_id in (*MAPS, None):
+                for strategy in ('跑刀', '开房卡', None):
+                    counts = self._map_counts.get((map_id, strategy))
+                    if counts:
+                        name = map_id or '未识别地图'
+                        if strategy:
+                            name += f' · {strategy}'
+                        lines.append(f'{name} · {_counts_text(counts, compact=True)}')
+        if self._room_swipes:
+            lines.append('房间统计')
+        for key, swipes in self._room_swipes.items():
+            map_id, room = key
+            name = f'{map_id} · {room}' if rally and map_id else room
+            lines.append(f'{name} · 刷卡 {swipes} 次 · 成功 {self._room_successes[key]} 局')
+        return lines
+
+    def sale_summary(self) -> str | None:
+        """出售所得含既有库存，单独写入日志，不计入推送。"""
+        if not self.sale_count:
+            return None
+        unknown = f'（{self.sale_unknown} 次未读到）' if self.sale_unknown else ''
+        return f'出售 {self.sale_count} 次 · 共 {self.sale_coins} 齿轮硬币{unknown}'
 
     def progress_lines(self) -> list[str]:
-        """本次任务到目前为止的成功、失败局数、用时和调查收益合计，摘要和每局通知共用。"""
+        """每局通知中的累计成功、失败局数、用时和调查收益合计。"""
         return [
             f'成功 {self.outcome_counts.get(OUTCOME_SUCCESS, 0)} 局 · '
             f'失败 {self.outcome_counts.get(OUTCOME_FAILED, 0)} 局 · '
@@ -368,7 +402,7 @@ class BagelRunStats:
 
     def _elapsed(self) -> float:
         """任务开始以来扣除暂停后的秒数。"""
-        return self._now() - self.task_started
+        return (self._now() if self._ended is None else self._ended) - self.task_started
 
     def _keycard_text(self) -> str | None:
         """写成「开房卡：用卡 15 张 · 买卡 6 张」；没去过房间也没买过卡时为 None。"""
