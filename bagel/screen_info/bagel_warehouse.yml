@@ -41,6 +41,12 @@ area_list:
   - 1280
   - 265
   lcs_percent: 0.9
+- area_name: 齿轮硬币余额
+  pc_rect: [1550, 205, 1810, 267]
+- area_name: 待售金额
+  pc_rect: [1486, 893, 1655, 947]
+- area_name: 出售预估价值
+  pc_rect: [1160, 365, 1440, 414]
 - area_name: 筛选-全部
   pc_rect:
   - 630
@@ -104,6 +110,10 @@ area_list:
   - 1450
   - 950
   text: 批量选择
+  lcs_percent: 0.7
+- area_name: 取消选择
+  pc_rect: [1305, 890, 1450, 950]
+  text: 取消选择
   lcs_percent: 0.7
 - area_name: 确认出售
   pc_rect:
