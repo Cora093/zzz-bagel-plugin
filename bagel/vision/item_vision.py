@@ -26,15 +26,14 @@ ITEM_TYPE_MATERIAL: str = '材料'
 ITEM_TYPE_TACTIC: str = '战术道具'
 # 特殊奖励专指使用切面钻石角标的菲林、零号业绩，不代表全部撤离奖励。
 ITEM_TYPE_SPECIAL_REWARD: str = '特殊奖励'
-# 迷宫存盘专指局内拾取的 S 级常规迷宫存盘（专属存盘角标）；
-# Z 级高速迷宫存盘需手动合成、局内不掉落，不作为局内拾取提升目标；
-# 是否允许叠放待实机确认，暂不纳入 STACKABLE_TYPES。
+# 迷宫存盘仅有 S（常规，局内拾取）和 Z（高速，局外由 3 个 S 合成，三合一）两种；
+# 局内拾取仅认 S 级，非 S 品质回退为「其他」不提权；游戏内明确不允许叠放，不纳入 STACKABLE_TYPES。
 ITEM_TYPE_MAZE_DISK: str = '迷宫存盘'
 MAZE_DISK_PICKUP_QUALITIES: frozenset[str] = frozenset({'S'})
-"""局内拾取认定的迷宫存盘品质：仅 S 级常规迷宫存盘。"""
+"""局内拾取认定的迷宫存盘品质：仅 S 级常规迷宫存盘（Z 级由局外 3 个 S 合成）。"""
 QUALITY_UNKNOWN: str = '?'
 STACKABLE_TYPES: frozenset[str] = frozenset({ITEM_TYPE_MATERIAL, ITEM_TYPE_TACTIC})
-"""允许叠放的类型；其他类型游戏是否允许叠放尚未确认，一律不叠。"""
+"""允许叠放的类型；迷宫存盘明确不允许叠放，其余类型游戏是否允许叠放尚未确认，一律不叠。"""
 
 # 同组、同品质时的类型顺序；两种蓝图开关状态共用。
 # 开启蓝图优先时蓝图独立最高组；同品质普通物品中 特殊奖励 > 迷宫存盘 > 贵重物品。
@@ -109,7 +108,7 @@ class BagelSlotMark:
 
     @property
     def type_rank(self) -> int:
-        """类型排序值；未识别按其他，非 S 级迷宫存盘不享受局内拾取优先级提升。"""
+        """类型排序值；未识别按其他。迷宫存盘仅 S/Z 两种且仅 S 局内拾取（Z 为局外三合一），非 S 回退其他不提权。"""
         if self.item_type == ITEM_TYPE_MAZE_DISK and self.quality not in MAZE_DISK_PICKUP_QUALITIES:
             return TYPE_RANK[ITEM_TYPE_OTHER]
         return TYPE_RANK.get(self.item_type, 0)
@@ -202,8 +201,8 @@ def identify_quality(screen: MatLike, center: Point) -> str:
 def identify_type(screen: MatLike, center: Point, quality: str | None = None) -> str:
     """在格心左上搜索角标模板；低于阈值视为其他。
 
-    命中迷宫存盘角标时仅对 S 级常规迷宫存盘返回「迷宫存盘」；Z 级高速迷宫存盘
-    需手动合成、局内不掉落，非 S 品质按「其他」回退，避免局内误提权。
+    命中迷宫存盘角标时仅对 S 级常规迷宫存盘返回「迷宫存盘」；迷宫存盘仅有 S/Z 两种，
+    Z 级高速迷宫存盘为局外由 3 个 S 合成（三合一）、局内不掉落，非 S 品质按「其他」回退。
 
     Args:
         screen: 整屏 RGB。

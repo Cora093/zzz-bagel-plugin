@@ -88,7 +88,7 @@ def test_maze_disk_recognized_on_all_three_real_1080p_frames_and_rejects_auction
 
 
 def test_maze_disk_excludes_z_and_other_non_s_qualities_from_pickup_elevation() -> None:
-    """局内拾取仅认 S 级常规迷宫存盘；Z 级高速存盘需手动合成，不纳入局内识别与提权。"""
+    """迷宫存盘仅有 S/Z 两种且仅 S 局内拾取（Z 为局外三合一）；非 S 品质不纳入局内识别与提权。"""
     assert set(MAZE_DISK_PICKUP_QUALITIES) == {'S'}
     _, _, ws4_disk, _ = _sample_cells()
 
