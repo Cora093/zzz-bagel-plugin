@@ -1,0 +1,325 @@
+"""入仓前逐格出售本局安全箱物品：不点快速选择，绝不触碰右侧仓库旧库存。"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+from one_dragon.base.operation.operation_edge import node_from
+from one_dragon.base.operation.operation_node import operation_node
+from one_dragon.utils.log_utils import log
+
+from .. import screenshot
+from ..stats import parse_value
+from ..vision.sale_preview import (
+    PlannedSaleSlot,
+    selection_patch_changed,
+    verify_sale_preview,
+)
+from ..vision.screen import parse_capacity_pair, read_area
+from ..vision.slots import WAREHOUSE_SAFE_CENTERS, safe_occupied_indices
+from .operation import BagelOperation
+
+if TYPE_CHECKING:
+    from cv2.typing import MatLike
+    from one_dragon.base.operation.operation_round_result import OperationRoundResult
+    from zzz_od.context.zzz_context import ZContext
+
+
+class BagelSellSafeItems(BagelOperation):
+    """仅出售本局安全箱里命中范围的格子；逐格点选、核对确认弹窗后再确认，仓库旧库存零变动。"""
+
+    STATUS_DONE: str = '本局物品出售已完成'
+    _CLICK_CONFIRM_SECONDS: float = 1.5
+    _MAX_SLOT_RETRIES: int = 2
+
+    def __init__(
+        self,
+        ctx: ZContext,
+        planned: Sequence[PlannedSaleSlot],
+        safe_before: tuple[int, ...],
+    ) -> None:
+        """
+        Args:
+            ctx: 运行上下文。
+            planned: 本局计划出售的安全箱格子快照（非空，下标均在 ``safe_before`` 内）。
+            safe_before: 进入出售前安全箱全部已占用格下标。
+        """
+        super().__init__(ctx, op_name='贝果-出售本局物品', timeout_seconds=90)
+        if not planned:
+            raise ValueError('待出售安全箱清单不能为空')
+        if not {slot.index for slot in planned}.issubset(safe_before):
+            raise ValueError('待出售格子不在安全箱占用清单内')
+        self.planned: tuple[PlannedSaleSlot, ...] = tuple(planned)
+        self.safe_before: tuple[int, ...] = tuple(safe_before)
+        self._planned_indices: frozenset[int] = frozenset(slot.index for slot in self.planned)
+        self._expected_safe_after: tuple[int, ...] = tuple(
+            index for index in self.safe_before if index not in self._planned_indices
+        )
+        self._warehouse_before: int | None = None
+        self._sell_base_frame: MatLike | None = None
+        self._selected: set[int] = set()
+        self._pending_slot: PlannedSaleSlot | None = None
+        self._pending_clicked_at: float = 0.0
+        self._pending_retries: int = 0
+        self._preview_frame: MatLike | None = None
+        self._waiting_since: float = 0.0
+        self._last_frame: float = 0.0
+        self._state: str = '未知画面'
+        self._state_since: float = 0.0
+        self._frames: int = 0
+        self._gain_closed: bool = False
+        self._cancelled_empty: bool = False
+        self.sale_coins: int | None = None
+        """「获得」弹窗上的齿轮硬币数，只用于统计日志；读不到为 None。"""
+
+    def handle_init(self) -> None:
+        """每次执行清空基线与勾选进度。"""
+        super().handle_init()
+        self._warehouse_before = None
+        self._sell_base_frame = None
+        self._selected = set()
+        self._pending_slot = None
+        self._pending_clicked_at = 0.0
+        self._pending_retries = 0
+        self._preview_frame = None
+        self._waiting_since = 0.0
+        self._last_frame = 0.0
+        self._state = '未知画面'
+        self._state_since = 0.0
+        self._frames = 0
+        self._gain_closed = False
+        self._cancelled_empty = False
+        self.sale_coins = None
+
+    def _has_area(self, area_name: str) -> bool:
+        """当前帧是否命中仓库指定文字区。"""
+        return self.round_by_find_area(
+            self.last_screenshot, '贝果-仓库', area_name,
+        ).is_success
+
+    def _warehouse_idle(self) -> bool:
+        """结算仓库主界面：同时看到放入仓库、批量出售与返回研究站。"""
+        return all(self._has_area(name) for name in ('放入仓库', '批量出售', '返回研究站'))
+
+    def _sell_bar(self) -> str | None:
+        """识别批量出售底栏：已选物品时「批量选择」变为「取消选择」。"""
+        if self._has_area('取消出售'):
+            if self._has_area('取消选择') and self._has_area('确认出售'):
+                return '待售界面'
+            if self._has_area('批量选择'):
+                return '未选物品的出售界面'
+        return None
+
+    def _warehouse_count(self) -> int | None:
+        """读取右侧仓库占用数；文字不清晰时返回 None。"""
+        pair = parse_capacity_pair(read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量'))
+        return None if pair is None else pair[0]
+
+    def _save_preview(self, prefix: str = 'BagelSalePreview') -> None:
+        """仅异常时保存确认弹窗截图，正常流程不写盘。"""
+        if self._preview_frame is not None:
+            path = screenshot.save_screenshot(self.ctx, self._preview_frame, prefix)
+            self._preview_frame = None
+            log.warning('贝果本局出售确认画面：%s', path)
+
+    @operation_node(name='打开批量出售', is_start_node=True, node_max_retry_times=8)
+    def open_sell(self) -> OperationRoundResult:
+        """核对安全箱与仓库基线后进入批量出售态；已存在选中项时直接停止。"""
+        if self._warehouse_idle():
+            occupied = safe_occupied_indices(self.last_screenshot)
+            if occupied != self.safe_before:
+                return self.round_fail(
+                    f'出售前安全箱状态变化（预期 {self.safe_before}，实测 {occupied}），停止并保留现场',
+                )
+            count = self._warehouse_count()
+            if count is None:
+                return self.round_fail('出售前无法读取仓库占用，停止并保留现场')
+            self._warehouse_before = count
+            return self.round_by_find_and_click_area(
+                self.last_screenshot, '贝果-仓库', '批量出售',
+                success_wait=0.8, retry_wait=0.6,
+            )
+        bar = self._sell_bar()
+        if bar == '待售界面':
+            return self.round_fail('打开出售时已有选中物品，停止并保留现场')
+        if bar == '未选物品的出售界面':
+            if self._warehouse_before is None:
+                return self.round_fail('进入出售前未记录仓库占用，停止并保留现场')
+            return self.round_success('已到批量出售')
+        return self.round_retry('等待进入批量出售界面', wait=0.6)
+
+    @node_from(from_name='打开批量出售', status='批量出售')
+    @node_from(from_name='打开批量出售', status='已到批量出售')
+    @operation_node(name='逐格点选安全箱', timeout_seconds=30)
+    def select_safe_slots(self) -> OperationRoundResult:
+        """逐格点击待售安全箱格心，每点一格核对勾选态变化并确认其余格未受影响。"""
+        bar = self._sell_bar()
+        if bar is None:
+            return self.round_retry('等待批量出售界面就绪', wait=0.4)
+        if self._sell_base_frame is None:
+            if bar == '待售界面':
+                return self.round_fail('点选前已有选中物品，停止并保留现场')
+            self._sell_base_frame = self.last_screenshot.copy()
+
+        if self._pending_slot is not None:
+            slot = self._pending_slot
+            # 检查计划外的安全箱格子是否意外被选中。
+            for index in self.safe_before:
+                if index in self._selected or index == slot.index:
+                    continue
+                if selection_patch_changed(self._sell_base_frame, self.last_screenshot, WAREHOUSE_SAFE_CENTERS[index]):
+                    return self.round_fail(f'点选格 {slot.index + 1} 时格 {index + 1} 状态意外变化，停止并保留现场')
+            if selection_patch_changed(self._sell_base_frame, self.last_screenshot, slot.center) and bar == '待售界面':
+                self._selected.add(slot.index)
+                self._pending_slot = None
+                self._pending_retries = 0
+                log.info('贝果本局出售：已选中安全箱格 %s（%s %s）', slot.index + 1, slot.quality, slot.item_type)
+            elif self.operation_usage_time - self._pending_clicked_at >= self._CLICK_CONFIRM_SECONDS:
+                if self._pending_retries >= self._MAX_SLOT_RETRIES:
+                    return self.round_fail(f'点击安全箱格 {slot.index + 1} 后未能核对选中态，停止并保留现场')
+                self._pending_retries += 1
+                self.ctx.controller.click(slot.center)
+                self._pending_clicked_at = self.operation_usage_time
+                return self.round_wait('重点击待售安全箱格', wait=0.35)
+            else:
+                return self.round_wait('等待安全箱格选中态更新', wait=0.25)
+
+        remaining = [slot for slot in self.planned if slot.index not in self._selected]
+        if not remaining:
+            if bar != '待售界面':
+                return self.round_fail('点选完成后底栏未显示待售状态，停止并保留现场')
+            return self.round_success('点选完成')
+
+        next_slot = remaining[0]
+        self.ctx.controller.click(next_slot.center)
+        self._pending_slot = next_slot
+        self._pending_clicked_at = self.operation_usage_time
+        self._pending_retries = 0
+        return self.round_wait('等待安全箱格选中态更新', wait=0.35)
+
+    @node_from(from_name='逐格点选安全箱', status='点选完成')
+    @operation_node(name='点击确认出售', node_max_retry_times=8)
+    def click_sell(self) -> OperationRoundResult:
+        """确认待售底栏后点击确认出售，等待弹出物品确认窗口。"""
+        if self._has_area('出售确认标题'):
+            return self.round_success('确认出售')
+        if self._sell_bar() != '待售界面':
+            return self.round_retry('等待待售底栏就绪', wait=0.4)
+        return self.round_by_find_and_click_area(
+            self.last_screenshot, '贝果-仓库', '确认出售',
+            until_find_all=[('贝果-仓库', '出售确认标题')],
+            success_wait=1.0, retry_wait=0.6,
+        )
+
+    @node_from(from_name='点击确认出售', status='确认出售')
+    @operation_node(name='核对并确认出售弹窗', timeout_seconds=15)
+    def confirm_sale_dialog(self) -> OperationRoundResult:
+        """弹窗物品与本局待售清单 1 对 1 核对通过后才点击确认；任何不符立即停止。"""
+        if not self._has_area('出售确认标题'):
+            return self.round_wait('等待出售确认弹窗', wait=0.5)
+        self._preview_frame = self.last_screenshot.copy()
+        verify = verify_sale_preview(self.last_screenshot, self.planned)
+        if not verify.ok:
+            self._save_preview('BagelSalePreviewMismatch')
+            return self.round_fail(f'{verify.reason}，拒绝确认出售并保留现场')
+        log.info(
+            '贝果本局出售核对通过：%s 件（最低图标匹配 %.2f）',
+            verify.preview_count, verify.min_score,
+        )
+        self._last_frame = self.last_screenshot_time
+        result = self.round_by_find_and_click_area(
+            self.last_screenshot, '贝果-仓库', '出售弹窗确认',
+            success_wait=1.0, retry_wait=0.5,
+        )
+        self._waiting_since = self.operation_usage_time
+        return result
+
+    def _sale_state(self) -> str:
+        """先判弹窗再判主界面，避免点穿被遮挡的底栏。"""
+        if self._has_area('出售获得标题'):
+            return '获得硬币弹窗' if self._has_area('出售获得货币') else '未确认的获得弹窗'
+        if self._has_area('出售确认标题'):
+            return '出售确认弹窗'
+        if self._warehouse_idle():
+            return '仓库主界面'
+        return self._sell_bar() or '未知画面'
+
+    def _close_gain(self) -> OperationRoundResult:
+        """只点击一次「获得」确认，并记录本次出售硬币数。"""
+        if self._gain_closed:
+            return self.round_wait('等待关闭出售获得提示', wait=0.5)
+        if self.sale_coins is None:
+            self.sale_coins = parse_value(read_area(
+                self.ctx, self.last_screenshot, '贝果-仓库', '出售获得数量',
+            ))
+        result = self.round_by_find_and_click_area(
+            self.last_screenshot, '贝果-仓库', '出售获得确认',
+            pre_delay=0.15, retry_wait=0.5,
+        )
+        if result.is_success:
+            self._gain_closed = True
+            return self.round_wait('等待关闭出售获得提示', wait=0.5)
+        return result
+
+    def _verify_after_sale(self) -> OperationRoundResult:
+        """确认待售格清空、保留格仍在，且右侧仓库旧库存未减少。"""
+        safe_after = safe_occupied_indices(self.last_screenshot)
+        if safe_after is None:
+            return self.round_fail('出售后安全箱状态不明，停止并保留现场')
+        if safe_after != self._expected_safe_after:
+            return self.round_fail(
+                f'出售后安全箱占用不符（预期 {self._expected_safe_after}，实测 {safe_after}），停止并保留现场',
+            )
+        warehouse_after = self._warehouse_count()
+        if warehouse_after is None or self._warehouse_before is None:
+            return self.round_fail('出售后无法核对仓库占用，停止并保留现场')
+        if warehouse_after < self._warehouse_before:
+            return self.round_fail(
+                f'出售后仓库占用下降（{self._warehouse_before} -> {warehouse_after}），停止并保留现场',
+            )
+        log.info(
+            '贝果本局出售核验：售出 %s 件；安全箱 %s -> %s，仓库旧库存 %s -> %s 保持不变',
+            len(self.planned), self.safe_before, safe_after, self._warehouse_before, warehouse_after,
+        )
+        return self.round_success(
+            self.STATUS_DONE,
+            data={'sale_coins': self.sale_coins, 'sold_count': len(self.planned)},
+        )
+
+    @node_from(from_name='核对并确认出售弹窗', status='出售弹窗确认')
+    @operation_node(name='等待回到仓库')
+    def wait_idle_after_sell(self) -> OperationRoundResult:
+        """确认出售后处理获得提示，回到主界面并核验仅本局物品被售出。"""
+        if self.operation_usage_time - self._waiting_since >= 20:
+            self._save_preview()
+            return self.round_fail(f'确认出售后等待超时，最后停在{self._state}，停止并保留现场')
+        stamp = self.last_screenshot_time
+        if stamp <= self._last_frame:
+            return self.round_wait('等待出售后的新截图', wait=0.5)
+        self._last_frame = stamp
+        state = self._sale_state()
+        if state != self._state or not self._frames:
+            self._state, self._state_since, self._frames = state, stamp, 0
+        self._frames += 1
+        if state == '获得硬币弹窗':
+            return self._close_gain()
+        if state == '仓库主界面':
+            verified = self._verify_after_sale()
+            if verified.is_fail:
+                self._save_preview()
+            return verified
+        if (
+            state == '未选物品的出售界面'
+            and not self._cancelled_empty
+            and self._frames >= 3
+            and stamp - self._state_since >= 2
+        ):
+            result = self.round_by_find_and_click_area(
+                self.last_screenshot, '贝果-仓库', '取消出售', success_wait=0.8,
+            )
+            if not result.is_success:
+                return self.round_fail('无法退出空出售界面，停止并保留现场')
+            self._cancelled_empty = True
+            return self.round_wait('已退出空出售界面，等待核对仓库', wait=0.5)
+        return self.round_wait(f'确认出售后仍在{state}，等待回到仓库', wait=0.5)

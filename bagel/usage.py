@@ -9,13 +9,13 @@ from one_dragon.utils.log_utils import log
 
 from .defs import (
     CLEAN_MODE_CUSTOM,
-    CLEAN_QUALITIES,
-    CLEAN_TYPES,
+    KEYCARD_KEEP_TYPES,
     KEYCARD_TOPUP,
     LOW_PRIORITY_TYPES,
     MAPS,
     RALLY_ACTION_KEYCARD,
     RALLY_ACTION_RUN,
+    SELL_TYPES,
 )
 
 if TYPE_CHECKING:
@@ -118,18 +118,18 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         '卖什么',
         (
-            ('已有库存也会卖', '开启自动出售时，**仓库和安全箱里符合范围的物品都会卖。**'),
+            ('旧库存始终不卖', '开启自动出售时，**只卖本局带出的物品，仓库已有旧库存不卖。**'),
             (
                 '默认范围',
-                '贵重物品和战术棱镜卖 C、B、A、S，其他卖 C、B、A。'
-                'Z（红色）品质、金色蓝图、S 品质材料、装备、战术道具和门禁卡不卖。',
+                '只卖本局 C、B、A、S 级贵重物品和战术棱镜。'
+                'Z（红色）品质、装备、战术道具、门禁卡、材料、蓝图以及仓库旧库存都不卖。',
             ),
             (
                 '自定义范围',
-                '每种类型点选要卖的品质。勾选「其他」的 S（金色）时，**金色蓝图和 S 品质材料也会卖。**'
+                '每种类型分别点选要卖的品质（材料和蓝图独立设置）。'
                 '一个都没选时无法启动。开房卡模式不卖门禁卡。',
             ),
-            ('出售间隔', '带回物品的入仓每满几次卖一次，失败局也算。仓库满了或达到成功局数上限时也会卖。'),
+            ('仓满保护', '仓库满且本局保留物品放不下时直接停止任务，不会为了腾位去卖旧库存。'),
         ),
     ),
     (
@@ -220,23 +220,19 @@ def log_start(config: BagelConfig, room_names: list[str] | None = None) -> None:
         low_priority_text,
     )
     if config.auto_clean_warehouse:
-        groups = config.clean_filter_groups()
+        sell_items = config.active_sell_items
         custom = config.clean_mode == CLEAN_MODE_CUSTOM
+        sell_text = '；'.join(
+            f'{name} {"/".join(sell_items[name])}' for name in SELL_TYPES if sell_items.get(name)
+        ) or '无'
         log.info(
-            '自动出售：每入仓 %s 次出售一次，%s范围，共 %s 步。已有库存也会出售。',
-            config.sell_interval, '自定义' if custom else '默认', len(groups),
+            '自动出售：每局仅卖本局带出物品，仓库旧库存不卖 · %s范围（%s）。',
+            '自定义' if custom else '默认', sell_text,
         )
-        for index, areas in enumerate(groups, start=1):
-            types = '、'.join(name for name in CLEAN_TYPES if f'筛选-{name}' in areas)
-            qualities = '/'.join(name for name in CLEAN_QUALITIES if f'筛选-{name}' in areas)
-            log.info('第 %s 步：%s %s', index, types, qualities)
-        skipped = config.keycard_skipped_steps()
-        if skipped:
-            log.info('已启用开房卡，不卖门禁卡：第 %s 步只含门禁卡，整步跳过。', '、'.join(map(str, skipped)))
-        elif uses_keycard and custom:
-            log.info('已启用开房卡，不卖门禁卡：已从出售范围中去掉门禁卡。')
-        if custom and any('筛选-其他' in areas and '筛选-S' in areas for areas in groups):
-            log.warning('出售范围包含「其他」的 S 品质：金色蓝图和 S 品质材料也会卖掉。')
+        if uses_keycard and custom and any(config.sell_items.get(name) for name in KEYCARD_KEEP_TYPES):
+            log.info('已启用开房卡，不卖门禁卡：已从本局出售范围中去掉门禁卡。')
+        if custom and sell_items.get('蓝图'):
+            log.warning('本局出售范围包含蓝图（%s），请注意确认。', '/'.join(sell_items['蓝图']))
     else:
         log.info('自动出售：关闭，只入仓。')
     log.info('首次入场会清空携带物：背包和安全箱里的物品转存到仓库，再卸下装备。')
@@ -251,7 +247,7 @@ def log_start(config: BagelConfig, room_names: list[str] | None = None) -> None:
 def stop_guidance(status: str | None) -> str:
     """按停止原因给出处理建议，不改变成功与失败判定。"""
     reason = status or ''
-    if '视为爆仓' in reason or '自动出售关闭' in reason:
+    if '视为爆仓' in reason or '自动出售关闭' in reason or '仓库已满' in reason:
         return '安全箱里还有物品没存进仓库。请腾出仓库空位，再重新启动。'
     if '仅部分入仓' in reason and '安全箱' in reason:
         return '只存进了部分物品，安全箱里还有剩余。请核对安全箱和仓库，腾出空位后再重新启动。'

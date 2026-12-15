@@ -10,7 +10,6 @@ from zzz_od.operation.back_to_normal_world import BackToNormalWorld
 from zzz_od.operation.transport import Transport
 
 from ..defs import (
-    DEFAULT_CLEAN_FILTER_GROUPS,
     DEFAULT_DIFFICULTY,
     DIFFICULTY_HAZARD,
     DIFFICULTY_RECOMMENDED_VALUES,
@@ -66,8 +65,6 @@ class BagelEnter(BagelOperation):
     def __init__(
         self, ctx: ZContext, *, allow_clear_loadout: bool = False,
         allow_world_recovery: bool = False, prepare_shortcut_entry: bool = False,
-        recovery_auto_clean: bool = False,
-        recovery_filter_groups: tuple[tuple[str, ...], ...] | None = None,
         difficulty: str = DEFAULT_DIFFICULTY, map_name: str = MAP_JANUS,
         check_card_stock: bool = False, card_rooms: Sequence[tuple[str, str]] = (),
         card_rooms_by_map: Sequence[tuple[str, Sequence[tuple[str, str]]]] = (),
@@ -118,10 +115,6 @@ class BagelEnter(BagelOperation):
         self.target_recommended_value: str = DIFFICULTY_RECOMMENDED_VALUES.get(difficulty, RECOMMENDED_VALUE)
         """目标难度的推荐价值；三张地图共用同一张表。"""
         self.need_investment: bool = (self.difficulty == DIFFICULTY_HAZARD)
-        self.recovery_auto_clean: bool = recovery_auto_clean
-        self.recovery_filter_groups: tuple[tuple[str, ...], ...] = (
-            recovery_filter_groups if recovery_filter_groups is not None else DEFAULT_CLEAN_FILTER_GROUPS
-        )
         self.allow_clear_loadout: bool = allow_clear_loadout
         self.allow_world_recovery: bool = allow_world_recovery
         self.prepare_shortcut_entry: bool = prepare_shortcut_entry
@@ -260,11 +253,8 @@ class BagelEnter(BagelOperation):
                 or parse_capacity_pair(read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量')) is None):
             return self.round_retry('无法核对启动仓库数量', wait=0.5)
         settlement = self._has('返回研究站', '贝果-仓库')
-        stored = BagelSettleWarehouse(
-            self.ctx, self.recovery_auto_clean,
-            filter_groups=self.recovery_filter_groups,
-            sell_due=False, starting=True,
-        ).execute()
+        # 启动遗留携带物只入仓、绝不出售，保护用户进入前携带或库存物品。
+        stored = BagelSettleWarehouse(self.ctx, False, starting=True).execute()
         self.screenshot()
         if not stored.success:
             return self.round_by_op_result(stored)

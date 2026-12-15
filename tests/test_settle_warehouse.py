@@ -51,38 +51,75 @@ def test_defeat_during_exit_organize_uses_failure_path(monkeypatch: pytest.Monke
 
 
 def test_protected_only_sale_keeps_deposit_checks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """仅出售门禁卡的合法方案被过滤为空后，保留满仓、残留复核和计数规则。"""
+    """仅出售门禁卡的合法方案在开房卡下被过滤为空后，跳过出售、照常入仓，仓满时停止不卖旧库存。"""
     config = object.__new__(BagelConfig)
     config.get = {
         'mode': 'keycard', 'keycard_room': 'windworn_motel_2f',
-        'clean_mode': 'custom', 'clean_steps': [{'types': ['门禁卡'], 'qualities': ['S']}],
+        'clean_mode': 'custom', 'sell_items': {'门禁卡': ['S']},
     }.get
     config.validate()
+    assert config.active_sell_items == {}
 
     for remaining, capacity in ((True, '100/100'), (False, '10/100'), (False, '100/100')):
-        op = settle.BagelSettleWarehouse(Mock(), True, filter_groups=config.clean_filter_groups())
+        op = settle.BagelSettleWarehouse(Mock(), True, sell_items=config.active_sell_items)
+        op.last_screenshot = Mock()
         first_status = BagelDeposit.STATUS_FULL if remaining else BagelDeposit.STATUS_DONE
         deposit = Mock(return_value=OperationResult(True, first_status))
         monkeypatch.setattr(op, '_deposit', deposit)
         monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
+        monkeypatch.setattr(op, '_settle_notice', lambda: None)
         monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _, rem=remaining: (0,) if rem else ())
         monkeypatch.setattr(settle.screen, 'read_area', lambda *args, cap=capacity: cap)
         sale = Mock()
-        monkeypatch.setattr(settle, 'BagelCleanWarehouse', sale)
+        monkeypatch.setattr(settle, 'BagelSellSafeItems', sale)
 
-        assert op.deposit_first().is_success
-        assert op.clean_after_deposit().is_success
+        assert op.sell_new_items().is_success
         assert not op.sale_completed and op.sale_coins is None
         sale.assert_not_called()
-        result = op.deposit_after_sale()
+        result = op.deposit_remaining()
+        deposit.assert_called_once_with()
         if remaining:
-            assert result.is_fail
-            assert deposit.call_count == 2
-            deposit.assert_called_with(retry=True)
+            assert result.is_fail and '仓库已满' in result.status
         else:
-            deposit.assert_called_once_with()
             assert result.is_success
             assert op.verify_warehouse_capacity().status == BagelDeposit.STATUS_DONE
+
+
+def test_sell_new_items_before_deposit_and_starting_never_sells(monkeypatch: pytest.MonkeyPatch) -> None:
+    """正式结算先逐格卖本局命中项再入仓；启动转存（starting=True）绝不触发出售。"""
+    from one_dragon.base.geometry.point import Point
+
+    from bagel.vision.sale_preview import PlannedSaleSlot
+
+    planned = (PlannedSaleSlot(1, Point(371, 897), 'S', '贵重物品', None),)
+    op = settle.BagelSettleWarehouse(Mock(), True, sell_items={'贵重物品': ('S',)})
+    op.last_screenshot = Mock()
+    monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
+    monkeypatch.setattr(op, '_settle_notice', lambda: None)
+    monkeypatch.setattr(settle, 'plan_safe_sale', lambda _sc, _items: ((0, 1), planned))
+    sale_op = Mock()
+    sale_op.STATUS_DONE = settle.BagelSellSafeItems.STATUS_DONE
+    sale_op.return_value.execute.return_value = OperationResult(
+        True, settle.BagelSellSafeItems.STATUS_DONE, data={'sale_coins': 180000, 'sold_count': 1},
+    )
+    monkeypatch.setattr(settle, 'BagelSellSafeItems', sale_op)
+    monkeypatch.setattr(op, '_deposit', Mock(return_value=OperationResult(True, BagelDeposit.STATUS_DONE)))
+    monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _: ())
+    monkeypatch.setattr(settle.screen, 'read_area', lambda *args: '全部(216/280)')
+
+    assert op.sell_new_items().is_success
+    sale_op.assert_called_once_with(op.ctx, planned, (0, 1))
+    assert op.sale_completed is True and op.sale_coins == 180000
+    assert op.deposit_remaining().is_success
+    verified = op.verify_warehouse_capacity()
+    assert verified.is_success and verified.data['sale_completed'] is True and verified.data['sale_coins'] == 180000
+
+    # 启动转存即使传入 auto_clean=True 也强制只入仓、不出售
+    start_op = settle.BagelSettleWarehouse(Mock(), True, starting=True)
+    sale_op.reset_mock()
+    assert start_op.auto_clean is False
+    assert start_op.sell_new_items().status == '跳过出售'
+    sale_op.assert_not_called()
 
 
 def _counting_app(monkeypatch: pytest.MonkeyPatch, max_success: int, statuses: list[str]) -> bagel_app.BagelApp:
@@ -99,9 +136,8 @@ def _counting_app(monkeypatch: pytest.MonkeyPatch, max_success: int, statuses: l
 
 
 def test_zero_item_rounds_count_success_clear_failures_and_respect_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """结算 0 件计成功且清零连续失败、不推进出售计数；上限为 0 时连续 0 件也不提前停。"""
+    """结算 0 件计成功且清零连续失败；上限为 0 时连续 0 件也不提前停。"""
     app = _counting_app(monkeypatch, 2, [BagelDeposit.STATUS_EMPTY, BagelDeposit.STATUS_EMPTY])
-    app.rounds_since_sell = 4
     app.consecutive_failures = 2
     for attempt in (1, 2):
         app._stats.start_round(attempt)
@@ -112,7 +148,7 @@ def test_zero_item_rounds_count_success_clear_failures_and_respect_limit(monkeyp
         decision = app.decide_success_rounds()
         assert decision.is_success
         assert decision.status == ('继续入场' if attempt == 1 else '已成功 2 局')
-    assert app.success_rounds == 2 and app.rounds_since_sell == 4
+    assert app.success_rounds == 2
 
     unlimited = _counting_app(monkeypatch, 0, [BagelDeposit.STATUS_EMPTY] * 4)
     for _ in range(4):
