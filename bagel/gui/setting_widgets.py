@@ -42,6 +42,7 @@ from qfluentwidgets import (
     FluentIcon,
     FluentIconBase,
     FluentStyleSheet,
+    HyperlinkButton,
     IconWidget,
     IndicatorPosition,
     RadioButton,
@@ -50,6 +51,7 @@ from qfluentwidgets import (
     SpinBox,
     StrongBodyLabel,
     SwitchButton,
+    TransparentPushButton,
     isDarkTheme,
     qconfig,
     setCustomStyleSheet,
@@ -560,6 +562,12 @@ class StatePill(QLabel):
         FluentStyleSheet.LABEL.apply(self)
         setFont(self, 12)
 
+    def set_modified_count(self, count: int) -> None:
+        if count:
+            self.set_state(f'已修改 {count}', 'warn')
+        else:
+            self.set_state('默认', 'ok')
+
     def set_state(self, text: str, kind: str) -> None:
         """设置文字和配色；``kind`` 取 ok、warn 或 neutral。"""
         self.setText(f'● {text}' if self._dot else text)
@@ -595,6 +603,72 @@ class ElidedCaption(CaptionLabel):
 
     def _elide(self) -> None:
         self.setText(self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, self.width()))
+
+
+class AdvancedSection(QWidget):
+    """折叠只隐藏整组容器，保留组内由开关和方案决定的卡片可见性。"""
+
+    def __init__(
+        self, title: str, cards: list[QWidget], reset: HyperlinkButton, parent: QWidget,
+    ) -> None:
+        super().__init__(parent)
+        column = QVBoxLayout(self)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(4)
+        self.header: TransparentPushButton = TransparentPushButton(self)
+        self.header.setCheckable(True)
+        self.header.setAccessibleName(title)
+        self.header.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.header.setFixedHeight(38)
+        row = QHBoxLayout(self.header)
+        row.setContentsMargins(4, 0, 10, 0)
+        row.setSpacing(10)
+        label = StrongBodyLabel(title, self.header)
+        self.summary: ElidedCaption = ElidedCaption(self.header)
+        # 展开时留出摘要位置，使恢复按钮、状态和箭头始终靠右。
+        policy = self.summary.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.summary.setSizePolicy(policy)
+        self.pill: StatePill = StatePill(self.header)
+        self._arrow: IconWidget = IconWidget(self.header)
+        self._arrow.setFixedSize(12, 12)
+        # 标题和箭头共用按钮的鼠标与键盘行为，恢复默认独立接收点击。
+        for child in (label, self.pill, self._arrow):
+            child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        row.addWidget(label)
+        row.addWidget(self.summary, 1)
+        row.addWidget(reset)
+        row.addWidget(self.pill)
+        row.addWidget(self._arrow)
+        column.addWidget(self.header)
+        self._body: QWidget = QWidget(self)
+        body = QVBoxLayout(self._body)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(4)
+        for card in cards:
+            body.addWidget(card)
+        column.addWidget(self._body)
+        self.header.toggled.connect(self._show_body)
+        self.header.setChecked(True)
+
+    def is_expanded(self) -> bool:
+        return self.header.isChecked()
+
+    def set_expanded(self, expanded: bool) -> None:
+        self.header.setChecked(expanded)
+
+    def set_summary(self, text: str) -> None:
+        self.summary.set_full_text(text)
+
+    def set_modified_count(self, count: int) -> None:
+        self.pill.set_modified_count(count)
+
+    def _show_body(self, expanded: bool) -> None:
+        self._body.setVisible(expanded)
+        self.summary.setVisible(not expanded)
+        self._arrow.setIcon(FluentIcon.CHEVRON_DOWN_MED if expanded else FluentIcon.CHEVRON_RIGHT_MED)
+        self.header.setToolTip('收起' if expanded else '展开')
 
 
 class _FlowHost(QWidget):

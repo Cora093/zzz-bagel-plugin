@@ -118,10 +118,17 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     page.low_priority_ladders['材料'].quality_clicked.emit('S')
     page.low_priority_ladders['材料'].quality_clicked.emit('C')
     assert config.low_priority_items == {'材料': ('C', 'S')}
+    assert '材料 C、S' in page.pickup_section.summary.toolTip()
+    config.low_priority_items = {'材料': ('C', 'S'), '蓝图': ('C', 'B')}
+    page.init_config()
+    app.processEvents()
+    app.processEvents()
+    assert '蓝图 B 及以下' not in page.pickup_section.summary.toolTip()
     assert not page.low_priority_ladders['蓝图'].isEnabled()
     page.blueprint_priority.setChecked(False)
     app.processEvents()
     assert config.blueprint_priority is False and page.low_priority_ladders['蓝图'].isEnabled()
+    assert '蓝图 B 及以下' in page.pickup_section.summary.toolTip()
 
     # 清空自定义后重开设置页仍保留自定义，入口摘要标出异常，切默认再切回不覆盖空列表
     config2 = BagelConfig(0, 'test_group_2')
@@ -156,9 +163,8 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
 
 
 def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
-    """高级设置走二级页面入口，三组内容默认展开；返回、快捷键、重置与弹出栈行为互不干扰。"""
-    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-    from PySide6.QtGui import QKeyEvent, QMouseEvent
+    """高级设置走二级页面入口，三组内容默认展开；两页独立保留滚动位置。"""
+    from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QVBoxLayout, QWidget
 
@@ -185,7 +191,17 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     assert not page.is_advanced_page()
     assert config.max_consecutive_failures == STRATEGY_DEFAULTS['max_consecutive_failures']
 
-    # 右键不触发进入，左键进入二级页面且三组默认展开
+    main_scroll = page.main_scroll.verticalScrollBar()
+    main_scroll.setValue(main_scroll.maximum())
+    main_position = main_scroll.value()
+    assert main_position > 0
+
+    # 按下后拖出卡片取消点击，右键同样不能进入。
+    outside = QPoint(-10, 28)
+    QTest.mousePress(page.advanced_entry, Qt.MouseButton.LeftButton, pos=QPoint(40, 28))
+    QTest.mouseMove(page.advanced_entry, outside)
+    QTest.mouseRelease(page.advanced_entry, Qt.MouseButton.LeftButton, pos=outside)
+    assert not page.is_advanced_page()
     QTest.mouseClick(page.advanced_entry, Qt.MouseButton.RightButton, pos=QPoint(40, 28))
     app.processEvents()
     assert not page.is_advanced_page()
@@ -208,36 +224,19 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     position = scroll.value()
     assert position > 0
 
-    # 返回按钮、Alt+Left、鼠标侧键都能返回主设置页
     QTest.mouseClick(page.advanced_back_button, Qt.MouseButton.LeftButton)
     QTest.qWait(220)
     assert not page.is_advanced_page()
+    assert main_scroll.value() == main_position
 
-    page._open_advanced_page()
+    QTest.mouseClick(page.advanced_entry, Qt.MouseButton.LeftButton, pos=QPoint(40, 28))
     QTest.qWait(220)
     assert page.is_advanced_page()
     assert scroll.value() == position
-    app.sendEvent(page, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Left, Qt.KeyboardModifier.AltModifier))
-    QTest.qWait(220)
-    assert not page.is_advanced_page()
-
-    page._open_advanced_page()
-    QTest.qWait(220)
-    assert page.is_advanced_page()
-    page.sale_section.header.click()
-    page.stop_section.header.click()
+    page.sale_section.set_expanded(False)
+    page.stop_section.set_expanded(False)
     assert not page.sell_interval.isVisible() and not page.failure_count.isVisible()
-    app.sendEvent(
-        page,
-        QMouseEvent(
-            QEvent.Type.MouseButtonPress,
-            QPointF(100, 100),
-            QPointF(100, 100),
-            Qt.MouseButton.BackButton,
-            Qt.MouseButton.BackButton,
-            Qt.KeyboardModifier.NoModifier,
-        ),
-    )
+    QTest.mouseClick(page.advanced_back_button, Qt.MouseButton.LeftButton)
     QTest.qWait(220)
     assert not page.is_advanced_page()
 
@@ -257,12 +256,37 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     assert message.isVisible()
     assert viewport.rect().contains(message.rect().translated(message.mapTo(viewport, QPoint())))
 
-    # 宿主弹出设置页后，下次打开回到主设置页。
-    layout.removeWidget(page)
-    page.setParent(None)
-    app.processEvents()
+    host.close()
+
+
+def test_pop_during_advanced_transition(empty_work_dir: Path) -> None:
+    """宿主在入场动画结束前弹出设置页，旧动画不能把再次打开的页面切回高级设置。"""
+    from one_dragon_qt.widgets.base_interface import BaseInterface
+    from one_dragon_qt.widgets.page_stack_wrapper import PageStackWrapper
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from bagel.config import BagelConfig
+
+    _, page = _open_settings(empty_work_dir, BagelConfig(0, 'test_group_pop'))
+    host = PageStackWrapper(BaseInterface('test', '测试', ''))
+    host.resize(960, 560)
+    host.show()
+    host.push_setting('贝果计划', page)
+    QTest.qWait(230)
+    page.main_scroll.ensureWidgetVisible(page.advanced_entry)
+    QTest.mouseClick(page.advanced_entry, Qt.MouseButton.LeftButton)
+    assert page.is_advanced_page()
+    page.stop_section.set_expanded(False)
+    host.reset_to_root()
     assert not page.is_advanced_page()
-    assert page.stop_section.header.isChecked()
+
+    host.push_setting('贝果计划', page)
+    QTest.qWait(250)
+    assert not page.is_advanced_page()
+    assert page.stop_section.is_expanded()
+    assert page.main_scroll.verticalScrollBar().value() == 0
+    host.reset_to_root()
     host.close()
 
 
