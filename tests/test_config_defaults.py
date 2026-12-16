@@ -402,11 +402,19 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     assert page.sell_mode_selector.isVisible()
     assert page.failure_count.isVisible()
 
-    # 窗口足够宽时，默认出售范围的类型和品质应同行，避免标签各占一行。
-    tags = page.default_scope.findChildren(QLabel, 'scopeTag')
-    assert [tag.text() for tag in tags] == ['贵重物品', '战术棱镜', '材料', 'C', 'B', 'A', 'S']
-    bounds = [tag.rect().translated(tag.mapTo(page.default_scope, QPoint())) for tag in tags]
-    assert max(rect.top() for rect in bounds) <= min(rect.bottom() for rect in bounds)
+    # 两种默认范围都按物品、品质分行，常规窗口下同一行的标签不应逐个换行。
+    for scope, items, qualities in (
+        (page.low_priority_default, ['装备', '战术道具', '材料'], ['C', 'B', 'A']),
+        (page.default_scope, ['贵重物品', '战术棱镜', '材料'], ['C', 'B', 'A', 'S']),
+    ):
+        tags = scope.findChildren(QLabel, 'scopeTag')
+        assert [tag.text() for tag in tags] == items + qualities
+        bounds = [tag.rect().translated(tag.mapTo(scope, QPoint())) for tag in tags]
+        item_row, quality_row = bounds[:len(items)], bounds[len(items):]
+        for row in (item_row, quality_row):
+            assert max(rect.top() for rect in row) <= min(rect.bottom() for rect in row)
+        assert item_row[0].left() == quality_row[0].left()
+        assert max(rect.bottom() for rect in item_row) < min(rect.top() for rect in quality_row)
 
     # 二级页内刷新配置仍停留在二级页
     page.init_config()

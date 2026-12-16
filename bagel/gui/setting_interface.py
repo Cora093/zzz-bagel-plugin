@@ -439,6 +439,28 @@ def _group_body(parent: QWidget, left: int = _ROW_TEXT_LEFT) -> tuple[QWidget, Q
     return body, layout
 
 
+def _default_item_scope(
+    parent: QWidget, items: dict[str, tuple[str, ...]],
+) -> tuple[QWidget, QVBoxLayout]:
+    """低优先级和仅卖本局共用两行标签。仅合并品质相同的物品，避免显示未选中的组合。"""
+    body, column = _group_body(parent)
+    column.setSpacing(10)
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for name, qualities in items.items():
+        groups.setdefault(qualities, []).append(name)
+    for qualities, names in groups.items():
+        for title, values in (('物品', tuple(names)), ('品质', qualities)):
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            label = CaptionLabel(title, body)
+            label.setTextColor('#616161', '#dddddd')
+            label.setFixedWidth(36)
+            row.addWidget(label)
+            row.addWidget(tag_row(values, body), 1)
+            column.addLayout(row)
+    return body, column
+
+
 def _scroll_page(
     content: QWidget, parent: QWidget, top_widget: QWidget | None = None,
 ) -> tuple[QWidget, FastScrollArea]:
@@ -1484,12 +1506,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.low_priority_selector: SchemeSelector = SchemeSelector('低优先级物品方案', parent)
         self.low_priority_selector.state_changed.connect(self._on_low_priority_mode_changed)
         self.low_priority_default: QWidget
-        self.low_priority_default, default = _group_body(parent, _ROW_TEXT_LEFT)
-        default_label = CaptionLabel('；'.join(
-            f'{name} {_quality_text(qualities)}' for name, qualities in DEFAULT_LOW_PRIORITY_ITEMS.items()
-        ), self.low_priority_default)
-        default_label.setWordWrap(True)
-        default.addWidget(default_label)
+        self.low_priority_default, _ = _default_item_scope(parent, DEFAULT_LOW_PRIORITY_ITEMS)
         self.low_priority_custom: QWidget
         self.low_priority_custom, custom = _group_body(parent, _ROW_TEXT_LEFT)
         custom.setSpacing(10)
@@ -1631,10 +1648,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
 
     def _make_default_scope(self, parent: QWidget) -> QWidget:
         """仅卖本局默认方案：展示默认出售的本局物品与明确不卖的范围。"""
-        widget, column = _group_body(parent, _ROW_TEXT_LEFT)
-        column.setSpacing(10)
-        tags = (*DEFAULT_SELL_ITEMS, *DEFAULT_SELL_ITEMS['贵重物品'])
-        column.addWidget(tag_row(tags, widget))
+        widget, column = _default_item_scope(parent, DEFAULT_SELL_ITEMS)
         label = QualityHintLabel(
             '不卖：', 'Z', ' 品质、装备、战术道具、蓝图、门禁卡、数据存盘', widget,
         )
