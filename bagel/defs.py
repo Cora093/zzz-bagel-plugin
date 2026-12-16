@@ -63,7 +63,7 @@ SAFE_UNLOCK_HITS: int = 4
 # 仓库清理：default 按默认方案出售；custom 按自定义范围出售。
 CLEAN_MODE_DEFAULT: str = 'default'
 CLEAN_MODE_CUSTOM: str = 'custom'
-# 出售模式：safe 仅卖本局安全箱新物品（新默认，旧库存始终不卖）；warehouse 保留旧版批量清仓（按间隔清整个仓库）。
+# 出售模式：safe 仅卖本局安全箱新物品（新默认，旧库存始终不卖）；warehouse 保留旧版批量出售（按间隔清整个仓库）。
 SELL_MODE_SAFE: str = 'safe'
 SELL_MODE_WAREHOUSE: str = 'warehouse'
 SELL_MODES: tuple[str, ...] = (SELL_MODE_SAFE, SELL_MODE_WAREHOUSE)

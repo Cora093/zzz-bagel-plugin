@@ -453,7 +453,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def sell_mode(self) -> str:
-        """出售模式：safe 仅卖本局安全箱新物品（默认，旧库存始终不卖）；warehouse 保留旧版批量清仓。"""
+        """出售模式：safe 仅卖本局安全箱新物品（默认，旧库存始终不卖）；warehouse 保留旧版批量出售。"""
         return self._text_mode('sell_mode', str(STRATEGY_DEFAULTS['sell_mode']))
 
     @sell_mode.setter
@@ -465,12 +465,12 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def is_warehouse_sell(self) -> bool:
-        """当前是否使用旧版「批量清仓」出售模式。"""
+        """当前是否使用「批量出售」。"""
         return self.sell_mode == SELL_MODE_WAREHOUSE
 
     @property
     def sell_interval(self) -> int:
-        """批量清仓模式：每入仓多少次批量出售一次；仅 sell_mode == warehouse 时生效。"""
+        """批量出售模式：每入仓多少次批量出售一次；仅 sell_mode == warehouse 时生效。"""
         return self.get('sell_interval', STRATEGY_DEFAULTS['sell_interval'])
 
     @sell_interval.setter
@@ -754,10 +754,10 @@ class BagelDifficulty(Enum):
 
 
 class BagelSellMode(Enum):
-    """自动出售方式：新默认仅卖本局安全箱新物品，同时保留旧版批量清仓模式。"""
+    """自动出售方式：新默认仅卖本局安全箱新物品，同时保留旧版批量出售模式。"""
 
     SAFE = ConfigItem('仅卖本局', SELL_MODE_SAFE, '入仓前只卖本局安全箱新增物品')
-    WAREHOUSE = ConfigItem('批量清仓', SELL_MODE_WAREHOUSE, '入仓后按间隔出售，包含旧库存')
+    WAREHOUSE = ConfigItem('批量出售', SELL_MODE_WAREHOUSE, '入仓后按间隔出售仓库中符合条件的物品')
 
 
 class BagelCleanMode(Enum):

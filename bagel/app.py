@@ -112,7 +112,7 @@ class BagelApp(ZApplication):
         self.success_rounds: int = 0
         self.defeat_rounds: int = 0
         self.rounds_since_sell: int = 0
-        """批量清仓模式：距上次批量出售后累计有物品入仓的局数。"""
+        """批量出售模式：距上次批量出售后累计有物品入仓的局数。"""
         self.consecutive_failures: int = 0
         """连续失败局数，不分路线和出生点；任一局成功后清零。"""
         self.failure_retry_pending: bool = False
@@ -573,7 +573,7 @@ class BagelApp(ZApplication):
     def _last_round(self) -> bool:
         """本局结算之后是否要结束：已到时间条件，或未启用时间条件时成功局数将达上限。
 
-        用于决定批量清仓是否补卖，以及结算后是否继续核对库存。
+        用于决定批量出售是否补卖，以及结算后是否继续核对库存。
         """
         if self._time_limit_reason() is not None:
             return True
@@ -1248,11 +1248,11 @@ class BagelApp(ZApplication):
         return self.round_by_op_result(result)
 
     def _settle_warehouse(self, finishing: bool = False) -> OperationResult:
-        """按当前出售模式结算仓库：默认仅卖本局安全箱新物品；批量清仓模式按间隔清理仓库。"""
+        """按当前出售模式结算仓库：默认仅卖本局安全箱新物品；批量出售模式按间隔清理仓库。"""
         sell_mode = self.config.sell_mode
         if sell_mode == SELL_MODE_WAREHOUSE:
             due = self.rounds_since_sell + 1 >= self.config.sell_interval
-            log.info('贝果出售计划：批量清仓，自动出售 %s，出售间隔 %s/%s，本局到期 %s，结束补卖 %s',
+            log.info('贝果出售计划：批量出售，自动出售 %s，出售间隔 %s/%s，本局到期 %s，结束补卖 %s',
                      _yes_no(self.config.auto_clean_warehouse), self.rounds_since_sell,
                      self.config.sell_interval, _yes_no(due), _yes_no(finishing))
             op = BagelSettleWarehouse(

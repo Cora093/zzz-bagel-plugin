@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 
 class BagelSettleWarehouse(BagelOperation):
-    """结算仓库：支持「仅卖本局（默认）」与「批量清仓（旧版）」两种出售模式。
+    """结算仓库：支持「仅卖本局（默认）」与「批量出售（旧版）」两种出售模式。
 
     - ``safe``（默认）：入仓前逐格出售本局安全箱命中物品，再把剩余物品入仓；仓库旧库存与启动携带物绝不出售。
     - ``warehouse``（旧版）：先入仓，再按出售间隔或满仓残留执行仓库批量清理（含旧库存），有残留时重试入仓一次。
@@ -55,10 +55,10 @@ class BagelSettleWarehouse(BagelOperation):
         Args:
             ctx: 运行上下文。
             auto_clean: 是否开启自动出售；``safe`` 模式下启动转存（``starting=True``）始终只入仓不出售。
-            sell_mode: ``safe`` 仅卖本局新物品（默认），``warehouse`` 旧版批量清仓。
+            sell_mode: ``safe`` 仅卖本局新物品（默认），``warehouse`` 旧版批量出售。
             starting: True 表示首次启动转存遗留携带物（走 ``BagelStoreCarried``）。
             sell_items: ``safe`` 模式下允许出售的 ``{物品类型: 品质集合}``；None 使用 ``DEFAULT_SELL_ITEMS``。
-            sell_due: ``warehouse`` 模式下是否已到出售间隔或正常结束补卖；满仓残留允许提前清仓。
+            sell_due: ``warehouse`` 模式下是否已到出售间隔或正常结束补卖；满仓残留允许提前出售。
             filter_groups: ``warehouse`` 模式下每步快速选择筛选区域；None 使用 ``DEFAULT_CLEAN_FILTER_GROUPS``。
         """
         super().__init__(ctx, op_name='贝果-结算仓库', timeout_seconds=180)
@@ -188,7 +188,7 @@ class BagelSettleWarehouse(BagelOperation):
     @node_from(from_name='剩余物品入仓', status='已入仓')
     @operation_node(name='入仓后清理', timeout_seconds=100, screenshot_before_round=False)
     def clean_after_deposit(self) -> OperationRoundResult:
-        """批量清仓模式：安全箱原本 0 件或未到出售时机时跳过出售，其余按步骤批量清仓。"""
+        """批量出售模式下，安全箱原本为空或未到出售时机时跳过，其余按步骤出售。"""
         if self.sell_mode != SELL_MODE_WAREHOUSE:
             return self.round_success(self.deposit_status)
         if self.deposit_status == BagelDeposit.STATUS_EMPTY:
@@ -239,7 +239,7 @@ class BagelSettleWarehouse(BagelOperation):
     @node_from(from_name='入仓后清理')
     @operation_node(name='出售后重试入仓', screenshot_before_round=False)
     def deposit_after_sale(self) -> OperationRoundResult:
-        """批量清仓模式有残留时给一次再入仓机会，不能再次出售；其他情况直接通过。"""
+        """批量出售模式有残留时给一次再入仓机会，不能再次出售；其他情况直接通过。"""
         if not self.retry_deposit:
             return self.round_success(self.deposit_status)
         log.info('贝果结算：首次入仓有残留，重试一次入仓')

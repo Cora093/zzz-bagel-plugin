@@ -1546,11 +1546,11 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         )]
 
     def _is_warehouse_sell(self) -> bool:
-        """当前是否选中旧版「批量清仓」出售方式。"""
+        """当前是否选中「批量出售」。"""
         return self.sell_mode_selector.currentRouteKey() == SELL_MODE_WAREHOUSE
 
     def _make_sale_cards(self, parent: QWidget) -> list[QWidget]:
-        """卖什么：出售方式（仅卖本局 / 批量清仓）、批量清仓间隔与出售范围；开关在主设置页「运行设置」里。"""
+        """卖什么：出售方式（仅卖本局 / 批量出售）、批量出售间隔与出售范围；开关在主设置页「运行设置」里。"""
         self.sell_mode_selector: ChoiceSegment = ChoiceSegment(
             [(mode.value.value, mode.value.ui_text) for mode in BagelSellMode], '出售方式', parent,
         )
@@ -1625,7 +1625,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         return widget
 
     def _make_warehouse_default_scope(self, parent: QWidget) -> QWidget:
-        """批量清仓（旧版）默认方案：两步仓库快速选择步骤表与保留说明。"""
+        """批量出售（旧版）默认方案：两步仓库快速选择步骤表与保留说明。"""
         widget, column = _group_body(parent, _ROW_TEXT_LEFT)
         column.setSpacing(10)
         table = QGridLayout()
@@ -1649,7 +1649,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         return widget
 
     def _make_warehouse_custom_scope(self, parent: QWidget) -> QWidget:
-        """批量清仓（旧版）自定义方案：六类仓库快速选择品质阶梯、合并步数与风险警告。"""
+        """批量出售（旧版）自定义方案：六类仓库快速选择品质阶梯、合并步数与风险警告。"""
         widget, layout = _group_body(parent, _ROW_TEXT_LEFT)
         layout.setSpacing(10)
         layout.addWidget(CaptionLabel('点击品质字母可选中或取消。', widget))
@@ -1680,7 +1680,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         return dict(value) if type(value) is dict else {}
 
     def _warehouse_clean_steps(self) -> list[BagelCleanStep]:
-        """当前批量清仓自定义步骤；格式异常时返回空，启动校验会拦下。"""
+        """当前批量出售自定义步骤；格式异常时返回空，启动校验会拦下。"""
         if self.config is None:
             return []
         try:
@@ -1689,17 +1689,17 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             return []
 
     def _on_sell_mode_changed(self, mode: str) -> None:
-        """批量清仓会处理已有库存，必须先确认再写配置。"""
+        """批量出售会处理已有库存，必须先确认再写配置。"""
         if not self._config_loaded or self.config is None or mode == self.config.sell_mode:
             return
         if mode == SELL_MODE_WAREHOUSE:
             dialog = MessageBox(
-                '切换到批量清仓？',
-                '批量清仓会出售整个仓库中符合条件的物品，包括旧库存。',
+                '切换到批量出售？',
+                '将出售整个仓库中符合条件的物品。',
                 self.window(),
             )
             dialog.contentLabel.setTextColor('#a4262c', '#f0b6bb')
-            dialog.yesButton.setText('切换到批量清仓')
+            dialog.yesButton.setText('切换到批量出售')
             dialog.cancelButton.setText('保留仅卖本局')
             dialog.cancelButton.setFocus()
             accepted = dialog.exec()
@@ -1740,7 +1740,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self._refresh_clean_options()
 
     def _on_warehouse_sale_clicked(self, item_type: str, quality: str) -> None:
-        """批量清仓模式：选中或取消一个品质，再按品质合并成步骤保存到 ``clean_steps``。"""
+        """批量出售模式：选中或取消一个品质，再按品质合并成步骤保存到 ``clean_steps``。"""
         if not self._config_loaded or self.config is None:
             return
         # 首次编辑仓库步骤之前冻结升级时继承的本局范围，避免新增仓库筛选扩大本局出售范围。
@@ -1754,7 +1754,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self._refresh_clean_options()
 
     def _warehouse_sale_messages(self, steps: list[BagelCleanStep]) -> tuple[str, list[str]]:
-        """批量清仓自定义出售的提示：无法启动的原因，以及会卖红色物品或蓝图的警告。"""
+        """批量出售自定义范围的提示：无法启动的原因，以及会卖红色物品或蓝图的警告。"""
         incomplete = [
             str(index + 1)
             for index, step in enumerate(steps)
@@ -1795,7 +1795,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         legacy_other = self.config is not None and self.config.legacy_sell_has_other()
         if not any(items.values()):
             if legacy_other:
-                validation = '旧自定义出售仅含「其他」，请在下方单独勾选材料或蓝图，或切回「批量清仓」/ 改用默认'
+                validation = '旧自定义出售仅含「其他」，请在下方单独勾选材料或蓝图，或切回「批量出售」/ 改用默认'
             else:
                 validation = '还没选要卖的品质，无法启动'
         else:
@@ -1903,7 +1903,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         if enabled:
             scope = '自定义范围' if config.clean_mode == CLEAN_MODE_CUSTOM else '默认范围'
             if config.is_warehouse_sell:
-                sale_summary = f'每入仓 {config.sell_interval} 次批量清仓（含旧库存） · {scope}'
+                sale_summary = f'每入仓 {config.sell_interval} 次批量出售 · {scope}'
             else:
                 sale_summary = f'仅卖本局 · {scope}'
         else:

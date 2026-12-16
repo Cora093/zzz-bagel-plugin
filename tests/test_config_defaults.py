@@ -502,7 +502,7 @@ def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:
 
 
 def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """新默认「仅卖本局」与保留的旧版「批量清仓」可在设置页切换，各自范围互不覆盖且校验生效。"""
+    """新默认「仅卖本局」与保留的旧版「批量出售」可在设置页切换，各自范围互不覆盖且校验生效。"""
     from bagel.config import BagelCleanStep, BagelConfig
     from bagel.defs import DEFAULT_CLEAN_STEPS, SELL_MODE_SAFE, SELL_MODE_WAREHOUSE
     from bagel.gui import setting_interface
@@ -527,16 +527,16 @@ def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pyt
     assert page.sell_mode_selector.currentRouteKey() == SELL_MODE_SAFE and page.sale_interval_card.isHidden()
     monkeypatch.setattr(setting_interface.MessageBox, 'exec', lambda _self: 1)
 
-    # 切到批量清仓（旧版）：显示出售间隔与两步默认表，并把 sell_mode + sell_interval 计入已修改
+    # 切到批量出售（旧版）：显示出售间隔与两步默认表，并把 sell_mode + sell_interval 计入已修改
     page.sell_mode_selector.setCurrentItem(SELL_MODE_WAREHOUSE)
     app.processEvents()
     assert config.sell_mode == SELL_MODE_WAREHOUSE
     assert not page.sale_interval_card.isHidden()
     assert page.default_scope.isHidden() and not page.warehouse_default_scope.isHidden()
     assert page._modified(('sell_mode', 'sell_interval', 'clean_mode')) == 2
-    assert '每入仓 3 次批量清仓' in page.sale_card.contentLabel.text()
+    assert '每入仓 3 次批量出售' in page.sale_card.contentLabel.text()
 
-    # 批量清仓切自定义：自动填入旧版默认两步，点击六类阶梯写回 clean_steps，且不污染 sell_items
+    # 批量出售切自定义：自动填入旧版默认两步，点击六类阶梯写回 clean_steps，且不污染 sell_items
     page.clean_mode.setCurrentItem('custom')
     app.processEvents()
     assert config.clean_steps == [BagelCleanStep(t, q) for t, q in DEFAULT_CLEAN_STEPS]
@@ -547,7 +547,7 @@ def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pyt
     assert '金色蓝图' in page.warehouse_sale_warning.text()
     assert config.sell_items == original
 
-    # 切回仅卖本局并编辑 7 类 sell_items，再切回批量清仓仍保留原 clean_steps
+    # 切回仅卖本局并编辑 7 类 sell_items，再切回批量出售仍保留原 clean_steps
     page.sell_mode_selector.setCurrentItem(SELL_MODE_SAFE)
     app.processEvents()
     page.sale_ladders['材料'].quality_clicked.emit('C')
@@ -556,7 +556,7 @@ def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pyt
     app.processEvents()
     assert any('其他' in step.types and 'S' in step.qualities for step in config.clean_steps)
 
-    # 批量清仓空步骤拦下启动校验；恢复默认弹确认后切回仅卖本局默认方案且不清空自定义内容
+    # 批量出售空步骤拦下启动校验；恢复默认弹确认后切回仅卖本局默认方案且不清空自定义内容
     config.clean_steps = []
     with pytest.raises(ValueError, match='同时选择类型和品质'):
         config.validate()

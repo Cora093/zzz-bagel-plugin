@@ -133,7 +133,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
                 '仓库满且保留物品放不下时直接停止，不会为了腾位去卖旧库存。',
             ),
             (
-                '批量清仓（旧版）',
+                '批量出售（旧版）',
                 '保留原有方式：先入仓，按出售间隔用仓库「快速选择」批量清理整个仓库，**已有库存也会出售。**'
                 '带回物品的入仓每满间隔局数、仓库满了或达到成功上限时自动清理；勾选「其他」的 S 时，**金色蓝图和 S 品质材料也会卖。**',
             ),
@@ -260,7 +260,7 @@ def log_start(
         if sell_mode == SELL_MODE_WAREHOUSE:
             groups = config.clean_filter_groups()
             log.info(
-                '自动出售：批量清仓（旧版），每入仓 %s 次出售一次，%s范围，共 %s 步。已有库存也会出售。',
+                '自动出售：批量出售（旧版），每入仓 %s 次出售一次，%s范围，共 %s 步。已有库存也会出售。',
                 config.sell_interval, '自定义' if custom else '默认', len(groups),
             )
             for index, areas in enumerate(groups, start=1):

@@ -289,7 +289,7 @@ def test_loading_defeat_advances_attempt_number_for_next_round(monkeypatch: pyte
 
 
 def test_warehouse_sell_mode_preserves_legacy_bulk_clean_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
-    """保留的旧版批量清仓模式：先入仓，仓满时执行 BagelCleanWarehouse 腾位并重试入仓一次。"""
+    """保留的旧版批量出售模式：先入仓，仓满时执行 BagelCleanWarehouse 腾位并重试入仓一次。"""
     from bagel.defs import SELL_MODE_WAREHOUSE
 
     op = settle.BagelSettleWarehouse(
@@ -340,7 +340,7 @@ def test_warehouse_sell_mode_preserves_legacy_bulk_clean_and_retry(monkeypatch: 
 
 
 def test_app_settle_warehouse_tracks_interval_only_in_warehouse_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    """BagelApp 仅在批量清仓模式下按 sell_interval 累计与清零 rounds_since_sell。"""
+    """BagelApp 仅在批量出售模式下按 sell_interval 累计与清零 rounds_since_sell。"""
     from bagel.defs import SELL_MODE_WAREHOUSE
 
     app = bagel_app.BagelApp(Mock(), Mock(), Mock())
