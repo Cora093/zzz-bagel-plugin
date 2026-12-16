@@ -9,7 +9,6 @@ from PySide6 import QtCore
 from PySide6.QtCore import (
     QPointF,
     QRectF,
-    QSize,
     Qt,
     Signal,
 )
@@ -541,21 +540,15 @@ def tag_row(values: tuple[str, ...], parent: QWidget) -> QWidget:
 _PILL_COLORS: dict[str, tuple[tuple[str, str], tuple[str, str]]] = {
     'ok': (('#0f7b3f', '#dff6dd'), ('#8fd6a8', '#23382a')),
     'warn': (('#795200', '#fff3d6'), ('#ffda82', '#473a20')),
-    'neutral': (('#5f6368', 'rgba(0, 0, 0, 0.05)'), ('#a8abb0', 'rgba(255, 255, 255, 0.08)')),
 }
 """胶囊配色：亮色、暗色主题各一组，依次为文字和底色。"""
 
 
 class StatePill(QLabel):
-    """圆角胶囊：「默认 / 已修改」状态，或选择卡上的适用范围。"""
+    """显示默认或已修改状态的圆角标签。"""
 
-    def __init__(self, parent: QWidget, dot: bool = True) -> None:
-        """
-        Args:
-            dot: 文字前是否带状态圆点；适用范围标签不带。
-        """
+    def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self._dot: bool = dot
         self.setObjectName('statePill')
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         # 先登记到主题样式管理，下面的自定义样式才会生效并随主题切换。
@@ -569,8 +562,8 @@ class StatePill(QLabel):
             self.set_state('默认', 'ok')
 
     def set_state(self, text: str, kind: str) -> None:
-        """设置文字和配色；``kind`` 取 ok、warn 或 neutral。"""
-        self.setText(f'● {text}' if self._dot else text)
+        """设置文字和配色；``kind`` 取 ok 或 warn。"""
+        self.setText(f'● {text}')
         setCustomStyleSheet(
             self,
             *(
@@ -671,89 +664,28 @@ class AdvancedSection(QWidget):
         self.header.setToolTip('收起' if expanded else '展开')
 
 
-class _FlowHost(QWidget):
-    """承接流式布局的容器：按当前宽度计算换行后的高度，避免胶囊被截断。"""
-
-    def sizeHint(self) -> QSize:
-        hint = super().sizeHint()
-        layout = self.layout()
-        if layout is not None and layout.hasHeightForWidth() and self.width() > 0:
-            hint.setHeight(layout.totalHeightForWidth(self.width()))
-        return hint
-
-    def minimumSizeHint(self) -> QSize:
-        hint = super().minimumSizeHint()
-        layout = self.layout()
-        if layout is not None and layout.hasHeightForWidth() and self.width() > 0:
-            hint.setHeight(layout.totalHeightForWidth(self.width()))
-        return hint
-
-    def resizeEvent(self, event: QResizeEvent) -> None:
-        super().resizeEvent(event)
-        if event.oldSize().width() != event.size().width():
-            self.updateGeometry()
-
-
 class ModeChoiceCard(CardWidget):
-    """运行模式的选择卡：图标、名称、单选圈、简介和适用范围标签。选中时描主题色边框。"""
+    """调查入口卡，整张卡片可点击，单选圈和描边同步显示选中状态。"""
 
-    def __init__(self, key: str, icon: FluentIconBase, title: str, parent: QWidget) -> None:
-        """
-        Args:
-            key: 模式取值，点击后由页面读取。
-            icon: 卡片左上角图标。
-            title: 模式名称。
-        """
+    def __init__(self, title: str, parent: QWidget) -> None:
         super().__init__(parent)
-        self.key: str = key
         self._selected: bool = False
         self.setBorderRadius(8)
-        self.setMinimumHeight(112)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAccessibleName(f'运行模式-{title}')
-        icon_widget = IconWidget(icon, self)
-        icon_widget.setFixedSize(18, 18)
         self._radio: RadioButton = RadioButton(self)
-        # 单选圈只显示状态，点击由整张卡片处理。
         self._radio.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._radio.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._desc: CaptionLabel = CaptionLabel(self)
-        self._desc.setWordWrap(True)
-        self._tags_host: _FlowHost = _FlowHost(self)
-        self._tags_host.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self._tags: FlowLayout = FlowLayout(self._tags_host, needAni=False)
-        self._tags.setContentsMargins(0, 0, 0, 0)
-        self._tags.setHorizontalSpacing(6)
-        self._tags.setVerticalSpacing(6)
-        self._tag_widgets: list[StatePill] = []
         top = QHBoxLayout()
-        top.setSpacing(8)
-        top.addWidget(icon_widget)
         top.addWidget(StrongBodyLabel(title, self))
         top.addStretch(1)
         top.addWidget(self._radio)
+        self.description: CaptionLabel = CaptionLabel(self)
+        self.description.setWordWrap(True)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 12, 14)
+        layout.setContentsMargins(16, 12, 12, 12)
         layout.setSpacing(6)
         layout.addLayout(top)
-        layout.addWidget(self._desc)
-        layout.addStretch(1)
-        layout.addWidget(self._tags_host)
-
-    def set_content(self, desc: str, tags: tuple[str, ...]) -> None:
-        """设置简介和适用范围标签。"""
-        self._desc.setText(desc)
-        for pill in self._tag_widgets:
-            self._tags.removeWidget(pill)
-            pill.hide()
-            pill.deleteLater()
-        self._tag_widgets = []
-        for text in tags:
-            pill = StatePill(self._tags_host, dot=False)
-            pill.set_state(text, 'neutral')
-            self._tags.addWidget(pill)
-            self._tag_widgets.append(pill)
-        self._tags_host.updateGeometry()
+        layout.addWidget(self.description)
 
     def set_selected(self, selected: bool) -> None:
         """切换选中状态，不发出信号。"""
@@ -1035,35 +967,16 @@ class RallyMapMatrix(SimpleCardWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        header = QWidget(self)
-        header_row = QHBoxLayout(header)
-        header_row.setContentsMargins(16, 10, 16, 10)
-        header_row.setSpacing(10)
-        map_head = CaptionLabel('地图', header)
-        map_head.setFixedWidth(self._MAP_COL_WIDTH)
-        header_row.addWidget(map_head)
-        for title in ('跑刀', '开房卡', '跳过'):
-            label = CaptionLabel(title, header)
-            header_row.addWidget(label, 1)
-        layout.addWidget(header)
-
         for map_id in MAPS:
-            layout.addWidget(GroupSeparator(self))
+            if layout.count():
+                layout.addWidget(GroupSeparator(self))
             row_widget = QWidget(self)
             row_layout = QHBoxLayout(row_widget)
             row_layout.setContentsMargins(16, 8, 16, 8)
             row_layout.setSpacing(10)
 
-            map_cell = QWidget(row_widget)
+            map_cell = BodyLabel(map_id, row_widget)
             map_cell.setFixedWidth(self._MAP_COL_WIDTH)
-            map_box = QHBoxLayout(map_cell)
-            map_box.setContentsMargins(0, 0, 0, 0)
-            map_box.setSpacing(8)
-            icon = IconWidget(FluentIcon.GLOBE, map_cell)
-            icon.setFixedSize(16, 16)
-            map_box.addWidget(icon)
-            map_box.addWidget(BodyLabel(map_id, map_cell))
-            map_box.addStretch(1)
             row_layout.addWidget(map_cell)
 
             for key, label, multi in (
@@ -1085,7 +998,7 @@ class RallyMapMatrix(SimpleCardWidget):
         footer_row = QHBoxLayout(footer)
         footer_row.setContentsMargins(16, 8, 16, 10)
         hint = CaptionLabel(
-            '同一地图可同时开启跑刀与开房卡；同出生点两种路线均开启时优先使用跑刀路线。未在路线编辑器中开启的模式会置灰。',
+            '跑刀和开房卡可多选，同一出生点优先跑刀。灰色选项需先在路线编辑器开启。',
             footer,
         )
         hint.setWordWrap(True)

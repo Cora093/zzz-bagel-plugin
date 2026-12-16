@@ -756,8 +756,8 @@ class BagelDifficulty(Enum):
 class BagelSellMode(Enum):
     """自动出售方式：新默认仅卖本局安全箱新物品，同时保留旧版批量清仓模式。"""
 
-    SAFE = ConfigItem('仅卖本局', SELL_MODE_SAFE, '每局入仓前只卖本局安全箱新物品，仓库旧库存始终不卖（默认）')
-    WAREHOUSE = ConfigItem('批量清仓', SELL_MODE_WAREHOUSE, '先入仓，按间隔用仓库批量出售清理整个仓库（含旧库存）')
+    SAFE = ConfigItem('仅卖本局', SELL_MODE_SAFE, '入仓前只卖本局安全箱新增物品')
+    WAREHOUSE = ConfigItem('批量清仓', SELL_MODE_WAREHOUSE, '入仓后按间隔出售，包含旧库存')
 
 
 class BagelCleanMode(Enum):

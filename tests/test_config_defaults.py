@@ -261,10 +261,9 @@ def test_map_entry_cards_and_difficulty_preservation(empty_work_dir: Path) -> No
     assert config.mode == MODE_RUN and config.map_name == MAP_JANUS
     assert config.difficulty == DIFFICULTY_HARD and config.run_difficulty == DIFFICULTY_HARD
 
-    # 城郊切开房卡 -> 切到黑水（无房间）自动落回跑刀；切回城郊切开房卡后再进拉力再回城郊保留开房卡
+    # 切到城郊默认开房卡，切到无房间的地图仍用跑刀。
     page._on_entry_changed(MAP_OUTSKIRTS)
     assert page.strategy_segment.items[MODE_KEYCARD].isEnabled()
-    page._on_strategy_changed(MODE_KEYCARD)
     assert config.mode == MODE_KEYCARD and not page.keycard_title.isHidden()
     assert not page.difficulty_fixed.isHidden() and page.difficulty_segment.isHidden()
 
@@ -273,10 +272,19 @@ def test_map_entry_cards_and_difficulty_preservation(empty_work_dir: Path) -> No
     assert page.keycard_title.isHidden()
 
     page._on_entry_changed(MAP_OUTSKIRTS)
-    page._on_strategy_changed(MODE_KEYCARD)
+    assert config.mode == MODE_KEYCARD
+    page._on_strategy_changed(MODE_RUN)
+    page.init_config()
+    page._on_entry_changed(MAP_OUTSKIRTS)
+    assert config.mode == MODE_RUN and config.run_difficulty == DIFFICULTY_HARD
     page._on_entry_changed(MAP_RALLY)
     page._on_entry_changed(MAP_OUTSKIRTS)
     assert config.mode == MODE_KEYCARD and config.map_name == MAP_OUTSKIRTS
+
+    page._on_entry_changed(MAP_JANUS)
+    page._rooms = []
+    page._on_entry_changed(MAP_OUTSKIRTS)
+    assert config.mode == MODE_RUN and not page.strategy_segment.items[MODE_KEYCARD].isEnabled()
 
 
 def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
