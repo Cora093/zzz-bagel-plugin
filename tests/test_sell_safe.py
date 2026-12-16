@@ -40,6 +40,30 @@ def test_is_sellable_protects_unknown_and_other() -> None:
     assert is_sellable(BagelSlotMark(0, Point(267, 897), QUALITY_UNKNOWN, '贵重物品'), sell_items) is False
 
 
+def test_safe_sale_disk_uses_warehouse_badge_and_selected_quality() -> None:
+    """用结算仓库实拍存盘和模拟的 Z 品质色带验证逐格筛选，默认不卖存盘。"""
+    from bagel.defs import DEFAULT_SELL_ITEMS
+
+    strip = cv2_utils.read_image(str(REPO_DIR / 'docs/materials/item_badges/maze_disk_samples.webp'))
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    for center in WAREHOUSE_SAFE_CENTERS:
+        x, y = center.x, center.y
+        screen[y - 70:y + 60, x - 50:x + 50] = strip[:, 275:375]
+    last = WAREHOUSE_SAFE_CENTERS[-1]
+    x, y = last.x, last.y
+    screen[y - 28:y + 20, x - 36:x - 30] = (220, 45, 45)
+    screen[y - 28:y + 20, x + 30:x + 36] = (220, 45, 45)
+    for items, expected in (
+        (DEFAULT_SELL_ITEMS, []),
+        ({'数据存盘': ('S',)}, [0, 1, 2, 3]),
+        ({'数据存盘': ('Z',)}, [4]),
+    ):
+        plan = sale_preview.plan_safe_sale(screen, items)
+        assert plan is not None
+        assert [slot.index for slot in plan[1]] == expected
+        assert all(slot.item_type == '数据存盘' for slot in plan[1])
+
+
 def test_preview_quality_and_verify_on_real_sell_confirm_archive() -> None:
     """在实机 1080p 归档图 sell_confirm.webp 上验证弹窗品质识别与 1 对 1 核对拦截。"""
     path = REPO_DIR / 'docs' / 'materials' / 'screens' / 'sell_confirm.webp'

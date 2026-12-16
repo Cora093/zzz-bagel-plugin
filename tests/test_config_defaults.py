@@ -153,6 +153,37 @@ def _open_settings(empty_work_dir: Path, config):
     return app, page
 
 
+def test_safe_sell_disk_and_keycard_qualities(empty_work_dir: Path) -> None:
+    """旧范围不得扩展到存盘，门禁卡只继承 S/Z，开房卡仍能保护门禁卡。"""
+    from PySide6.QtWidgets import QPushButton
+
+    from bagel.config import BagelCleanStep, BagelConfig
+
+    config = BagelConfig(0, 'test_sell_disk')
+    config.clean_mode = 'custom'
+    config.clean_steps = [BagelCleanStep(('门禁卡', '其他'), ('C', 'B', 'A', 'S'))]
+    assert config.sell_items == {'门禁卡': ('S',)}
+    _app, page = _open_settings(empty_work_dir, config)
+    for name in ('门禁卡', '数据存盘'):
+        buttons = page.sale_ladders[name].findChildren(QPushButton, 'ladderButton')
+        assert [button.text() for button in buttons] == ['S', 'Z']
+        buttons[1].click()
+        with pytest.raises(ValueError, match='品质'):
+            config.sell_items = {name: ('A',)}
+    assert config.active_sell_items == {'门禁卡': ('S', 'Z'), '数据存盘': ('Z',)}
+    assert '数据存盘' in page.sale_warning.text()
+    config.mode = 'keycard'
+    assert config.active_sell_items == {'数据存盘': ('Z',)}
+    assert config.clean_steps[0].qualities == ('C', 'B', 'A', 'S')
+    config.mode = 'run'
+    config.update('sell_items', {'门禁卡': ['A', 'S']})
+    config.validate()
+    assert config.active_sell_items == {'门禁卡': ('S',)}
+    config.update('sell_items', {'门禁卡': ['A']})
+    with pytest.raises(ValueError, match='还没选'):
+        config.validate()
+
+
 def test_feedback_requires_confirmation(empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """两个反馈入口都要先确认，防止超链接控件自行跳转或重复打开浏览器。"""
     from PySide6.QtCore import QUrl
@@ -181,7 +212,7 @@ def test_feedback_requires_confirmation(empty_work_dir: Path, monkeypatch: pytes
 
 
 def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) -> None:
-    """默认/自定义方案切换、七类单品质勾选、蓝图优先联动、清空后重开保留自定义与开房卡出售提示。"""
+    """默认/自定义方案切换、单品质勾选、蓝图优先联动、清空后重开保留自定义与开房卡出售提示。"""
     from bagel.config import BagelConfig
     from bagel.defs import DEFAULT_SELL_ITEMS, SELL_TYPES
 
@@ -196,7 +227,7 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     assert config.low_priority_items == default_low
     assert page.low_priority_default.isHidden() and not page.low_priority_custom.isHidden()
 
-    # 出售与低优先级按七类单品质开关，可跳档；材料与蓝图分离
+    # 出售和低优先级物品独立选择品质，可跳档；材料与蓝图分离
     assert tuple(page.sale_ladders.keys()) == SELL_TYPES
     page.clean_mode.setCurrentItem('custom')
     assert config.sell_items == DEFAULT_SELL_ITEMS
@@ -574,7 +605,7 @@ def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pyt
     assert '金色蓝图' in page.warehouse_sale_warning.text()
     assert config.sell_items == original
 
-    # 切回仅卖本局并编辑 7 类 sell_items，再切回批量出售仍保留原 clean_steps
+    # 切回仅卖本局并编辑 sell_items，再切回批量出售仍保留原 clean_steps
     page.sell_mode_selector.setCurrentItem(SELL_MODE_SAFE)
     app.processEvents()
     page.sale_ladders['材料'].quality_clicked.emit('C')

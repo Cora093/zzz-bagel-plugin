@@ -95,6 +95,7 @@ from ..defs import (
     SELECT_PAGE_MAPS,
     SELL_MODE_SAFE,
     SELL_MODE_WAREHOUSE,
+    SELL_QUALITIES,
     SELL_TYPES,
     STOP_MODE_CLOCK,
     STOP_MODE_DURATION,
@@ -1610,20 +1611,20 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         tags = (*DEFAULT_SELL_ITEMS, *DEFAULT_SELL_ITEMS['贵重物品'])
         column.addWidget(tag_row(tags, widget))
         label = QualityHintLabel(
-            '不卖：', 'Z', ' 品质、装备、战术道具、门禁卡、材料、蓝图', widget,
+            '不卖：', 'Z', ' 品质、装备、战术道具、材料、蓝图、门禁卡、数据存盘', widget,
         )
         label.setWordWrap(True)
         column.addWidget(label)
         return widget
 
     def _make_custom_scope(self, parent: QWidget) -> QWidget:
-        """仅卖本局自定义出售：七类物品独立品质阶梯，材料与蓝图分离；仅作用于本局带出物品。"""
+        """仅卖本局按物品类型显示可选品质。"""
         widget, layout = _group_body(parent, _ROW_TEXT_LEFT)
         layout.setSpacing(10)
         layout.addWidget(CaptionLabel('点击品质字母可选中或取消。', widget))
         self.sale_ladders: dict[str, QualityLadder] = {}
-        for name in SELL_TYPES:
-            ladder = QualityLadder(name, widget)
+        for name, qualities in SELL_QUALITIES.items():
+            ladder = QualityLadder(name, widget, qualities=qualities)
             ladder.quality_clicked.connect(
                 lambda quality, item_type=name: self._on_sale_clicked(item_type, quality)
             )
@@ -1810,7 +1811,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         legacy_other = self.config is not None and self.config.legacy_sell_has_other()
         if not any(items.values()):
             if legacy_other:
-                validation = '旧自定义出售仅含「其他」，请在下方单独勾选材料或蓝图，或切回「批量出售」/ 改用默认'
+                validation = '旧范围中的「其他」未自动迁移，请重新选择出售范围或改用默认'
             else:
                 validation = '还没选要卖的品质，无法启动'
         else:
@@ -1822,7 +1823,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
 
         warnings: list[str] = []
         if legacy_other and items:
-            warnings.append('旧自定义范围中的「其他」未自动迁移；如需出售材料或蓝图，请在下方单独勾选。')
+            warnings.append('旧范围中的「其他」未自动迁移，请按需单独勾选。')
         z_types = '、'.join(name for name in SELL_TYPES if sells(name, 'Z'))
         if z_types:
             warnings.append(f'本局红色（Z）「{z_types}」会被出售，请注意确认。')
@@ -1852,7 +1853,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.warehouse_custom_scope.setVisible(warehouse and custom)
 
         uses_keycard = self.config is not None and self.config.uses_keycard
-        keep_label = '开房卡模式不卖' if (self.config is not None and self.config.is_keycard) else '拉力开房卡不卖'
+        keep_label = '开房卡不卖'
 
         items = self._sell_items()
         for name, ladder in self.sale_ladders.items():

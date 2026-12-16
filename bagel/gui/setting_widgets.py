@@ -384,7 +384,7 @@ class CardsOutSelector(SegmentedWidget, AdapterInitMixin):
 
 
 class QualityLadder(QWidget):
-    """一种物品类型的品质阶梯：类型名、C B A S Z 五个按钮和一句当前值。
+    """一种物品类型的品质阶梯：类型名、可选品质按钮和一句当前值。
 
     只负责显示和发出点击；点哪一档、怎么改配置由页面决定。
     """
@@ -401,11 +401,14 @@ class QualityLadder(QWidget):
     )
     """未选中按钮的配色：亮色、暗色主题各一组，依次为文字、底色和边框。"""
 
-    def __init__(self, name: str, parent: QWidget, note: str = '') -> None:
+    def __init__(
+        self, name: str, parent: QWidget, note: str = '', *, qualities: tuple[str, ...] = CLEAN_QUALITIES,
+    ) -> None:
         """
         Args:
             name: 物品类型，显示在左侧。
             note: 类型名下方的小字说明，例如「其他」包含哪些物品；空串表示没有。
+            qualities: 可选品质，默认显示所有品质。
         """
         super().__init__(parent)
         self.setFixedWidth(self.WIDTH)
@@ -427,10 +430,15 @@ class QualityLadder(QWidget):
         buttons = QHBoxLayout()
         buttons.setSpacing(3)
         self._buttons: dict[str, QPushButton] = {}
+        button_width = 30
+        # 只显示 S/Z 的类型也与上方同品质按钮对齐。
         for quality in CLEAN_QUALITIES:
+            if quality not in qualities:
+                buttons.addSpacing(button_width + buttons.spacing())
+                continue
             button = QPushButton(quality, self)
             button.setObjectName('ladderButton')
-            button.setFixedSize(30, 26)
+            button.setFixedSize(button_width, 26)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setAccessibleName(f'{name}-{quality}')
             # 先登记到主题样式管理，下面的自定义样式才会生效并随主题切换。

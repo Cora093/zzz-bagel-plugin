@@ -14,13 +14,15 @@ import cv2
 import numpy as np
 from one_dragon.base.geometry.point import Point
 
+from ..defs import SELL_DISK, SELL_QUALITIES
 from .item_vision import (
-    ITEM_TYPE_OTHER,
+    ITEM_TYPE_MAZE_DISK,
     QUALITY_UNKNOWN,
     STACK_ICON_HALF,
     BagelSlotMark,
     icon_patch,
-    inspect_occupied,
+    identify_badge,
+    identify_quality,
 )
 from .slots import WAREHOUSE_SAFE_CENTERS, inspect_safe_slots, slot_occupied
 
@@ -81,9 +83,10 @@ class PreviewVerifyResult:
 
 def is_sellable(mark: BagelSlotMark, sell_items: Mapping[str, Collection[str]]) -> bool:
     """判断一格物品是否命中本局出售范围；未认出类型或品质的物品一律保留。"""
-    if mark.quality == QUALITY_UNKNOWN or mark.item_type == ITEM_TYPE_OTHER:
-        return False
-    return mark.quality in sell_items.get(mark.item_type, ())
+    return (
+        mark.quality in SELL_QUALITIES.get(mark.item_type, ())
+        and mark.quality in sell_items.get(mark.item_type, ())
+    )
 
 
 def plan_safe_sale(
@@ -101,9 +104,13 @@ def plan_safe_sale(
         return None
     if not slots_state.occupied or not sell_items:
         return slots_state.occupied, ()
-    marks = inspect_occupied(screen, WAREHOUSE_SAFE_CENTERS, slots_state.occupied)
     planned: list[PlannedSaleSlot] = []
-    for mark in marks:
+    for index in slots_state.occupied:
+        center = WAREHOUSE_SAFE_CENTERS[index]
+        # 出售设置的「数据存盘」对应迷宫存盘角标。此处按结算品质筛选，不改变局内拾取优先级。
+        badge = identify_badge(screen, center)
+        item_type = SELL_DISK if badge == ITEM_TYPE_MAZE_DISK else badge
+        mark = BagelSlotMark(index, center, identify_quality(screen, center), item_type)
         if not is_sellable(mark, sell_items):
             continue
         planned.append(PlannedSaleSlot(

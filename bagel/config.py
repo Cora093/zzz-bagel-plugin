@@ -49,6 +49,7 @@ from .defs import (
     SELL_MODE_SAFE,
     SELL_MODE_WAREHOUSE,
     SELL_MODES,
+    SELL_QUALITIES,
     SELL_TYPES,
     STOP_MODE_CLOCK,
     STOP_MODE_DURATION,
@@ -497,7 +498,7 @@ class BagelConfig(ApplicationConfig):
         """自定义出售范围：类型 -> 选中的品质，按 C B A S Z 排序；只卖本局带出物品。
 
         未保存 ``sell_items`` 但存在旧 ``clean_steps`` 时，只迁移同名类型（贵重物品、战术棱镜、
-        装备、战术道具、门禁卡），不把旧「其他」自动映射到材料或蓝图，防止误卖。
+        装备、战术道具、门禁卡），不把旧「其他」自动映射到材料、蓝图或数据存盘，防止误卖。
         手改成非对象时原样返回，启动校验会拦下。
         """
         raw = self.get('sell_items', None)
@@ -507,14 +508,14 @@ class BagelConfig(ApplicationConfig):
             return {}
         if type(raw) is not dict:
             return raw
-        return {name: _sell_qualities(raw_q) for name, raw_q in raw.items()}
+        return {name: _sell_qualities(name, raw_q) for name, raw_q in raw.items()}
 
     @sell_items.setter
     def sell_items(self, value: dict[str, tuple[str, ...]]) -> None:
-        """保存自定义出售范围；只接受 ``SELL_TYPES`` 和 ``CLEAN_QUALITIES``，品质为空的类型不保存。"""
+        """按类型校验并保存本局出售范围，品质为空的类型不保存。"""
         _check_sell_items(value)
         self.update('sell_items', {
-            name: [quality for quality in CLEAN_QUALITIES if quality in qualities]
+            name: [quality for quality in SELL_QUALITIES[name] if quality in qualities]
             for name, qualities in value.items() if qualities
         })
 
@@ -535,7 +536,7 @@ class BagelConfig(ApplicationConfig):
         return items
 
     def legacy_sell_has_other(self) -> bool:
-        """旧自定义配置含「其他」且尚未保存新 ``sell_items`` 时返回 True，提示用户单独勾选材料或蓝图。"""
+        """旧自定义配置含「其他」且尚未保存新 ``sell_items`` 时返回 True，提示用户单独勾选要卖的类型。"""
         if self.get('sell_items', None) is not None or self.clean_mode != CLEAN_MODE_CUSTOM:
             return False
         if self.get('clean_steps', None) is None:
@@ -556,7 +557,7 @@ class BagelConfig(ApplicationConfig):
         for item_type in SELL_TYPES:
             qualities = tuple(
                 quality
-                for quality in CLEAN_QUALITIES
+                for quality in SELL_QUALITIES[item_type]
                 if any(item_type in step.types and quality in step.qualities for step in steps)
             )
             if qualities:
@@ -705,9 +706,9 @@ class BagelConfig(ApplicationConfig):
             for step in steps:
                 self._step_dict(step)
             if not self.is_warehouse_sell and not self.sell_items:
-                raise ValueError('旧自定义出售仅含「其他」，请在设置页单独选择材料或蓝图，或改用默认')
+                raise ValueError('旧范围中的「其他」和不支持的品质不自动迁移，请重新选择出售范围或改用默认')
         elif not self.is_warehouse_sell:
-            _check_sell_items(self.get('sell_items', {}))
+            _check_sell_items(self.get('sell_items', {}), allow_legacy_keycard=True)
             if not any(self.sell_items.values()):
                 raise ValueError('自定义出售还没选要卖的品质')
 
@@ -807,19 +808,21 @@ def _low_priority_qualities(raw: object) -> tuple[str, ...]:
     return ()
 
 
-def _check_sell_items(value: object) -> None:
+def _check_sell_items(value: object, *, allow_legacy_keycard: bool = False) -> None:
     """出售范围配置必须是「已知类型 -> 已知品质列表」的对象。"""
     if type(value) is not dict:
         raise ValueError('sell_items 必须是对象')
     for item_type, qualities in value.items():
         if item_type not in SELL_TYPES:
             raise ValueError(f'出售物品类型不在可选范围：{item_type}')
-        if type(qualities) not in (list, tuple) or any(quality not in CLEAN_QUALITIES for quality in qualities):
-            raise ValueError(f'出售物品品质不在可选范围：{qualities}')
+        # 旧设置可能保存门禁卡 C/B/A。读取时只取有效交集，不因过时选项阻断其他有效类型。
+        allowed = CLEAN_QUALITIES if allow_legacy_keycard and item_type == '门禁卡' else SELL_QUALITIES[item_type]
+        if type(qualities) not in (list, tuple) or any(quality not in allowed for quality in qualities):
+            raise ValueError(f'{item_type}出售品质不在可选范围：{qualities}')
 
 
-def _sell_qualities(raw: object) -> tuple[str, ...]:
+def _sell_qualities(item_type: str, raw: object) -> tuple[str, ...]:
     """把一种类型存下的出售品质读成有序元组；不认识的值读成空，启动校验看原值会拦下。"""
     if type(raw) in (list, tuple):
-        return tuple(quality for quality in CLEAN_QUALITIES if quality in raw)
+        return tuple(quality for quality in SELL_QUALITIES.get(item_type, ()) if quality in raw)
     return ()
