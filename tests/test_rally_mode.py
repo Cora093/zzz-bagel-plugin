@@ -20,9 +20,7 @@ from bagel.defs import (
     MAP_JANUS,
     MAP_OUTSKIRTS,
     MAP_RALLY,
-    MODE_KEYCARD,
     MODE_RALLY,
-    MODE_RUN,
     RALLY_ACTION_KEYCARD,
     RALLY_ACTION_RUN,
 )
@@ -139,19 +137,21 @@ def test_rally_config_defaults_validation_and_keycard_protection(empty_work_dir:
 
 
 def test_rally_settings_ui_matrix_graying_and_multi_select(empty_work_dir: Path) -> None:
-    """设置页三卡并列；拉力隐藏单图/难度、按路线编辑器置灰、支持同图同时开启跑刀与开房卡。"""
+    """设置页四张调查入口卡按选图顺序排列；切入拉力隐藏单图搜刮方式与难度、按路线编辑器置灰并支持双开。"""
+    from bagel.defs import SELECT_PAGE_MAPS
+
     config = BagelConfig(0, 'rally_ui')
     _app, page, ctx = _open_settings(empty_work_dir, config)
 
-    assert set(page.mode_cards) == {MODE_RUN, MODE_KEYCARD, MODE_RALLY}
+    assert tuple(page.entry_cards) == SELECT_PAGE_MAPS
     assert page.rally_matrix.isHidden()
-    assert not page.map_card.isHidden()
+    assert not page.strategy_card.isHidden()
     assert not page.difficulty_card.isHidden()
 
-    # 切到拉力模式：隐藏单图与难度行，显示分图策略表
-    page._on_mode_changed(MODE_RALLY)
+    # 切到拉力调查模式：隐藏单图搜刮方式与难度行，显示分图策略表
+    page._on_entry_changed(MAP_RALLY)
     assert not page.rally_matrix.isHidden()
-    assert page.map_card.isHidden()
+    assert page.strategy_card.isHidden()
     assert page.difficulty_card.isHidden()
     assert not page.keycard_title.isHidden()
 

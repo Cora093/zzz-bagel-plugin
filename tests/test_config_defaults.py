@@ -74,7 +74,9 @@ def test_low_priority_migration_and_blueprint_override(empty_work_dir: Path) -> 
     assert config.active_low_priority_items == {'蓝图': ('C',), '材料': ('C',)}
 
 
-def test_legacy_clean_steps_migration_never_maps_other(empty_work_dir: Path) -> None:
+def test_legacy_clean_steps_migration_never_maps_other(
+    empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """旧 clean_steps 只迁移同名类型，绝不把「其他」自动映射到材料或蓝图；仅含「其他」时拦下启动。"""
     from bagel.config import BagelCleanStep, BagelConfig
     from bagel.defs import DEFAULT_SELL_ITEMS
@@ -100,6 +102,28 @@ def test_legacy_clean_steps_migration_never_maps_other(empty_work_dir: Path) -> 
     assert config_only_other.legacy_sell_has_other() is True
     with pytest.raises(ValueError, match='其他'):
         config_only_other.validate()
+
+    # 在设置页打开旧配置：混合「其他」给出警告但不拦截且不改写原 clean_steps；仅「其他」标错并引导改选
+    _app, page_mixed = _open_settings(empty_work_dir, config)
+    assert 'sell_items' not in config.data
+    assert page_mixed.sale_validation.isHidden()
+    assert '其他' in page_mixed.sale_warning.text()
+
+    _app, page_only = _open_settings(empty_work_dir, config_only_other)
+    assert 'sell_items' not in config_only_other.data
+    assert not page_only.sale_validation.isHidden()
+    assert '其他' in page_only.sale_validation.text()
+    assert '卖什么' in page_only.advanced_entry.summary._full_text
+
+    # 先修改仓库范围，也不能扩大从旧配置继承的本局范围。
+    from bagel.gui import setting_interface
+
+    monkeypatch.setattr(setting_interface.MessageBox, 'exec', lambda _self: 1)
+    page_only.sell_mode_selector.setCurrentItem('warehouse')
+    page_only.warehouse_sale_ladders['贵重物品'].quality_clicked.emit('Z')
+    page_only.sell_mode_selector.setCurrentItem('safe')
+    assert config_only_other.sell_items == {}
+    assert not page_only.sale_validation.isHidden()
 
     config.auto_clean_warehouse = False
     config.sell_interval = 9
@@ -130,9 +154,9 @@ def _open_settings(empty_work_dir: Path, config):
 
 
 def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) -> None:
-    """默认/自定义方案切换、单个品质勾选、蓝图优先联动、清空后重开保留自定义与开房卡出售提示。"""
-    from bagel.config import BagelCleanStep, BagelConfig
-    from bagel.defs import DEFAULT_CLEAN_FILTER_GROUPS
+    """默认/自定义方案切换、七类单品质勾选、蓝图优先联动、清空后重开保留自定义与开房卡出售提示。"""
+    from bagel.config import BagelConfig
+    from bagel.defs import DEFAULT_SELL_ITEMS, SELL_TYPES
 
     default_low = {'装备': ('C', 'B', 'A'), '战术道具': ('C', 'B', 'A'), '材料': ('C', 'B', 'A')}
     config = BagelConfig(0, 'test_group')
@@ -145,13 +169,13 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     assert config.low_priority_items == default_low
     assert page.low_priority_default.isHidden() and not page.low_priority_custom.isHidden()
 
-    # 出售与低优先级按单品质开关，可跳档；蓝图优先联动蓝图行可用状态
+    # 出售与低优先级按七类单品质开关，可跳档；材料与蓝图分离
+    assert tuple(page.sale_ladders.keys()) == SELL_TYPES
     page.clean_mode.setCurrentItem('custom')
-    assert config.clean_filter_groups() == DEFAULT_CLEAN_FILTER_GROUPS
+    assert config.sell_items == DEFAULT_SELL_ITEMS
     page.sale_ladders['贵重物品'].quality_clicked.emit('Z')
     page.sale_ladders['贵重物品'].quality_clicked.emit('A')
-    sold = {name: step.qualities for step in config.clean_steps for name in step.types}
-    assert sold['贵重物品'] == ('C', 'B', 'S', 'Z')
+    assert config.sell_items['贵重物品'] == ('C', 'B', 'S', 'Z')
 
     config.low_priority_items = {'材料': ()}
     page.low_priority_ladders['材料'].quality_clicked.emit('S')
@@ -169,36 +193,90 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     assert config.blueprint_priority is False and page.low_priority_ladders['蓝图'].isEnabled()
     assert '蓝图 B 及以下' in page.pickup_section.summary.toolTip()
 
-    # 清空自定义后重开设置页仍保留自定义，入口摘要标出异常，切默认再切回不覆盖空列表
+    # 清空自定义后重开设置页仍保留自定义，入口摘要标出异常，切默认再切回不覆盖空字典
     config2 = BagelConfig(0, 'test_group_2')
     config2.clean_mode = 'custom'
     config2.low_priority_items = {'材料': ('C',)}
     app, page2 = _open_settings(empty_work_dir, config2)
-    assert 'clean_steps' not in config2.data and 'low_priority_mode' not in config2.data
+    assert 'sell_items' not in config2.data and 'low_priority_mode' not in config2.data
     page2.low_priority_ladders['材料'].quality_clicked.emit('C')
     page2.clean_mode.setCurrentItem('default')
     page2.clean_mode.setCurrentItem('custom')
-    assert config2.clean_filter_groups() == DEFAULT_CLEAN_FILTER_GROUPS
-    config2.clean_steps = []
+    assert config2.sell_items == DEFAULT_SELL_ITEMS
+    config2.sell_items = {}
     config2.mode = 'keycard'
     app, page2 = _open_settings(empty_work_dir, config2)
     assert config2.low_priority_items == {} and page2.low_priority_selector.currentRouteKey() == 'custom'
-    assert config2.clean_steps == []
+    assert config2.sell_items == {}
     assert not page2.is_advanced_page()
     assert '卖什么' in page2.advanced_entry.summary._full_text
     page2._open_advanced_page()
     assert page2.is_advanced_page() and not page2.sale_validation.isHidden()
     page2.clean_mode.setCurrentItem('default')
     page2.clean_mode.setCurrentItem('custom')
-    assert config2.clean_steps == []
+    assert config2.sell_items == {}
 
-    # 切到包含门禁卡与其他高品蓝图的自定义方案，校验提示文案
-    config2.clean_steps = [BagelCleanStep(('门禁卡', '其他'), ('S', 'Z'))]
+    # 切到包含门禁卡、蓝图与高品材料的自定义方案，校验提示文案（开房卡排除门禁卡）
+    config2.sell_items = {'门禁卡': ('S', 'Z'), '蓝图': ('S', 'Z'), '材料': ('S',)}
     page2.on_interface_shown()
     app.processEvents()
     app.processEvents()
     warning = page2.sale_warning.text()
-    assert '门禁卡' not in warning and '「其他」' in warning and '金色和红色蓝图' in warning
+    assert '门禁卡' not in warning and '蓝图' in warning and '高品材料' in warning
+
+
+def test_map_entry_cards_and_difficulty_preservation(empty_work_dir: Path) -> None:
+    """四张调查入口卡按游戏选图顺序排列；切入拉力保留单图难度，切到无房间地图自动切跑刀。"""
+    from bagel.config import BagelConfig
+    from bagel.defs import (
+        DIFFICULTY_HARD,
+        DIFFICULTY_HAZARD,
+        MAP_BLACKWATER,
+        MAP_JANUS,
+        MAP_OUTSKIRTS,
+        MAP_RALLY,
+        MODE_KEYCARD,
+        MODE_RALLY,
+        MODE_RUN,
+        SELECT_PAGE_MAPS,
+    )
+
+    config = BagelConfig(0, 'test_map_entries')
+    config.map_name = MAP_JANUS
+    config.difficulty = DIFFICULTY_HARD
+    _app, page = _open_settings(empty_work_dir, config)
+
+    assert tuple(page.entry_cards.keys()) == SELECT_PAGE_MAPS
+    assert not page.strategy_card.isHidden() and not page.difficulty_card.isHidden()
+    assert page.rally_matrix.isHidden()
+    assert not page.strategy_segment.items[MODE_KEYCARD].isEnabled()
+
+    # 雅努斯(困难) -> 拉力(固定高危) -> 雅努斯：保留单图困难难度
+    page.entry_cards[MAP_RALLY].clicked.emit()
+    assert config.mode == MODE_RALLY and config.run_difficulty == DIFFICULTY_HAZARD
+    assert page.strategy_card.isHidden() and page.difficulty_card.isHidden()
+    assert not page.rally_matrix.isHidden()
+
+    page._on_entry_changed(MAP_JANUS)
+    assert config.mode == MODE_RUN and config.map_name == MAP_JANUS
+    assert config.difficulty == DIFFICULTY_HARD and config.run_difficulty == DIFFICULTY_HARD
+
+    # 城郊切开房卡 -> 切到黑水（无房间）自动落回跑刀；切回城郊切开房卡后再进拉力再回城郊保留开房卡
+    page._on_entry_changed(MAP_OUTSKIRTS)
+    assert page.strategy_segment.items[MODE_KEYCARD].isEnabled()
+    page._on_strategy_changed(MODE_KEYCARD)
+    assert config.mode == MODE_KEYCARD and not page.keycard_title.isHidden()
+    assert not page.difficulty_fixed.isHidden() and page.difficulty_segment.isHidden()
+
+    page._on_entry_changed(MAP_BLACKWATER)
+    assert config.map_name == MAP_BLACKWATER and config.mode == MODE_RUN
+    assert page.keycard_title.isHidden()
+
+    page._on_entry_changed(MAP_OUTSKIRTS)
+    page._on_strategy_changed(MODE_KEYCARD)
+    page._on_entry_changed(MAP_RALLY)
+    page._on_entry_changed(MAP_OUTSKIRTS)
+    assert config.mode == MODE_KEYCARD and config.map_name == MAP_OUTSKIRTS
 
 
 def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
@@ -249,7 +327,7 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     QTest.qWait(220)
     assert page.is_advanced_page()
     assert page.blueprint_priority.isVisible()
-    assert page.sell_interval.isVisible()
+    assert page.sell_mode_selector.isVisible()
     assert page.failure_count.isVisible()
 
     # 二级页内刷新配置仍停留在二级页
@@ -274,7 +352,7 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     assert scroll.value() == position
     page.sale_section.set_expanded(False)
     page.stop_section.set_expanded(False)
-    assert not page.sell_interval.isVisible() and not page.failure_count.isVisible()
+    assert not page.sell_mode_selector.isVisible() and not page.failure_count.isVisible()
     QTest.mouseClick(page.advanced_back_button, Qt.MouseButton.LeftButton)
     QTest.qWait(220)
     assert not page.is_advanced_page()
@@ -289,7 +367,7 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     page._open_advanced_page()
     QTest.qWait(220)
     assert page.is_advanced_page()
-    assert page.sell_interval.isVisible() and not page.failure_count.isVisible()
+    assert page.sell_mode_selector.isVisible() and not page.failure_count.isVisible()
     viewport = page.advanced_scroll.viewport()
     message = page.sale_validation
     assert message.isVisible()
@@ -348,7 +426,7 @@ def test_advanced_sections_keep_state_and_refresh_summary(empty_work_dir: Path) 
     QTest.mouseClick(stop.header, Qt.MouseButton.LeftButton, pos=QPoint(20, 18))
     assert not page.failure_count.isVisible() and stop.summary.isVisible()
     assert '8 次' in stop.summary.text() and '已修改' in stop.pill.text()
-    assert page.blueprint_priority.isVisible() and page.sell_interval.isVisible()
+    assert page.blueprint_priority.isVisible() and page.sell_mode_selector.isVisible()
 
     reset = next(button for button, keys in page._reset_buttons if keys == ('max_consecutive_failures',))
     QTest.mouseClick(reset, Qt.MouseButton.LeftButton)
@@ -358,7 +436,7 @@ def test_advanced_sections_keep_state_and_refresh_summary(empty_work_dir: Path) 
     assert f"{STRATEGY_DEFAULTS['max_consecutive_failures']} 次" in stop.summary.text()
 
     QTest.mouseClick(sale.header, Qt.MouseButton.LeftButton, pos=QPoint(sale.header.width() - 16, 18))
-    assert not page.sell_interval.isVisible()
+    assert not page.sell_mode_selector.isVisible()
     page.hide()
     page._close_advanced_page()
     page.auto_clean_switch.setChecked(False)
@@ -368,7 +446,7 @@ def test_advanced_sections_keep_state_and_refresh_summary(empty_work_dir: Path) 
     assert stop.summary.isVisible() and sale.summary.isVisible()
     assert '不出售' in sale.summary.text()
     sale.header.click()
-    assert page.sale_disabled_card.isVisible() and not page.sell_interval.isVisible()
+    assert page.sale_disabled_card.isVisible() and not page.sell_mode_selector.isVisible()
 
     # 高级页保持打开时重新加载配置，只有出现阻止启动的错误才自动展开。
     sale.header.click()
@@ -388,6 +466,7 @@ def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:
 
     config = BagelConfig(0, 'test_group')
     config.max_consecutive_failures = 10
+    config.sell_mode = 'warehouse'
     config.sell_interval = 3
     config.low_priority_mode = 'custom'
     config.low_priority_items = {'材料': ('C', 'B')}
@@ -406,3 +485,69 @@ def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:
 
     page._reset_keys(('low_priority_mode',))
     assert config.low_priority_mode == 'default' and config.low_priority_items == {'材料': ('C', 'B')}
+
+
+def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """新默认「仅卖本局」与保留的旧版「批量清仓」可在设置页切换，各自范围互不覆盖且校验生效。"""
+    from bagel.config import BagelCleanStep, BagelConfig
+    from bagel.defs import DEFAULT_CLEAN_STEPS, SELL_MODE_SAFE, SELL_MODE_WAREHOUSE
+    from bagel.gui import setting_interface
+
+    config = BagelConfig(0, 'test_dual_sell')
+    assert config.sell_mode == SELL_MODE_SAFE
+    config.sell_interval = 3  # 仅卖本局模式下隐藏出售间隔，不应计入已修改
+
+    app, page = _open_settings(empty_work_dir, config)
+    assert page.sell_mode_selector.currentRouteKey() == SELL_MODE_SAFE
+    assert page.sale_interval_card.isHidden()
+    assert not page.default_scope.isHidden() and page.warehouse_default_scope.isHidden()
+    assert page._modified(('sell_mode', 'sell_interval', 'clean_mode')) == 0
+    page._reset_keys(('sell_mode', 'sell_interval', 'clean_mode'))
+    assert config.sell_interval == 3
+    assert '仅卖本局' in page.sale_card.contentLabel.text()
+
+    monkeypatch.setattr(setting_interface.MessageBox, 'exec', lambda _self: 0)
+    page.sell_mode_selector.setCurrentItem(SELL_MODE_WAREHOUSE)
+    app.processEvents()
+    assert config.sell_mode == SELL_MODE_SAFE
+    assert page.sell_mode_selector.currentRouteKey() == SELL_MODE_SAFE and page.sale_interval_card.isHidden()
+    monkeypatch.setattr(setting_interface.MessageBox, 'exec', lambda _self: 1)
+
+    # 切到批量清仓（旧版）：显示出售间隔与两步默认表，并把 sell_mode + sell_interval 计入已修改
+    page.sell_mode_selector.setCurrentItem(SELL_MODE_WAREHOUSE)
+    app.processEvents()
+    assert config.sell_mode == SELL_MODE_WAREHOUSE
+    assert not page.sale_interval_card.isHidden()
+    assert page.default_scope.isHidden() and not page.warehouse_default_scope.isHidden()
+    assert page._modified(('sell_mode', 'sell_interval', 'clean_mode')) == 2
+    assert '每入仓 3 次批量清仓' in page.sale_card.contentLabel.text()
+
+    # 批量清仓切自定义：自动填入旧版默认两步，点击六类阶梯写回 clean_steps，且不污染 sell_items
+    page.clean_mode.setCurrentItem('custom')
+    app.processEvents()
+    assert config.clean_steps == [BagelCleanStep(t, q) for t, q in DEFAULT_CLEAN_STEPS]
+    assert not page.warehouse_custom_scope.isHidden() and page.custom_scope.isHidden()
+    original = config.sell_items
+    page.warehouse_sale_ladders['贵重物品'].quality_clicked.emit('Z')
+    page.warehouse_sale_ladders['其他'].quality_clicked.emit('S')
+    assert '金色蓝图' in page.warehouse_sale_warning.text()
+    assert config.sell_items == original
+
+    # 切回仅卖本局并编辑 7 类 sell_items，再切回批量清仓仍保留原 clean_steps
+    page.sell_mode_selector.setCurrentItem(SELL_MODE_SAFE)
+    app.processEvents()
+    page.sale_ladders['材料'].quality_clicked.emit('C')
+    assert '材料' in config.sell_items
+    page.sell_mode_selector.setCurrentItem(SELL_MODE_WAREHOUSE)
+    app.processEvents()
+    assert any('其他' in step.types and 'S' in step.qualities for step in config.clean_steps)
+
+    # 批量清仓空步骤拦下启动校验；恢复默认弹确认后切回仅卖本局默认方案且不清空自定义内容
+    config.clean_steps = []
+    with pytest.raises(ValueError, match='同时选择类型和品质'):
+        config.validate()
+    page._reset_keys(('sell_mode', 'sell_interval', 'clean_mode'))
+    app.processEvents()
+    app.processEvents()
+    assert config.sell_mode == SELL_MODE_SAFE and config.clean_mode == 'default' and config.sell_interval == 5
+    assert '材料' in config.sell_items
