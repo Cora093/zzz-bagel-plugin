@@ -132,7 +132,7 @@ class BagelSettleWarehouse(BagelOperation):
         if notice is not None:
             return notice
         if not self._warehouse_ready():
-            return self.round_retry('等待结算仓库画面', wait=0.5)
+            return self.round_wait('等待结算仓库画面', wait=0.5)
         if self.pre_deposit_screenshot is None:
             self.pre_deposit_screenshot = self.last_screenshot
         if not self.auto_clean:

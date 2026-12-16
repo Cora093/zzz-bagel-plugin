@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 from one_dragon.base.operation.operation_base import OperationResult
+from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
 
 from bagel import app as bagel_app
 from bagel.config import BagelConfig
@@ -83,6 +84,15 @@ def test_protected_only_sale_keeps_deposit_checks(monkeypatch: pytest.MonkeyPatc
         else:
             assert result.is_success
             assert op.verify_warehouse_capacity().status == BagelDeposit.STATUS_DONE
+
+
+def test_sell_new_items_waits_for_slow_warehouse(monkeypatch: pytest.MonkeyPatch) -> None:
+    op = settle.BagelSettleWarehouse(Mock(), False)
+    monkeypatch.setattr(op, '_settle_notice', lambda: None)
+    monkeypatch.setattr(op, '_warehouse_ready', Mock(side_effect=[False] * 7 + [True]))
+    for _ in range(7):
+        assert op.sell_new_items().result == OperationRoundResultEnum.WAIT
+    assert op.sell_new_items().status == '跳过出售'
 
 
 def test_sell_new_items_before_deposit_and_starting_never_sells(monkeypatch: pytest.MonkeyPatch) -> None:

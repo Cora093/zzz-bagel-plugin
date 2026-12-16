@@ -132,7 +132,7 @@ class BagelSellSafeItems(BagelOperation):
             self._preview_frame = None
             log.warning('贝果本局出售确认画面：%s', path)
 
-    @operation_node(name='打开批量出售', is_start_node=True, node_max_retry_times=8)
+    @operation_node(name='打开批量出售', is_start_node=True, node_max_retry_times=8, timeout_seconds=12)
     def open_sell(self) -> OperationRoundResult:
         """核对安全箱与仓库基线后进入批量出售态；已存在选中项时直接停止。"""
         if self._warehouse_idle():
@@ -147,6 +147,7 @@ class BagelSellSafeItems(BagelOperation):
             self._warehouse_before = count
             return self.round_by_find_and_click_area(
                 self.last_screenshot, '贝果-仓库', '批量出售',
+                until_find_all=[('贝果-仓库', '取消出售'), ('贝果-仓库', '批量选择')],
                 success_wait=0.8, retry_wait=0.6,
             )
         bar = self._sell_bar()
@@ -174,7 +175,7 @@ class BagelSellSafeItems(BagelOperation):
         """逐格点击待售安全箱格心，每点一格核对勾选态变化并确认其余格未受影响。"""
         bar = self._sell_bar()
         if bar is None:
-            return self.round_retry('等待批量出售界面就绪', wait=0.4)
+            return self.round_wait('等待批量出售界面就绪', wait=0.4)
         if self._sell_base_frame is None:
             if bar == '待售界面':
                 return self.round_fail('点选前已有选中物品，停止并保留现场')
@@ -185,7 +186,9 @@ class BagelSellSafeItems(BagelOperation):
             changed = self._changed_slots()
             if changed - {slot.index} != self._selected:
                 return self.round_fail(f'点选格 {slot.index + 1} 时其他格状态意外变化，停止并保留现场')
-            if slot.index in changed and bar == '待售界面':
+            if slot.index in changed:
+                if bar != '待售界面':
+                    return self.round_wait('等待待售底栏就绪', wait=0.4)
                 self._selected.add(slot.index)
                 self._pending_slot = None
                 self._pending_retries = 0

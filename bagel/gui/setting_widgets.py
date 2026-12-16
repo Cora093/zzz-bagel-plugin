@@ -59,14 +59,10 @@ from qfluentwidgets import (
 )
 from qfluentwidgets.components.settings.expand_setting_card import GroupSeparator
 
-from ..config import (
-    BagelCleanMode,
-    BagelCleanStep,
-)
+from ..config import BagelCleanMode
 from ..defs import (
     CLEAN_MODE_DEFAULT,
     CLEAN_QUALITIES,
-    CLEAN_TYPES,
     ITEM_QUALITIES,
     MAPS,
     MAX_RUN_HOURS,
@@ -490,24 +486,6 @@ def ladder_flow(ladders: list[QualityLadder], parent: QWidget) -> QWidget:
     for ladder in ladders:
         flow.addWidget(ladder)
     return widget
-
-
-def scope_groups(steps: list[BagelCleanStep]) -> list[BagelCleanStep]:
-    """合并已填完整步骤的范围，不产生跨步骤的额外类型与品质组合。"""
-    groups: dict[tuple[str, ...], list[str]] = {}
-    for item_type in CLEAN_TYPES:
-        qualities = tuple(
-            quality
-            for quality in ITEM_QUALITIES.get(item_type, CLEAN_QUALITIES)
-            if any(
-                item_type in step.types and quality in step.qualities for step in steps
-            )
-        )
-        if qualities:
-            groups.setdefault(qualities, []).append(item_type)
-    return [
-        BagelCleanStep(tuple(types), qualities) for qualities, types in groups.items()
-    ]
 
 
 def value_tag(value: str, parent: QWidget) -> QLabel:

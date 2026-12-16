@@ -83,6 +83,24 @@ class BagelCleanStep:
     qualities: tuple[str, ...]
 
 
+def scope_groups(steps: list[BagelCleanStep]) -> list[BagelCleanStep]:
+    """合并已填完整步骤的范围，不产生跨步骤的额外类型与品质组合。"""
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for item_type in CLEAN_TYPES:
+        qualities = tuple(
+            quality
+            for quality in ITEM_QUALITIES.get(item_type, CLEAN_QUALITIES)
+            if any(
+                item_type in step.types and quality in step.qualities for step in steps
+            )
+        )
+        if qualities:
+            groups.setdefault(qualities, []).append(item_type)
+    return [
+        BagelCleanStep(tuple(types), qualities) for qualities, types in groups.items()
+    ]
+
+
 class BagelConfig(ApplicationConfig):
     """贝果运行上限、入箱和仓库清理设置；按账号、应用组隔离。"""
 
@@ -389,10 +407,12 @@ class BagelConfig(ApplicationConfig):
     def low_priority_items(self, value: dict[str, tuple[str, ...]]) -> None:
         """保存低优先级物品；只接受已知类型和品质，品质为空的类型不保存。"""
         _check_low_priority_items(value)
-        self.update('low_priority_items', {
-            name: [quality for quality in ITEM_QUALITIES[name] if quality in qualities]
-            for name, qualities in value.items() if qualities
-        })
+        items = {}
+        for name, qualities in value.items():
+            valid = [quality for quality in ITEM_QUALITIES[name] if quality in qualities]
+            if valid:
+                items[name] = valid
+        self.update('low_priority_items', items)
 
     @property
     def low_priority_mode(self) -> str:
@@ -587,12 +607,13 @@ class BagelConfig(ApplicationConfig):
         """
         if self.clean_mode != CLEAN_MODE_CUSTOM:
             return DEFAULT_CLEAN_FILTER_GROUPS
-        steps = self.clean_steps
+        # 按原顺序逐步过滤，混合步骤中的门禁卡只保留实际存在的品质。
+        steps = [group for step in self.clean_steps for group in scope_groups([step])]
         if self.uses_keycard:
             steps = [
                 BagelCleanStep(tuple(name for name in step.types if name not in KEYCARD_KEEP_TYPES), step.qualities)
                 for step in steps
-                if not step.types or any(name not in KEYCARD_KEEP_TYPES for name in step.types)
+                if any(name not in KEYCARD_KEEP_TYPES for name in step.types)
             ]
         return tuple(
             tuple(f'筛选-{name}' for name in (*step.types, *step.qualities))
@@ -605,7 +626,7 @@ class BagelConfig(ApplicationConfig):
             return []
         return [
             index for index, step in enumerate(self.clean_steps, start=1)
-            if step.types and all(name in KEYCARD_KEEP_TYPES for name in step.types)
+            if all(name in KEYCARD_KEEP_TYPES for name in step.types) and scope_groups([step])
         ]
 
     def _parse_step(self, value: object) -> BagelCleanStep:
@@ -705,6 +726,8 @@ class BagelConfig(ApplicationConfig):
                 raise ValueError('自定义出售每一步都要同时选择类型和品质')
             for step in steps:
                 self._step_dict(step)
+            if self.is_warehouse_sell and not scope_groups(steps):
+                raise ValueError('自定义出售还没选要卖的品质')
             if not self.is_warehouse_sell and not self.sell_items:
                 raise ValueError('旧范围中的「其他」和不支持的品质不自动迁移，请重新选择出售范围或改用默认')
         elif not self.is_warehouse_sell:

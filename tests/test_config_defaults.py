@@ -190,6 +190,44 @@ def test_safe_sell_disk_and_keycard_qualities(empty_work_dir: Path) -> None:
         config.validate()
 
 
+def test_legacy_warehouse_keycard_scope(empty_work_dir: Path) -> None:
+    from bagel.config import BagelCleanStep, BagelConfig
+
+    config = BagelConfig(0, 'legacy_warehouse')
+    config.sell_mode = 'warehouse'
+    config.auto_clean_warehouse = True
+    config.clean_mode = 'custom'
+    legacy = BagelCleanStep(('门禁卡',), ('C', 'B', 'A'))
+    config.clean_steps = [legacy]
+    _app, page = _open_settings(empty_work_dir, config)
+    assert not page.warehouse_sale_steps_hint.text()
+    assert '还没选' in page.warehouse_sale_validation.text()
+    assert config.clean_filter_groups() == ()
+    with pytest.raises(ValueError, match='还没选'):
+        config.validate()
+    page.close()
+
+    config.clean_steps = [legacy, BagelCleanStep(('其他', '门禁卡'), ('A', 'S'))]
+    config.validate()
+    assert config.clean_filter_groups() == (
+        ('筛选-门禁卡', '筛选-S'),
+        ('筛选-其他', '筛选-A', '筛选-S'),
+    )
+    config.mode = 'keycard'
+    assert config.keycard_skipped_steps() == []
+    assert config.clean_filter_groups() == (('筛选-其他', '筛选-A', '筛选-S'),)
+
+
+def test_low_priority_omits_filtered_empty_types(empty_work_dir: Path) -> None:
+    from bagel.config import BagelConfig
+
+    config = BagelConfig(0, 'legacy_low_priority')
+    config.low_priority_items = {'门禁卡': ('C', 'B'), '材料': ('A',)}
+    assert config.data['low_priority_items'] == {'材料': ['A']}
+    config.low_priority_items = {'门禁卡': ('A', 'S')}
+    assert config.data['low_priority_items'] == {'门禁卡': ['S']}
+
+
 def test_feedback_requires_confirmation(empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """两个反馈入口都要先确认，防止超链接控件自行跳转或重复打开浏览器。"""
     from PySide6.QtCore import QUrl

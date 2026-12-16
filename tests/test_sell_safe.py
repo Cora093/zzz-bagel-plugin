@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 from one_dragon.base.geometry.point import Point
+from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
 from one_dragon.utils import cv2_utils
 
 from bagel.operation import sell_safe
@@ -73,7 +74,7 @@ def test_preview_quality_and_verify_on_real_sell_confirm_archive() -> None:
     assert identify_preview_quality(screen, PREVIEW_CENTERS[0]) == 'Z'
     assert identify_preview_quality(screen, PREVIEW_CENTERS[1]) == 'A'
 
-    # 用缩放后的真实弹窗格心图标模拟安全箱源格（约 0.85 倍），验证正负例
+    # 直接裁剪同一弹窗的图标，单独验证数量、品质和一一匹配
     icon0 = item_vision.icon_patch(screen, PREVIEW_CENTERS[0], 26)
     icon1 = item_vision.icon_patch(screen, PREVIEW_CENTERS[1], 26)
     assert icon0 is not None and icon1 is not None
@@ -106,6 +107,23 @@ def test_preview_quality_and_verify_on_real_sell_confirm_archive() -> None:
         planned_ok[1],
     )
     assert not verify_sale_preview(screen, wrong_icon).ok
+
+
+def test_preview_icon_across_warehouse_and_confirmation() -> None:
+    """实拍安全箱下标 2 的 Z 级泡面对应弹窗下标 0，其余九组均不匹配。"""
+    screens = REPO_DIR / 'docs/materials/screens'
+    warehouse = cv2_utils.read_image(str(screens / 'warehouse_after_settle.webp'))
+    dialog = cv2_utils.read_image(str(screens / 'sell_confirm.webp'))
+    for i, center in enumerate(WAREHOUSE_SAFE_CENTERS):
+        icon = item_vision.icon_patch(warehouse, center, item_vision.STACK_ICON_HALF)
+        assert icon is not None
+        for j, target in enumerate(PREVIEW_CENTERS[:2]):
+            window = item_vision.icon_patch(dialog, target, sale_preview.PREVIEW_WINDOW_HALF)
+            score = sale_preview.preview_icon_match_score(icon, window)
+            if (i, j) == (2, 0):
+                assert score >= sale_preview.PREVIEW_ICON_MATCH_MIN
+            else:
+                assert -1 < score < sale_preview.PREVIEW_ICON_MATCH_MIN, (i, j, score)
 
 
 class _SafeSaleHarness:
@@ -148,7 +166,13 @@ class _SafeSaleHarness:
     def _click_area(self, _img, _screen, area: str, **_kwargs):
         assert area in self.visible
         self.area_clicks.append(area)
+        if area == '批量出售' and _kwargs.get('until_find_all'):
+            return self.op.round_wait(area)
         return self.op.round_success(area)
+
+    def open_sell(self) -> None:
+        assert self.step(_IDLE).result == OperationRoundResultEnum.WAIT
+        assert self.step(_EMPTY_SELL).is_success
 
     def _click_point(self, point: Point) -> None:
         self.point_clicks.append(point)
@@ -166,6 +190,31 @@ class _SafeSaleHarness:
         return result
 
 
+def test_slow_sell_bar_does_not_toggle_selected_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    slot = PlannedSaleSlot(1, WAREHOUSE_SAFE_CENTERS[1], 'S', '战术棱镜', None)
+    h = _SafeSaleHarness(monkeypatch, (slot,), safe_before=(0, 1))
+    assert h.step(_IDLE).result == OperationRoundResultEnum.WAIT
+    for _ in range(4):
+        assert h.step(set()).result == OperationRoundResultEnum.RETRY
+    assert h.step(_EMPTY_SELL).is_success
+    assert not h.point_clicks
+    assert h.step(_EMPTY_SELL).result == OperationRoundResultEnum.WAIT
+    h.changed_slots.add(1)
+    for visible in [set()] * 4 + [_EMPTY_SELL] * 4:
+        assert h.step(visible).result == OperationRoundResultEnum.WAIT
+    assert h.step(_PENDING_SELL).is_success
+    assert h.point_clicks == [slot.center]
+
+
+def test_unchanged_slot_can_retry_after_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    slot = PlannedSaleSlot(1, WAREHOUSE_SAFE_CENTERS[1], 'S', '战术棱镜', None)
+    h = _SafeSaleHarness(monkeypatch, (slot,), safe_before=(1,))
+    h.open_sell()
+    h.step(_EMPTY_SELL)
+    h.step(_EMPTY_SELL, delta=1.6)
+    assert h.point_clicks == [slot.center, slot.center]
+
+
 def test_sell_safe_items_happy_path_keeps_old_stock_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     """仅点选计划中的 2 个安全箱格、弹窗 1 对 1 通过后确认，保留格与右侧仓库旧库存零变动。"""
     planned = (
@@ -174,7 +223,7 @@ def test_sell_safe_items_happy_path_keeps_old_stock_unchanged(monkeypatch: pytes
     )
     h = _SafeSaleHarness(monkeypatch, planned, safe_before=(0, 1, 2, 3))
 
-    assert h.step(_IDLE).is_success
+    h.open_sell()
     assert h.area_clicks == ['批量出售']
 
     # 点第 1 个计划格并核对选中态
@@ -209,7 +258,7 @@ def test_sell_safe_aborts_on_preview_mismatch_without_confirming(monkeypatch: py
     h = _SafeSaleHarness(monkeypatch, planned, safe_before=(0, 1))
     h.preview_result = sale_preview.PreviewVerifyResult(False, '确认弹窗物品数不符（预期 1，实测 9）', 9)
 
-    assert h.step(_IDLE).is_success
+    h.open_sell()
     wait_res = h.step(_EMPTY_SELL)
     assert not wait_res.is_success and not wait_res.is_fail
     h.changed_slots.add(1)
@@ -227,7 +276,7 @@ def test_sell_safe_aborts_on_preview_mismatch_without_confirming(monkeypatch: py
     # 若首帧淡入未完成、第二帧恢复匹配，则正常确认出售且不留异常图
     h_ok = _SafeSaleHarness(monkeypatch, planned, safe_before=(0, 1))
     h_ok.preview_result = sale_preview.PreviewVerifyResult(False, '确认弹窗物品数不符（预期 1，实测 0）', 0)
-    assert h_ok.step(_IDLE).is_success
+    h_ok.open_sell()
     assert not h_ok.step(_EMPTY_SELL).is_fail
     h_ok.changed_slots.add(1)
     assert h_ok.step(_PENDING_SELL).is_success
@@ -245,7 +294,7 @@ def test_sell_safe_fails_if_unintended_slot_changes_or_warehouse_shrinks(monkeyp
     """点选期间其他格子意外变化、或出售后右侧仓库旧库存减少，均立即失败。"""
     planned = (PlannedSaleSlot(1, WAREHOUSE_SAFE_CENTERS[1], 'S', '战术棱镜', None),)
     h1 = _SafeSaleHarness(monkeypatch, planned, safe_before=(0, 1))
-    assert h1.step(_IDLE).is_success
+    h1.open_sell()
     wait_res1 = h1.step(_EMPTY_SELL)
     assert not wait_res1.is_success and not wait_res1.is_fail
     h1.changed_slots.update({0, 1})  # 保留格 0 意外被选中
@@ -253,7 +302,7 @@ def test_sell_safe_fails_if_unintended_slot_changes_or_warehouse_shrinks(monkeyp
     assert failed_sel.is_fail and '意外变化' in failed_sel.status
 
     h2 = _SafeSaleHarness(monkeypatch, planned, safe_before=(0, 1))
-    assert h2.step(_IDLE).is_success
+    h2.open_sell()
     wait_res2 = h2.step(_EMPTY_SELL)
     assert not wait_res2.is_success and not wait_res2.is_fail
     h2.changed_slots.add(1)
@@ -270,7 +319,7 @@ def test_selection_must_still_match_before_preview(monkeypatch: pytest.MonkeyPat
     """待售底栏仍在，但已选格被替换时不能继续点确认。"""
     planned = (PlannedSaleSlot(1, WAREHOUSE_SAFE_CENTERS[1], 'S', '战术棱镜', None),)
     h = _SafeSaleHarness(monkeypatch, planned, safe_before=(0, 1))
-    assert h.step(_IDLE).is_success
+    h.open_sell()
     h.step(_EMPTY_SELL)
     h.changed_slots.add(1)
     assert h.step(_PENDING_SELL).is_success

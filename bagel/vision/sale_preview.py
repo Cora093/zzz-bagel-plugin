@@ -44,7 +44,7 @@ _PREVIEW_QUALITY_S_MIN: float = 40.0
 _PREVIEW_QUALITY_V_MIN: float = 40.0
 
 # 确认弹窗图标搜索窗半边长与缩放档位：源格安全箱 97×116、弹窗 114×130（比例约 0.85）。
-PREVIEW_WINDOW_HALF: int = 38
+PREVIEW_WINDOW_HALF: int = 44
 _PREVIEW_SCALES: tuple[float, ...] = (0.76, 0.80, 0.84, 0.88, 0.92, 0.96)
 PREVIEW_ICON_MATCH_MIN: float = 0.60
 """确认弹窗 1 对 1 图标比对最低相关度（三通道取最小值）；实测不同物品约 0.11–0.26，同一物品 0.67–0.88。"""

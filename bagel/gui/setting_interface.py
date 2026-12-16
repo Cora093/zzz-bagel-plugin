@@ -57,6 +57,7 @@ from ..config import (
     BagelDifficulty,
     BagelMode,
     BagelSellMode,
+    scope_groups,
 )
 from ..const import APP_ID
 from ..defs import (
@@ -121,7 +122,6 @@ from .setting_widgets import (
     SettingSwitch,
     StatePill,
     ladder_flow,
-    scope_groups,
     tag_row,
 )
 
@@ -1815,6 +1815,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             for index, step in enumerate(steps)
             if not step.types or not step.qualities
         ]
+        steps = scope_groups(steps)
         if incomplete:
             validation = '出售范围不完整，无法启动。重新点选品质或改用默认'
         elif not steps:
@@ -1911,7 +1912,8 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.sale_warning.setVisible(bool(warnings))
 
         steps = self._warehouse_clean_steps()
-        sets = {name: group.qualities for group in scope_groups(steps) for name in group.types}
+        groups = scope_groups(steps)
+        sets = {name: group.qualities for group in groups for name in group.types}
         for name, ladder in self.warehouse_sale_ladders.items():
             qualities = sets.get(name, ())
             keep = uses_keycard and name in KEYCARD_KEEP_TYPES
@@ -1921,7 +1923,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             else:
                 ladder.set_state(qualities, _sale_text(qualities), warn='Z' in qualities)
         w_validation, w_warnings = self._warehouse_sale_messages(steps)
-        merged_count = len(scope_groups(steps))
+        merged_count = len(groups)
         self.warehouse_sale_steps_hint.setText(
             f'将按品质合并为 {merged_count} 步执行仓库批量出售' if merged_count else ''
         )
