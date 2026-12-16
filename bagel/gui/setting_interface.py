@@ -9,13 +9,17 @@ from one_dragon.utils import os_utils
 from one_dragon.utils.log_utils import log
 from one_dragon_qt.services.app_setting.app_setting_provider import GroupIdMixin
 from one_dragon_qt.utils.config_utils import get_prop_adapter
-from one_dragon_qt.widgets.setting_card.expand_setting_card_group import (
-    ExpandSettingCardGroup,
-)
+from one_dragon_qt.widgets.base_interface import BaseInterface
+from one_dragon_qt.widgets.fast_scroll_area import FastScrollArea
 from one_dragon_qt.widgets.setting_card.setting_card_base import SettingCardBase
-from one_dragon_qt.widgets.vertical_scroll_interface import VerticalScrollInterface
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QHideEvent, QKeyEvent, QResizeEvent, QShowEvent
+from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtGui import (
+    QCloseEvent,
+    QHideEvent,
+    QKeyEvent,
+    QResizeEvent,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -34,6 +38,7 @@ from qfluentwidgets import (
     InfoBarIcon,
     MessageBox,
     MessageBoxBase,
+    PopUpAniStackedWidget,
     PushButton,
     ScrollArea,
     SimpleCardWidget,
@@ -46,6 +51,7 @@ from qfluentwidgets.components.settings.expand_setting_card import GroupSeparato
 from .. import time_limit, usage
 from ..config import (
     STRATEGY_DEFAULTS,
+    BagelCleanMode,
     BagelCleanStep,
     BagelDifficulty,
     BagelMap,
@@ -90,14 +96,15 @@ from ..defs import (
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
 from .setting_widgets import (
     WARN_TEXT_COLORS,
+    AdvancedSection,
     AutoSaleSwitch,
     CardsOutSelector,
     ChoiceSegment,
-    CollapseHeader,
     CountSpinBox,
     HoursSpinBox,
     MinuteSpinBox,
     ModeChoiceCard,
+    NavigationEntryCard,
     QualityHintLabel,
     QualityLadder,
     RallyMapMatrix,
@@ -270,7 +277,7 @@ _SALE_KEYS: tuple[str, ...] = ('sell_interval', 'clean_mode')
 _STOP_KEYS: tuple[str, ...] = ('max_consecutive_failures',)
 """高级设置里各分组对照 ``STRATEGY_DEFAULTS`` 判断「已修改」的配置键。"""
 _ADVANCED_KEYS: tuple[str, ...] = (*_PICKUP_KEYS, *_SALE_KEYS, *_STOP_KEYS)
-"""「高级设置」折叠行统计的配置键：三组合计。"""
+"""「高级设置」入口和二级页面统计的配置键：三组合计。"""
 _TRACKED_KEYS: tuple[str, ...] = ('auto_clean_warehouse', *_ADVANCED_KEYS)
 """页头「已修改 N 项」统计的配置键：高级设置三组，加上平铺在外面的自动出售开关。"""
 _KEY_NAMES: dict[str, str] = {
@@ -333,10 +340,8 @@ def _group_title(title: str, hint: str | None, parent: QWidget) -> QWidget:
     return widget
 
 
-_ADVANCED_INDENT: int = 24
-"""高级设置下的分组相对「高级设置」折叠行的缩进。"""
 _ROW_INDENT: int = 32
-"""分组里的行相对分组标题行的缩进：行图标对齐分组标题文字。"""
+"""子行相对父行的缩进：行图标对齐父行标题文字。"""
 _ROW_TEXT_LEFT: int = 48
 """行卡标题文字的左边距：左边距 16、图标 16、间距 16。"""
 
@@ -366,7 +371,7 @@ def _panel_card(
     widgets: list[QWidget],
     body_widgets: list[QWidget],
 ) -> tuple[SimpleCardWidget, SettingCardBase]:
-    """带展开详情区的组合卡片：上方为设置行，分隔线下按需展示子面板。"""
+    """带展开详情区的组合卡片：上方为设置行，分隔线下直接展示详情内容。"""
     card = SimpleCardWidget(parent)
     card.setBorderRadius(6)
     layout = QVBoxLayout(card)
@@ -383,10 +388,10 @@ def _panel_card(
 
 
 class _GroupBody(QWidget):
-    """折叠分组里的一块自由内容。
+    """卡片里的自由内容区。
 
-    折叠组按子组件的 ``sizeHint`` 定展开高度；内容里有自动换行的文字时，默认 ``sizeHint``
-    按较窄的宽度估算，会多留空白。这里改按当前宽度计算高度。
+    内容里有自动换行的文字或流式布局时，默认 ``sizeHint`` 按较窄宽度估算，会多留空白。
+    这里改按当前宽度计算高度。
     """
 
     def sizeHint(self) -> QSize:
@@ -405,7 +410,7 @@ class _GroupBody(QWidget):
 
 
 def _group_body(parent: QWidget, left: int = _ROW_TEXT_LEFT) -> tuple[QWidget, QVBoxLayout]:
-    """折叠分组里的一块自由内容；默认左边距与分组标题文字对齐，即与组内行的图标同一层。"""
+    """卡片里的自由内容区；默认左边距与行卡标题文字对齐。"""
     body = _GroupBody(parent)
     layout = QVBoxLayout(body)
     layout.setContentsMargins(left, 14, 20, 16)
@@ -413,40 +418,60 @@ def _group_body(parent: QWidget, left: int = _ROW_TEXT_LEFT) -> tuple[QWidget, Q
     return body, layout
 
 
-def _set_pill(pill: StatePill, modified: int) -> None:
-    """有设置与默认值不同时显示「已修改 N」，否则显示「默认」。"""
-    if modified:
-        pill.set_state(f'已修改 {modified}', 'warn')
-    else:
-        pill.set_state('默认', 'ok')
+def _scroll_page(
+    content: QWidget, parent: QWidget, top_widget: QWidget | None = None,
+) -> tuple[QWidget, FastScrollArea]:
+    """垂直滚动页容器，边距与 ``VerticalScrollInterface`` 保持一致；可选固定顶栏。"""
+    page = QWidget(parent)
+    page.setObjectName('bagelScrollPage')
+    page.setStyleSheet('QWidget#bagelScrollPage { background-color: transparent; }')
+    layout = QVBoxLayout(page)
+    layout.setContentsMargins(0, 11, 0, 0)
+    layout.setSpacing(0)
+    if top_widget is not None:
+        top_wrapper = QWidget(page)
+        top_wrapper.setObjectName('bagelTopWrapper')
+        top_wrapper.setStyleSheet('QWidget#bagelTopWrapper { background-color: transparent; }')
+        top_layout = QVBoxLayout(top_wrapper)
+        top_layout.setContentsMargins(11, 0, 11, 8)
+        top_layout.setSpacing(0)
+        top_widget.setParent(top_wrapper)
+        top_layout.addWidget(top_widget)
+        layout.addWidget(top_wrapper, stretch=0)
+    scroll_area = FastScrollArea(orient=Qt.Orientation.Vertical, parent=page)
+    scroll_area.setViewportMargins(11, 0, 11, 0)
+    layout.addWidget(scroll_area, stretch=1)
+    wrapper = QWidget()
+    wrapper.setObjectName('bagelScrollWrapper')
+    wrapper.setStyleSheet('QWidget#bagelScrollWrapper { background-color: transparent; }')
+    wrapper_layout = QVBoxLayout(wrapper)
+    wrapper_layout.setContentsMargins(0, 0, 0, 11)
+    wrapper_layout.setSpacing(0)
+    content.setObjectName('bagelScrollContent')
+    content.setStyleSheet('QWidget#bagelScrollContent { background-color: transparent; }')
+    content.setParent(wrapper)
+    wrapper_layout.addWidget(content)
+    scroll_area.setWidget(wrapper)
+    return page, scroll_area
 
 
-def _group_pill(group: ExpandSettingCardGroup) -> StatePill:
-    """折叠分组标题行右侧的状态胶囊。"""
-    pill = StatePill(group)
-    group.addHeaderWidget(pill)
-    return pill
-
-
-def _on_off(value: object) -> str:
-    """摘要里的开关状态。"""
-    return '开' if value is True else '关'
-
-
-class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
-    """贝果计划设置页：常用设置平铺，高级设置默认折叠；配置按账号和应用组即时保存。"""
+class BagelSettingInterface(BaseInterface, GroupIdMixin):
+    """贝果计划设置页：主设置页平铺常用项，高级设置以独立二级页面承接；配置按账号和应用组即时保存。"""
 
     def __init__(self, ctx: ZContext, parent: QWidget | None = None) -> None:
-        """复用主窗口导航与滚动容器。"""
-        super().__init__(
-            content_widget=None,
+        """初始化设置页，布局在首次展示时延迟构建。"""
+        BaseInterface.__init__(
+            self,
             object_name='setting_interface',
             nav_text_cn='贝果计划设置',
+            nav_icon='',
             parent=parent,
         )
         self.ctx: ZContext = ctx
         self.config: BagelConfig | None = None
+        self._init: bool = False
         self._config_loaded: bool = False
+        self._sale_error: bool = False
         self._rally_read_error: str | None = None
         self._rooms: list[BagelKeycardRoom] = []
         """开房卡房间清单；房间清单随插件发布，打开设置页时读一次。"""
@@ -459,9 +484,30 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self._time_hint_timer.setInterval(30000)
         self._time_hint_timer.timeout.connect(self._refresh_time_hints)
 
-    def get_content_widget(self) -> QWidget:
-        """从上到下：页头卡、启动检查、目标、开房卡、运行、折叠的高级设置。"""
-        widget = QWidget(self)
+    def _init_layout(self) -> None:
+        """构建双页栈：主设置页 + 高级设置二级页。"""
+        if self._init:
+            return
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self._page_stack: PopUpAniStackedWidget = PopUpAniStackedWidget(self)
+        self._page_stack.aniFinished.connect(self._reset_page_positions)
+        self.main_page, self.main_scroll = _scroll_page(self._make_main_content(), self._page_stack)
+        self.advanced_page, self.advanced_scroll = _scroll_page(
+            self._make_advanced_content(),
+            self._page_stack,
+            top_widget=self._make_advanced_header(),
+        )
+        self._page_stack.addWidget(self.main_page, deltaX=-40, deltaY=0)
+        self._page_stack.addWidget(self.advanced_page, deltaX=80, deltaY=0)
+        layout.addWidget(self._page_stack)
+        self._refresh_clean_options()
+        self._init = True
+
+    def _make_main_content(self) -> QWidget:
+        """主设置页：页头卡、启动检查、目标、开房卡、运行、高级设置入口。"""
+        widget = QWidget()
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
@@ -480,24 +526,60 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         for card in self._make_run_cards(widget):
             layout.addWidget(card)
         layout.addWidget(_group_title('高级', None, widget))
-        self.advanced_header: CollapseHeader = CollapseHeader(FluentIcon.SETTING, '高级设置', widget)
-        self.advanced_header.toggled.connect(self._set_advanced_visible)
-        self.advanced_header.add_action(self._make_reset_button(self.advanced_header, _ADVANCED_KEYS, '全部恢复默认'))
-        layout.addWidget(self.advanced_header)
-        self.advanced_body: QWidget = QWidget(widget)
-        advanced = QVBoxLayout(self.advanced_body)
-        advanced.setContentsMargins(_ADVANCED_INDENT, 0, 0, 0)
-        advanced.setSpacing(4)
-        self.pickup_group: ExpandSettingCardGroup = self._make_pickup_group(self.advanced_body)
-        advanced.addWidget(self.pickup_group)
-        self.sale_group: ExpandSettingCardGroup = self._make_sale_group(self.advanced_body)
-        advanced.addWidget(self.sale_group)
-        self.stop_group: ExpandSettingCardGroup = self._make_stop_group(self.advanced_body)
-        advanced.addWidget(self.stop_group)
-        self.advanced_body.setVisible(False)
-        layout.addWidget(self.advanced_body)
+        self.advanced_entry: NavigationEntryCard = NavigationEntryCard(FluentIcon.SETTING, '高级设置', widget)
+        self.advanced_entry.clicked.connect(self._open_advanced_page)
+        self.advanced_entry.add_action(self._make_reset_button(self.advanced_entry, _ADVANCED_KEYS, '全部恢复默认'))
+        layout.addWidget(self.advanced_entry)
         layout.addStretch(1)
-        self._refresh_clean_options()
+        return widget
+
+    def _make_advanced_header(self) -> QWidget:
+        """高级设置二级页固定顶栏：返回主设置页按钮、标题与状态胶囊、全部恢复默认。"""
+        card = SimpleCardWidget()
+        card.setBorderRadius(8)
+        row = QHBoxLayout(card)
+        row.setContentsMargins(16, 12, 20, 12)
+        row.setSpacing(14)
+        self.advanced_back_button: PushButton = PushButton(FluentIcon.RETURN, '返回', card)
+        self.advanced_back_button.setToolTip('返回贝果计划设置')
+        self.advanced_back_button.setAccessibleName('返回贝果计划设置')
+        self.advanced_back_button.clicked.connect(self._close_advanced_page)
+        row.addWidget(self.advanced_back_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        title = QHBoxLayout()
+        title.setSpacing(10)
+        title.addWidget(SubtitleLabel('高级设置', card))
+        self.advanced_page_pill: StatePill = StatePill(card)
+        title.addWidget(self.advanced_page_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        title.addWidget(self._make_reset_button(card, _ADVANCED_KEYS, '全部恢复默认'), 0, Qt.AlignmentFlag.AlignVCenter)
+        title.addStretch(1)
+        text.addLayout(title)
+        self.advanced_page_hint: CaptionLabel = CaptionLabel('贝果计划 / 高级设置 · 带什么、卖什么、失败保护', card)
+        self.advanced_page_hint.setWordWrap(True)
+        text.addWidget(self.advanced_page_hint)
+        row.addLayout(text, 1)
+        return card
+
+    def _make_advanced_content(self) -> QWidget:
+        """三个分组独立折叠，页面内往返不重新创建分组。"""
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        self.pickup_section: AdvancedSection = AdvancedSection(
+            '带什么', self._make_pickup_cards(widget), self._make_reset_button(widget, _PICKUP_KEYS), widget,
+        )
+        self.sale_section: AdvancedSection = AdvancedSection(
+            '卖什么', self._make_sale_cards(widget), self._make_reset_button(widget, _SALE_KEYS), widget,
+        )
+        self.stop_section: AdvancedSection = AdvancedSection(
+            '失败保护', self._make_stop_cards(widget), self._make_reset_button(widget, _STOP_KEYS), widget,
+        )
+        self._sections: tuple[AdvancedSection, ...] = (self.pickup_section, self.sale_section, self.stop_section)
+        for section in self._sections:
+            layout.addWidget(section)
+        layout.addStretch(1)
         return widget
 
     def _make_header(self, parent: QWidget) -> QWidget:
@@ -553,11 +635,55 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             row.addWidget(editor_button, 0, Qt.AlignmentFlag.AlignTop)
         return card
 
-    def _set_advanced_visible(self, visible: bool) -> None:
-        """展开或收起高级设置下的三个分组。"""
-        self.advanced_header.set_expanded(visible)
-        self.advanced_body.setVisible(visible)
+    def is_advanced_page(self) -> bool:
+        """当前是否位于高级设置二级页面。"""
+        return self._init and self._page_stack.currentWidget() is self.advanced_page
 
+    def _reset_page_positions(self) -> None:
+        """动画结束或中断后归零页面坐标，防止连续点击造成水平偏移。"""
+        self.main_page.move(0, 0)
+        self.advanced_page.move(0, 0)
+
+    def _show_page(self, page: QWidget, animate: bool = True) -> None:
+        """切换主设置页与高级设置二级页。"""
+        if self._page_stack.currentWidget() is page:
+            return
+        # 禁用动画会绕过页面栈的中断逻辑。宿主弹出时用零时长切换，避免旧动画结束后恢复高级页。
+        page.move(0, 0)
+        self._page_stack.setCurrentWidget(page, duration=180 if animate and self.isVisible() else 0)
+
+    def _open_advanced_page(self) -> None:
+        """进入高级设置二级页面；若自定义出售存在拦截错误，自动滚到错误提示处。"""
+        self._show_page(self.advanced_page, animate=True)
+        self._reveal_sale_error()
+
+    def _reveal_sale_error(self) -> None:
+        if self.is_advanced_page() and self._sale_error:
+            self.sale_section.set_expanded(True)
+            QTimer.singleShot(0, self._scroll_to_sale_error)
+
+    def _scroll_to_sale_error(self) -> None:
+        """等二级页完成布局后，将自定义出售的拦截提示滚入可视区域。"""
+        if not self.is_advanced_page() or not self._sale_error or not self.sale_section.is_expanded():
+            return
+        content = self.advanced_scroll.widget()
+        if content is not None:
+            content.adjustSize()
+        self.advanced_scroll.ensureWidgetVisible(self.sale_validation, 0, 24)
+
+    def _close_advanced_page(self) -> None:
+        """从高级设置二级页面返回主设置页。"""
+        self._show_page(self.main_page, animate=True)
+
+    def changeEvent(self, event: QEvent) -> None:
+        """从宿主页面栈弹出时重置回主设置页，下次打开从一级页开始。"""
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ParentChange and self.parent() is None and self._init:
+            self._show_page(self.main_page, animate=False)
+            for section in self._sections:
+                section.set_expanded(True)
+            self.main_scroll.verticalScrollBar().setValue(0)
+            self.advanced_scroll.verticalScrollBar().setValue(0)
 
     def _make_target_cards(self, parent: QWidget) -> list[QWidget]:
         """目标：三张模式选择卡，拉力分图策略表，以及单图模式用的地图与难度行。"""
@@ -1272,43 +1398,35 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             dialog.exec()
             dialog.deleteLater()
 
-    def _make_pickup_group(self, parent: QWidget) -> ExpandSettingCardGroup:
+    def _make_pickup_cards(self, parent: QWidget) -> list[QWidget]:
         """带什么：蓝图优先、低出货跳过、低优先级物品。"""
-        group = ExpandSettingCardGroup(FluentIcon.DOWNLOAD, '带什么', content=' ', parent=parent)
-        group.addHeaderWidget(self._make_reset_button(group, _PICKUP_KEYS))
-        self.pickup_pill: StatePill = _group_pill(group)
-        self.blueprint_priority: SettingSwitch = SettingSwitch('蓝图优先', group)
-        self.skip_low_yield: SettingSwitch = SettingSwitch('低出货跳过', group)
+        self.blueprint_priority: SettingSwitch = SettingSwitch('蓝图优先', parent)
+        self.skip_low_yield: SettingSwitch = SettingSwitch('低出货跳过', parent)
         self.blueprint_priority.state_changed.connect(self._refresh_low_priority)
         self.skip_low_yield.state_changed.connect(self._refresh_summaries)
-        group.addSettingCards([
-            _row_card(
-                FluentIcon.DOCUMENT, '蓝图优先', '安全箱优先放蓝图', group, [self.blueprint_priority],
-                _ROW_INDENT,
-            ),
-            _row_card(
-                FluentIcon.FILTER, '低出货跳过',
-                '出货格数少的容器不搜：机械保险箱和数据机箱 3 格以内，公文包 1 格',
-                group, [self.skip_low_yield], _ROW_INDENT,
-            ),
-            *self._make_low_priority(group),
-        ])
-        return group
+        blueprint_card = _row_card(
+            FluentIcon.DOCUMENT, '蓝图优先', '安全箱优先放蓝图', parent, [self.blueprint_priority],
+        )
+        skip_card = _row_card(
+            FluentIcon.FILTER, '低出货跳过',
+            '出货格数少的容器不搜：机械保险箱和数据机箱 3 格以内，公文包 1 格',
+            parent, [self.skip_low_yield],
+        )
+        return [blueprint_card, skip_card, self._make_low_priority_card(parent)]
 
-    def _make_low_priority(self, parent: QWidget) -> list[QWidget]:
-        """低优先级物品：一行选方案；自定义时下面多一块，每种类型点一个品质上限。"""
+    def _make_low_priority_card(self, parent: QWidget) -> SimpleCardWidget:
+        """低优先级物品：顶部选方案，下方直接展示默认范围或自定义品质阶梯。"""
         self.low_priority_selector: SchemeSelector = SchemeSelector('低优先级物品方案', parent)
         self.low_priority_selector.state_changed.connect(self._on_low_priority_mode_changed)
-        row = _row_card(
-            FluentIcon.UNPIN, '低优先级物品', '不挤占安全箱', parent, [self.low_priority_selector], _ROW_INDENT,
-        )
         self.low_priority_default: QWidget
-        self.low_priority_default, default = _group_body(parent, _ROW_INDENT + _ROW_TEXT_LEFT)
-        default.addWidget(CaptionLabel('默认：' + '；'.join(
+        self.low_priority_default, default = _group_body(parent, _ROW_TEXT_LEFT)
+        default_label = CaptionLabel('默认：' + '；'.join(
             f'{name} {_quality_text(qualities)}' for name, qualities in DEFAULT_LOW_PRIORITY_ITEMS.items()
-        ), self.low_priority_default))
+        ), self.low_priority_default)
+        default_label.setWordWrap(True)
+        default.addWidget(default_label)
         self.low_priority_custom: QWidget
-        self.low_priority_custom, custom = _group_body(parent, _ROW_INDENT + _ROW_TEXT_LEFT)
+        self.low_priority_custom, custom = _group_body(parent, _ROW_TEXT_LEFT)
         custom.setSpacing(10)
         hint = CaptionLabel(
             '选中的物品先进背包，最后安全箱有空位再放入。点字母选中或取消。',
@@ -1324,19 +1442,38 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             )
             self.low_priority_ladders[name] = ladder
         custom.addWidget(ladder_flow(list(self.low_priority_ladders.values()), self.low_priority_custom))
-        return [row, self.low_priority_default, self.low_priority_custom]
+        card, _header = _panel_card(
+            FluentIcon.UNPIN, '低优先级物品', '不挤占安全箱', parent,
+            [self.low_priority_selector], [self.low_priority_default, self.low_priority_custom],
+        )
+        return card
 
     def _low_priority_items(self) -> dict[str, tuple[str, ...]]:
         """已保存的低优先级物品；手改成非对象时按空处理，启动校验会拦下。"""
         value = {} if self.config is None else self.config.low_priority_items
         return dict(value) if type(value) is dict else {}
 
+    def _low_priority_summary(self) -> str:
+        """只列实际生效的品质，蓝图优先时不展示暂时停用的蓝图规则。"""
+        config = self.config
+        if config is None:
+            return '未设置'
+        if config.low_priority_mode == CLEAN_MODE_CUSTOM and type(config.low_priority_items) is not dict:
+            return '未设置'
+        items = config.active_low_priority_items
+        names = [name for name in LOW_PRIORITY_TYPES if items.get(name)]
+        if not names:
+            return '未设置'
+        if len(names) > 2:
+            return f'{len(names)} 类'
+        return '、'.join(f'{name} {_quality_text(items[name])}' for name in names)
+
     def _blueprint_locked(self) -> bool:
         """蓝图优先开启时，蓝图一行不可选。"""
         return self.config is not None and self.config.blueprint_priority is True
 
     def _refresh_low_priority(self) -> None:
-        """按方案显示或隐藏品质选择，刷新各类型的选中品质和分组摘要。"""
+        """按方案显示或隐藏品质选择，刷新各类型的选中品质和状态摘要。"""
         custom = self.low_priority_selector.currentRouteKey() == CLEAN_MODE_CUSTOM
         self.low_priority_custom.setVisible(custom)
         self.low_priority_default.setVisible(not custom)
@@ -1374,73 +1511,43 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self.config.low_priority_items = items
         self._refresh_low_priority()
 
-    def _low_priority_summary(self) -> str:
-        """低优先级物品的摘要：没有选中时写未设置，两类以内写明品质，再多只写类数。"""
-        if self.config is None:
-            return '未设置'
-        items = self.config.active_low_priority_items if type(self.config.low_priority_items) is dict else {}
-        limited = [name for name in LOW_PRIORITY_TYPES if items.get(name)]
-        if not limited:
-            return '未设置'
-        if len(limited) <= 2:
-            return '、'.join(f'{name} {_quality_text(items[name])}' for name in limited)
-        return f'{len(limited)} 类'
-
-    def _make_stop_group(self, parent: QWidget) -> ExpandSettingCardGroup:
+    def _make_stop_cards(self, parent: QWidget) -> list[QWidget]:
         """失败保护：连续失败上限。"""
-        group = ExpandSettingCardGroup(FluentIcon.CERTIFICATE, '失败保护', content=' ', parent=parent)
-        group.addHeaderWidget(self._make_reset_button(group, _STOP_KEYS))
-        self.stop_pill: StatePill = _group_pill(group)
-        self.failure_count: CountSpinBox = CountSpinBox(1, 10, group)
+        self.failure_count: CountSpinBox = CountSpinBox(1, 10, parent)
         self.failure_count.setAccessibleName('连续失败次数')
         self.failure_count.valueChanged.connect(lambda _value: self._refresh_summaries())
-        group.addSettingCard(_row_card(
+        return [_row_card(
             FluentIcon.HISTORY, '连续失败上限', '连续失败到上限就结束；成功一局清零',
-            group, [self.failure_count, BodyLabel('次', group)], _ROW_INDENT,
-        ))
-        return group
+            parent, [self.failure_count, BodyLabel('次', parent)],
+        )]
 
-    def _make_sale_group(self, parent: QWidget) -> ExpandSettingCardGroup:
-        """卖什么：出售间隔和出售范围；自动出售关闭时只有一句说明。开关在「运行」里。"""
-        group = ExpandSettingCardGroup(FluentIcon.TAG, '卖什么', content=' ', parent=parent)
-        group.addHeaderWidget(self._make_reset_button(group, _SALE_KEYS))
-        self.sale_pill: StatePill = _group_pill(group)
-        self.sale_children: QWidget
-        self.sale_children, children = _group_body(group)
-        interval = QHBoxLayout()
-        interval.setSpacing(8)
-        self.sell_interval: CountSpinBox = CountSpinBox(1, 999, self.sale_children)
+    def _make_sale_cards(self, parent: QWidget) -> list[QWidget]:
+        """卖什么：出售间隔与出售范围；自动出售关闭时显示提示卡。开关在主设置页「运行」里。"""
+        self.sell_interval: CountSpinBox = CountSpinBox(1, 999, parent)
         self.sell_interval.setAccessibleName('出售间隔')
         self.sell_interval.valueChanged.connect(lambda _value: self._refresh_clean_options())
-        interval.addWidget(BodyLabel('每入仓', self.sale_children))
-        interval.addWidget(self.sell_interval)
-        interval.addWidget(BodyLabel('次批量出售一次', self.sale_children))
-        interval.addStretch(1)
-        children.addLayout(interval)
-        scope_header = QHBoxLayout()
-        scope_header.setSpacing(20)
-        scope_header.addWidget(StrongBodyLabel('出售范围', self.sale_children))
-        self.clean_mode: SchemeSelector = SchemeSelector('出售方案', self.sale_children)
+        self.sell_interval_card: SettingCardBase = _row_card(
+            FluentIcon.SYNC, '出售间隔', '失败局带回物品也计入', parent,
+            [BodyLabel('每入仓', parent), self.sell_interval, BodyLabel('次批量出售一次', parent)],
+        )
+        self.clean_mode: SchemeSelector = SchemeSelector('出售方案', parent)
         self.clean_mode.state_changed.connect(self._on_clean_mode_changed)
-        scope_header.addWidget(self.clean_mode)
-        scope_header.addStretch(1)
-        children.addLayout(scope_header)
-        self.default_scope: QWidget = self._make_default_scope(self.sale_children)
-        children.addWidget(self.default_scope)
-        self.custom_scope: QWidget = self._make_custom_scope(self.sale_children)
-        children.addWidget(self.custom_scope)
-        self.sale_disabled: QWidget
-        self.sale_disabled, disabled = _group_body(group)
-        disabled.addWidget(CaptionLabel('自动出售已关闭', self.sale_disabled))
-        group.addSettingCards([self.sale_children, self.sale_disabled])
-        return group
+        self.default_scope: QWidget = self._make_default_scope(parent)
+        self.custom_scope: QWidget = self._make_custom_scope(parent)
+        self.sale_scope_card: SimpleCardWidget
+        self.sale_scope_header: SettingCardBase
+        self.sale_scope_card, self.sale_scope_header = _panel_card(
+            FluentIcon.TAG, '出售范围', '', parent,
+            [self.clean_mode], [self.default_scope, self.custom_scope],
+        )
+        self.sale_disabled_card: SettingCardBase = _row_card(
+            FluentIcon.TAG, '自动出售已关闭', '在主设置页「运行」中开启后可配置出售间隔与范围', parent, [],
+        )
+        return [self.sell_interval_card, self.sale_scope_card, self.sale_disabled_card]
 
     def _make_default_scope(self, parent: QWidget) -> QWidget:
         """默认方案：一张步骤表和一行保留说明，步骤与实际出售共用业务常量。"""
-        widget = QWidget(parent)
-        column = QVBoxLayout(widget)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(12)
+        widget, column = _group_body(parent, _ROW_TEXT_LEFT)
         table = QGridLayout()
         table.setHorizontalSpacing(16)
         table.setVerticalSpacing(12)
@@ -1462,10 +1569,8 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         return widget
 
     def _make_custom_scope(self, parent: QWidget) -> QWidget:
-        """自定义出售：每种类型一排品质阶梯，下面是分几步、无法启动的原因和风险提示。"""
-        widget = QWidget(parent)
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(0, 0, 0, 0)
+        """自定义出售：每种类型一排品质阶梯，下面是无法启动的原因和风险提示。"""
+        widget, layout = _group_body(parent, _ROW_TEXT_LEFT)
         layout.setSpacing(10)
         hint = CaptionLabel(
             '点字母选中或取消', widget,
@@ -1545,11 +1650,15 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         return validation, warnings
 
     def _refresh_clean_options(self) -> None:
-        """刷新出售区的可见部分、各类型阶梯、步数与提示，再刷新摘要和启动检查。"""
+        """刷新出售区的可见部分、各类型阶梯与提示，再刷新摘要和启动检查。"""
         enabled = self.auto_clean_switch.isChecked()
         custom = self.clean_mode.currentRouteKey() == CLEAN_MODE_CUSTOM
-        self.sale_children.setVisible(enabled)
-        self.sale_disabled.setVisible(not enabled)
+        self.sell_interval_card.setVisible(enabled)
+        self.sale_scope_card.setVisible(enabled)
+        self.sale_disabled_card.setVisible(not enabled)
+        self.sale_scope_header.setContent(
+            BagelCleanMode.CUSTOM.value.desc if custom else '按默认两步方案出售，保留金色蓝图'
+        )
         self.default_scope.setVisible(not custom)
         self.custom_scope.setVisible(custom)
         steps = [] if self.config is None else self.config.clean_steps
@@ -1566,55 +1675,65 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
             else:
                 ladder.set_state(qualities, _sale_text(qualities), warn='Z' in qualities)
         validation, warnings = self._sale_messages(steps)
+        # 仅在新增错误时定位，避免刷新配置或修改其他分组时反复抢走滚动位置。
+        previous_error = self._sale_error
+        self._sale_error = enabled and custom and bool(validation)
         self.sale_validation.setText(validation)
         self.sale_validation.setVisible(bool(validation))
         self.sale_warning.setText('\n'.join(warnings))
         self.sale_warning.setVisible(bool(warnings))
         self._refresh_summaries()
         self._refresh_status()
+        if self._sale_error and not previous_error:
+            self._reveal_sale_error()
 
     def _modified(self, keys: tuple[str, ...]) -> int:
         """``keys`` 里与默认值不同的设置个数。"""
         assert self.config is not None
         return sum(getattr(self.config, key) != STRATEGY_DEFAULTS[key] for key in keys)
 
-
     def _refresh_summaries(self) -> None:
-        """刷新自动出售行、三个分组、高级设置入口和页头的摘要与状态胶囊。"""
+        """刷新自动出售行、高级设置入口与二级页、三个分组和页头的摘要与状态胶囊。"""
         if self.config is None:
             return
         config = self.config
         enabled = config.auto_clean_warehouse is True
         if enabled:
             scope = '自定义范围' if config.clean_mode == CLEAN_MODE_CUSTOM else '默认范围'
-            self.sale_card.setContent(f'每入仓 {config.sell_interval} 次批量出售一次 · {scope}')
+            sale_summary = f'每入仓 {config.sell_interval} 次批量出售一次 · {scope}'
         else:
-            self.sale_card.setContent('只入仓，不出售')
-        self.pickup_group.card.setContent(
-            f'蓝图优先 {_on_off(config.blueprint_priority)} · 低出货跳过 {_on_off(config.skip_low_yield)}'
-            f' · 低优先级物品 {self._low_priority_summary()}'
+            sale_summary = '只入仓，不出售'
+        self.sale_card.setContent(sale_summary)
+        self.sale_section.set_summary('出售范围未设置完整，无法启动' if self._sale_error else sale_summary)
+        blueprint = '开' if config.blueprint_priority else '关'
+        skip = '开' if config.skip_low_yield else '关'
+        self.pickup_section.set_summary(
+            f'蓝图优先 {blueprint} · 低出货跳过 {skip} · 低优先级物品 {self._low_priority_summary()}'
         )
-        if enabled:
-            scope = '自定义范围' if config.clean_mode == CLEAN_MODE_CUSTOM else '默认范围'
-            self.sale_group.card.setContent(f'每入仓 {config.sell_interval} 次批量出售一次 · {scope}')
-        else:
-            self.sale_group.card.setContent('自动出售已关闭')
-        self.stop_group.card.setContent(f'连续失败 {config.max_consecutive_failures} 次后结束')
+        self.stop_section.set_summary(f'连续失败 {config.max_consecutive_failures} 次后结束')
         changed: list[str] = []
-        for pill, keys, name in (
-            (self.pickup_pill, _PICKUP_KEYS, '带什么'),
-            (self.sale_pill, _SALE_KEYS, '卖什么'),
-            (self.stop_pill, _STOP_KEYS, '失败保护'),
+        for section, keys, name in (
+            (self.pickup_section, _PICKUP_KEYS, '带什么'),
+            (self.sale_section, _SALE_KEYS, '卖什么'),
+            (self.stop_section, _STOP_KEYS, '失败保护'),
         ):
             count = self._modified(keys)
-            _set_pill(pill, count)
+            section.set_modified_count(count)
             if count:
                 changed.append(name)
-        if changed:
-            self.advanced_header.summary.set_full_text(f'{"、".join(changed)}有改动')
+        if self._sale_error:
+            self.advanced_entry.summary.set_full_text('卖什么配置未完成，点击进入修改')
+        elif changed:
+            self.advanced_entry.summary.set_full_text(f'{"、".join(changed)}有改动')
         else:
-            self.advanced_header.summary.set_full_text('带什么 · 卖什么 · 失败保护　一般不用改')
-        _set_pill(self.advanced_header.pill, self._modified(_ADVANCED_KEYS))
+            self.advanced_entry.summary.set_full_text('带什么 · 卖什么 · 失败保护　一般不用改')
+        advanced_modified = self._modified(_ADVANCED_KEYS)
+        self.advanced_entry.pill.set_modified_count(advanced_modified)
+        self.advanced_page_pill.set_modified_count(advanced_modified)
+        if changed:
+            self.advanced_page_hint.setText(f'贝果计划 / 高级设置 · {"、".join(changed)}有改动')
+        else:
+            self.advanced_page_hint.setText('贝果计划 / 高级设置 · 带什么、卖什么、失败保护')
         for button, keys in self._reset_buttons:
             button.setVisible(self._modified(keys) > 0)
         total = self._modified(_TRACKED_KEYS)
@@ -1677,8 +1796,9 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self._refresh_target()
 
     def on_interface_shown(self) -> None:
-        """进入页面后绑定当前账号和应用组。"""
+        """进入页面后初始化布局并绑定当前账号和应用组。"""
         super().on_interface_shown()
+        self._init_layout()
         self.init_config()
 
     def init_config(self) -> None:
@@ -1725,12 +1845,3 @@ class BagelSettingInterface(VerticalScrollInterface, GroupIdMixin):
         self._refresh_low_priority()
         self._config_loaded = True
         self._sync_time_cards()
-        if (
-            self.config.auto_clean_warehouse
-            and self.config.clean_mode == CLEAN_MODE_CUSTOM
-            and self._sale_messages(self.config.clean_steps)[0]
-        ):
-            # 自定义出售无法启动时直接展开，让用户看到原因和阶梯。
-            self._set_advanced_visible(True)
-            if not self.sale_group.isExpand:
-                self.sale_group.setExpand(True)

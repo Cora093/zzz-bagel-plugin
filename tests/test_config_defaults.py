@@ -118,12 +118,19 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     page.low_priority_ladders['材料'].quality_clicked.emit('S')
     page.low_priority_ladders['材料'].quality_clicked.emit('C')
     assert config.low_priority_items == {'材料': ('C', 'S')}
+    assert '材料 C、S' in page.pickup_section.summary.toolTip()
+    config.low_priority_items = {'材料': ('C', 'S'), '蓝图': ('C', 'B')}
+    page.init_config()
+    app.processEvents()
+    app.processEvents()
+    assert '蓝图 B 及以下' not in page.pickup_section.summary.toolTip()
     assert not page.low_priority_ladders['蓝图'].isEnabled()
     page.blueprint_priority.setChecked(False)
     app.processEvents()
     assert config.blueprint_priority is False and page.low_priority_ladders['蓝图'].isEnabled()
+    assert '蓝图 B 及以下' in page.pickup_section.summary.toolTip()
 
-    # 清空自定义后重开设置页仍保留自定义，且高级区域展开、切默认再切回不覆盖空列表
+    # 清空自定义后重开设置页仍保留自定义，入口摘要标出异常，切默认再切回不覆盖空列表
     config2 = BagelConfig(0, 'test_group_2')
     config2.clean_mode = 'custom'
     config2.low_priority_items = {'材料': ('C',)}
@@ -138,7 +145,10 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     app, page2 = _open_settings(empty_work_dir, config2)
     assert config2.low_priority_items == {} and page2.low_priority_selector.currentRouteKey() == 'custom'
     assert config2.clean_steps == []
-    assert page2.sale_group.isExpand and page2.advanced_header.is_expanded() and not page2.advanced_body.isHidden()
+    assert not page2.is_advanced_page()
+    assert '卖什么' in page2.advanced_entry.summary._full_text
+    page2._open_advanced_page()
+    assert page2.is_advanced_page() and not page2.sale_validation.isHidden()
     page2.clean_mode.setCurrentItem('default')
     page2.clean_mode.setCurrentItem('custom')
     assert config2.clean_steps == []
@@ -150,6 +160,187 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     app.processEvents()
     warning = page2.sale_warning.text()
     assert '门禁卡' not in warning and '「其他」' in warning and '金色和红色蓝图' in warning
+
+
+def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
+    """高级设置走二级页面入口，三组内容默认展开；两页独立保留滚动位置。"""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from bagel.config import STRATEGY_DEFAULTS, BagelConfig
+
+    config = BagelConfig(0, 'test_group_nav')
+    config.max_consecutive_failures = 8
+    app, page = _open_settings(empty_work_dir, config)
+    host = QWidget()
+    host.resize(960, 560)
+    layout = QVBoxLayout(host)
+    layout.addWidget(page)
+    host.show()
+    app.processEvents()
+
+    assert not page.is_advanced_page()
+
+    # 点击入口卡上的「全部恢复默认」不应跳入二级页面
+    entry_reset = next(btn for btn, _keys in page._reset_buttons if btn.parent() is page.advanced_entry)
+    assert not entry_reset.isHidden()
+    QTest.mouseClick(entry_reset, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    app.processEvents()
+    assert not page.is_advanced_page()
+    assert config.max_consecutive_failures == STRATEGY_DEFAULTS['max_consecutive_failures']
+
+    main_scroll = page.main_scroll.verticalScrollBar()
+    main_scroll.setValue(main_scroll.maximum())
+    main_position = main_scroll.value()
+    assert main_position > 0
+
+    # 按下后拖出卡片取消点击，右键同样不能进入。
+    outside = QPoint(-10, 28)
+    QTest.mousePress(page.advanced_entry, Qt.MouseButton.LeftButton, pos=QPoint(40, 28))
+    QTest.mouseMove(page.advanced_entry, outside)
+    QTest.mouseRelease(page.advanced_entry, Qt.MouseButton.LeftButton, pos=outside)
+    assert not page.is_advanced_page()
+    QTest.mouseClick(page.advanced_entry, Qt.MouseButton.RightButton, pos=QPoint(40, 28))
+    app.processEvents()
+    assert not page.is_advanced_page()
+
+    QTest.mouseClick(page.advanced_entry, Qt.MouseButton.LeftButton, pos=QPoint(40, 28))
+    QTest.qWait(220)
+    assert page.is_advanced_page()
+    assert page.blueprint_priority.isVisible()
+    assert page.sell_interval.isVisible()
+    assert page.failure_count.isVisible()
+
+    # 二级页内刷新配置仍停留在二级页
+    page.init_config()
+    app.processEvents()
+    assert page.is_advanced_page()
+
+    # 在同一次设置会话内往返时保留滚动位置，避免修改页尾选项时反复从头查找。
+    scroll = page.advanced_scroll.verticalScrollBar()
+    scroll.setValue(scroll.maximum())
+    position = scroll.value()
+    assert position > 0
+
+    QTest.mouseClick(page.advanced_back_button, Qt.MouseButton.LeftButton)
+    QTest.qWait(220)
+    assert not page.is_advanced_page()
+    assert main_scroll.value() == main_position
+
+    QTest.mouseClick(page.advanced_entry, Qt.MouseButton.LeftButton, pos=QPoint(40, 28))
+    QTest.qWait(220)
+    assert page.is_advanced_page()
+    assert scroll.value() == position
+    page.sale_section.set_expanded(False)
+    page.stop_section.set_expanded(False)
+    assert not page.sell_interval.isVisible() and not page.failure_count.isVisible()
+    QTest.mouseClick(page.advanced_back_button, Qt.MouseButton.LeftButton)
+    QTest.qWait(220)
+    assert not page.is_advanced_page()
+
+    # 有阻止启动的配置时，错误定位优先于上次的滚动位置。
+    config.clean_mode = 'custom'
+    config.clean_steps = []
+    page.init_config()
+    app.processEvents()
+    app.processEvents()
+    scroll.setValue(0)
+    page._open_advanced_page()
+    QTest.qWait(220)
+    assert page.is_advanced_page()
+    assert page.sell_interval.isVisible() and not page.failure_count.isVisible()
+    viewport = page.advanced_scroll.viewport()
+    message = page.sale_validation
+    assert message.isVisible()
+    assert viewport.rect().contains(message.rect().translated(message.mapTo(viewport, QPoint())))
+
+    host.close()
+
+
+def test_pop_during_advanced_transition(empty_work_dir: Path) -> None:
+    """宿主在入场动画结束前弹出设置页，旧动画不能把再次打开的页面切回高级设置。"""
+    from one_dragon_qt.widgets.base_interface import BaseInterface
+    from one_dragon_qt.widgets.page_stack_wrapper import PageStackWrapper
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from bagel.config import BagelConfig
+
+    _, page = _open_settings(empty_work_dir, BagelConfig(0, 'test_group_pop'))
+    host = PageStackWrapper(BaseInterface('test', '测试', ''))
+    host.resize(960, 560)
+    host.show()
+    host.push_setting('贝果计划', page)
+    QTest.qWait(230)
+    page.main_scroll.ensureWidgetVisible(page.advanced_entry)
+    QTest.mouseClick(page.advanced_entry, Qt.MouseButton.LeftButton)
+    assert page.is_advanced_page()
+    page.stop_section.set_expanded(False)
+    host.reset_to_root()
+    assert not page.is_advanced_page()
+
+    host.push_setting('贝果计划', page)
+    QTest.qWait(250)
+    assert not page.is_advanced_page()
+    assert page.stop_section.is_expanded()
+    assert page.main_scroll.verticalScrollBar().value() == 0
+    host.reset_to_root()
+    host.close()
+
+
+def test_advanced_sections_keep_state_and_refresh_summary(empty_work_dir: Path) -> None:
+    """收起与恢复默认互不触发，往返保留分组状态，关闭自动出售后不再显示旧间隔。"""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from bagel.config import STRATEGY_DEFAULTS, BagelConfig
+
+    config = BagelConfig(0, 'test_group_sections')
+    config.max_consecutive_failures = 8
+    app, page = _open_settings(empty_work_dir, config)
+    page._open_advanced_page()
+    page.resize(720, 640)
+    page.show()
+    app.processEvents()
+    stop = page.stop_section
+    sale = page.sale_section
+    QTest.mouseClick(stop.header, Qt.MouseButton.LeftButton, pos=QPoint(20, 18))
+    assert not page.failure_count.isVisible() and stop.summary.isVisible()
+    assert '8 次' in stop.summary.text() and '已修改' in stop.pill.text()
+    assert page.blueprint_priority.isVisible() and page.sell_interval.isVisible()
+
+    reset = next(button for button, keys in page._reset_buttons if keys == ('max_consecutive_failures',))
+    QTest.mouseClick(reset, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    app.processEvents()
+    assert stop.summary.isVisible() and '默认' in stop.pill.text()
+    assert f"{STRATEGY_DEFAULTS['max_consecutive_failures']} 次" in stop.summary.text()
+
+    QTest.mouseClick(sale.header, Qt.MouseButton.LeftButton, pos=QPoint(sale.header.width() - 16, 18))
+    assert not page.sell_interval.isVisible()
+    page.hide()
+    page._close_advanced_page()
+    page.auto_clean_switch.setChecked(False)
+    page._open_advanced_page()
+    page.show()
+    app.processEvents()
+    assert stop.summary.isVisible() and sale.summary.isVisible()
+    assert '不出售' in sale.summary.text()
+    sale.header.click()
+    assert page.sale_disabled_card.isVisible() and not page.sell_interval.isVisible()
+
+    # 高级页保持打开时重新加载配置，只有出现阻止启动的错误才自动展开。
+    sale.header.click()
+    config.auto_clean_warehouse = True
+    config.clean_mode = 'custom'
+    config.clean_steps = []
+    page.init_config()
+    for _ in range(3):
+        app.processEvents()
+    assert page.sale_validation.isVisible() and stop.summary.isVisible()
+    page.close()
 
 
 def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:
