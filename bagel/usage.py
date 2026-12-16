@@ -14,6 +14,9 @@ from .defs import (
     CLEAN_TYPES,
     KEYCARD_TOPUP,
     LOW_PRIORITY_TYPES,
+    MAPS,
+    RALLY_ACTION_KEYCARD,
+    RALLY_ACTION_RUN,
     STOP_MODE_CLOCK,
 )
 from .time_limit import format_span
@@ -25,7 +28,7 @@ if TYPE_CHECKING:
 
 ROLE_HINT: str = (
     '推荐角色：安比、11号、琉音、青衣。'
-    '**不推荐有特殊移动方式的角色**，如叶瞬光、塞维里安。这类角色可能让导航和定位出错。'
+    '**不推荐有特殊移动方式的角色，可能会提高失败率**，如蕾米埃尔、赛维里安等。'
 )
 LOADOUT_HINT: str = (
     '首次入场前，程序把背包和安全箱里的物品转存到仓库，并卸下装备。'
@@ -72,6 +75,19 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
                 '选「结束任务」时，任务结束。选「自动购买」时，每个房间补到 3 张，**会花齿轮硬币**。'
                 '买满「本次最多买」或仓库没有空位时不再买。',
             ),
+        ),
+    ),
+    (
+        '拉力模式',
+        (
+            ('三图随机', '入场选择「拉力调查模式」（固定高危），局内自动识别随机到的地图与出生点。'),
+            ('默认路线', '三张地图默认都跑刀，城郊幻境还会开房卡。绮梦沙滩和商业步道的跑刀路线默认开启，仅在拉力模式生效。'),
+            (
+                '按图策略',
+                '每张地图可分别选择跑刀、开房卡或跳过；同一地图可同时开启跑刀与开房卡，'
+                '**同一个出生点两种路线都开启时优先使用跑刀路线**。',
+            ),
+            ('未开路线置灰', '某张地图在路线编辑器中未开启对应模式的路线时，该选项置灰无法开启；设为跳过的地图抽到后会退出重开。'),
         ),
     ),
     (
@@ -123,29 +139,26 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         '何时结束',
         (
-            ('成功局数上限', '走完路线并入仓计成功 1 局，带回 0 件也算。填 0 表示不限。启用时间条件时不判定。'),
-            ('连续失败上限', '连续失败达到上限就停止，成功一局后清零。'),
             (
-                '指定时刻结束',
-                '填 HH:mm，程序按启动时刻找下一个该时刻；距离启动超过 12 小时会拒绝启动。'
-                '到点后跑完当前这局再停，成功、失败、出生点没开路线都算一整局。',
+                '结束条件（三选一）',
+                '设置页「运行」里按局数、指定时刻、运行时长三选一；切换时各自填过的值会保留。',
+            ),
+            ('按局数', '走完路线并入仓计成功 1 局，带回 0 件也算。填 0 表示不限。'),
+            (
+                '指定时刻',
+                '填 HH:mm，程序按启动时刻找下一个该时刻（1 分钟～24 小时内）；超过 12 小时或不足 5 分钟会在设置页与日志提醒，不拒绝启动。'
+                '到点后跑完当前这局回入口正常结束，成功、失败、出生点没开路线都算一整局。',
             ),
             (
-                '运行时长结束',
-                '从应用启动算起，精确到分钟，0.01～12 小时，暂停和等待也照算，到点后跑完当前这局再停。'
-                '两种时间条件二选一，都关掉就不限时。',
+                '运行时长',
+                '从应用启动算起，精确到分钟，0.1～24 小时（步进 0.5），跑满后跑完当前这局结束；超过 12 小时提醒确认。',
             ),
             (
                 '到点后的行为',
                 '时间条件只在本该开下一局或买卡时生效：到点后不再买卡、不再入场，'
-                '跑完当前这局就正常结束。',
+                '连续失败上限、门禁卡用完和出错停止仍然按原规则生效。',
             ),
-            (
-                '时间条件优先于成功局数',
-                '启用任何一种时间条件后，成功局数上限不再判定，会一直跑到时间到；'
-                '连续失败上限、门禁卡用完和出错停止仍然按原规则生效。'
-                '两种时间条件都不启用时，才按成功局数上限停。',
-            ),
+            ('连续失败上限', '连续失败达到上限就停止，成功一局后清零。'),
             ('提前停止', '退出、入仓、出售或返回出错，或仓库满了存不进去时，程序停止。'),
         ),
     ),
@@ -173,7 +186,39 @@ def log_start(
         '不限（时间条件接管）' if time_limited
         else (str(config.max_success_rounds) if config.max_success_rounds else '不限')
     )
-    if config.is_keycard:
+    is_rally = getattr(config, 'is_rally', False) is True
+    uses_keycard = getattr(config, 'uses_keycard', config.is_keycard) is True
+    if is_rally:
+        plan_parts: list[str] = []
+        rally_modes = config.rally_map_modes
+        for map_id in MAPS:
+            actions = rally_modes.get(map_id, ())
+            if not actions:
+                label = '跳过'
+            else:
+                names = [
+                    '跑刀' if action == RALLY_ACTION_RUN else '开房卡'
+                    for action in actions
+                    if action in (RALLY_ACTION_RUN, RALLY_ACTION_KEYCARD)
+                ]
+                label = '+'.join(names)
+            plan_parts.append(f'{map_id}({label})')
+        room_suffix = f' · 房间 {"、".join(room_names or config.keycard_rooms)}' if uses_keycard else ''
+        log.info(
+            '贝果计划：拉力模式 · %s · %s%s · 成功局数上限 %s · 连续失败上限 %s',
+            config.run_difficulty, ' / '.join(plan_parts), room_suffix,
+            limit, config.max_consecutive_failures,
+        )
+        if uses_keycard:
+            reserve = f'每个房间保留 {config.keycard_reserve} 张；' if config.keycard_reserve > 0 else ''
+            if config.auto_buy_keycard:
+                log.info(
+                    '%s卡用完后：自动购买，每次补到 %s 张可用，本次最多买 %s 张。',
+                    reserve, KEYCARD_TOPUP, config.buy_keycard_limit,
+                )
+            else:
+                log.info('%s卡用完后：不再去对应房间（无剩余跑刀路线时结束任务）。', reserve)
+    elif config.is_keycard:
         log.info(
             '贝果计划：开房卡 · %s%s · 房间 %s · 成功局数上限 %s · 连续失败上限 %s',
             config.map_name, config.run_difficulty, '、'.join(room_names or config.keycard_rooms),
@@ -215,15 +260,17 @@ def log_start(
             log.info('第 %s 步：%s %s', index, types, qualities)
         skipped = config.keycard_skipped_steps()
         if skipped:
-            log.info('开房卡模式不卖门禁卡：第 %s 步只含门禁卡，整步跳过。', '、'.join(map(str, skipped)))
-        elif config.is_keycard and custom:
-            log.info('开房卡模式不卖门禁卡：已从出售范围中去掉门禁卡。')
+            log.info('已启用开房卡，不卖门禁卡：第 %s 步只含门禁卡，整步跳过。', '、'.join(map(str, skipped)))
+        elif uses_keycard and custom:
+            log.info('已启用开房卡，不卖门禁卡：已从出售范围中去掉门禁卡。')
         if custom and any('筛选-其他' in areas and '筛选-S' in areas for areas in groups):
             log.warning('出售范围包含「其他」的 S 品质：金色蓝图和 S 品质材料也会卖掉。')
     else:
         log.info('自动出售：关闭，只入仓。')
     log.info('首次入场会清空携带物：背包和安全箱里的物品转存到仓库，再卸下装备。')
-    if config.is_keycard:
+    if is_rally:
+        log.info('抽到设为跳过的地图或未开启对应路线的出生点时，退出重开，不计成功也不计失败。')
+    elif config.is_keycard:
         log.info('抽到的出生点没开去已选房间的入口段时，退出重开，不计成功也不计失败。')
     else:
         log.info('抽到没开路线的出生点时，退出重开，不计成功也不计失败。')
@@ -244,7 +291,9 @@ def log_time_limit(plan: TimeLimitPlan | None) -> None:
     else:
         log.info('结束条件：运行时长 %s，%s。', format_span(plan.planned_seconds), plan.describe(now))
     if plan.is_long:
-        log.warning('贝果预计运行 %s，超过 8 小时，请确认不是填错。', format_span(plan.planned_seconds))
+        log.warning('贝果预计运行 %s，超过 12 小时，请确认是否为次日或填错。', format_span(plan.planned_seconds))
+    elif plan.is_soon:
+        log.warning('贝果预计 %s 后停止（不足 5 分钟），可能跑完第 1 局就结束。', format_span(plan.planned_seconds))
     log.info('成功局数上限本次不参与判定，一直跑到结束时间；连续失败上限、门禁卡用完、出错停止仍然生效。')
     log.info('到点后跑完当前这局再停：不再买卡、不再入场。')
 

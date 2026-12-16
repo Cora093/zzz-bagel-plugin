@@ -1,7 +1,7 @@
-"""时间结束条件：指定时刻（``HH:mm``）或运行时长（小时）二选一。
+"""时间结束条件：按局数、指定时刻（``HH:mm``）或运行时长（小时）三选一。
 
 纯时间计算，不依赖 one_dragon 与 Qt：app 用它算截止时刻和停止原因，设置页用同一套
-函数显示预计停止时间，两处口径不会分家。判定点只拿 ``TimeLimitPlan.deadline`` 和
+函数显示预计停止时间与提醒，两处口径不会分家。判定点只拿 ``TimeLimitPlan.deadline`` 和
 ``reason``，不自己拼文案。
 
 时间口径是墙钟：运行时长从整个应用启动算起，暂停、等待、入场准备都照算；系统时间被
@@ -18,21 +18,13 @@ from .defs import (
     LONG_RUN_WARN_SECONDS,
     MAX_RUN_HOURS,
     MIN_RUN_HOURS,
+    SOON_STOP_WARN_SECONDS,
     STOP_MODE_CLOCK,
     STOP_MODE_DURATION,
-    TIME_LIMIT_MAX_SECONDS,
 )
 
 _CLOCK_PATTERN = re.compile(r'(\d{1,2})\s*[:：]\s*(\d{1,2})')
 """抄写时刻常见全角冒号，一起接受；其他字符（含多余文字）一律视为非法。"""
-
-
-class TimeLimitTooLong(ValueError):
-    """指定时刻距离启动超过上限。
-
-    不静默截短到上限再跑：启动时机异常（系统时间不对、填错时刻）时报错结束，
-    避免「本来想跑 8 小时、结果被截成 12 小时」这种看不出原因的行为。
-    """
 
 
 def parse_clock(text: str) -> tuple[int, int] | None:
@@ -69,12 +61,13 @@ def next_occurrence(now: datetime, hour: int, minute: int) -> datetime:
 
 
 def default_clock(now: datetime) -> tuple[int, int]:
-    """启用指定时刻时填的默认值：当前时刻之后的第一个整点。"""
-    return (now.hour + 1) % 24, 0
+    """首次启用指定时刻时的默认整点：至少在当前时刻 1 小时之后，避免临近整点仅剩几分钟。"""
+    offset = 2 if (now.minute > 0 or now.second > 0 or now.microsecond > 0) else 1
+    return (now.hour + offset) % 24, 0
 
 
 def clamp_hours(hours: float) -> float:
-    """把小时数夹进输入范围；手改配置越界时也按边界算，不拒绝整次运行。"""
+    """将小时数夹在合法范围内，供内部时长换算兜底；启动校验由 ``BagelConfig.validate`` 负责。"""
     return min(max(hours, MIN_RUN_HOURS), MAX_RUN_HOURS)
 
 
@@ -114,7 +107,9 @@ class TimeLimitPlan:
     reason: str
     """到点后的停止原因，写进应用结果、日志和运行记录。"""
     is_long: bool
-    """预计运行超过 ``LONG_RUN_WARN_SECONDS``。"""
+    """预计运行超过 ``LONG_RUN_WARN_SECONDS``（12 小时）。"""
+    is_soon: bool = False
+    """指定时刻距离启动不足 ``SOON_STOP_WARN_SECONDS``（5 分钟）。"""
 
     @property
     def deadline_seconds(self) -> float:
@@ -128,10 +123,10 @@ class TimeLimitPlan:
 
     @property
     def stop_text(self) -> str:
-        """推送摘要里的结束条件：写明是哪一种到点，只写时刻或时长分不清。"""
+        """总结与推送里的结束原因：写明是指定时刻到点还是运行时长已满。"""
         if self.mode == STOP_MODE_CLOCK:
             return f'指定时刻 {self.deadline:%H:%M} 到点'
-        return f'运行时长 {format_span(self.planned_seconds)}已满'
+        return f'运行时长 {format_span(self.planned_seconds)} 已满'
 
     def remaining_seconds(self, now: datetime) -> float:
         """离到点还有多少秒；已过点为负数。"""
@@ -153,7 +148,8 @@ def plan_stop(
     """按配置算本次运行的结束计划。
 
     Args:
-        start: 应用启动时刻。指定时刻模式按 ``now`` 找下一个该时刻，运行时长模式按 ``start`` 加时长。
+        start: 应用启动时刻。指定时刻模式按 ``now`` 找下一个该时刻（天然在 24 小时内），
+            运行时长模式按 ``start`` 加时长。
         now: 当前时刻；启动校验刚通过时与 ``start`` 相同，设置页做预览时也填当前时刻。
         mode: ``''`` / ``clock`` / ``duration``。
         stop_at_time: 指定时刻模式的 ``HH:mm``。
@@ -161,22 +157,15 @@ def plan_stop(
 
     Returns:
         结束计划；未启用或时刻文本无法解析时返回 None（启动校验会先拦下非法配置）。
-
-    Raises:
-        TimeLimitTooLong: 指定时刻距离启动超过上限；调用方应把它当作启动失败。
     """
+    is_soon = False
     if mode == STOP_MODE_CLOCK:
         clock = parse_clock(stop_at_time)
         if clock is None:
             return None
         deadline = next_occurrence(now, *clock)
         planned = (deadline - start).total_seconds()
-        if planned > TIME_LIMIT_MAX_SECONDS:
-            limit_hours = TIME_LIMIT_MAX_SECONDS // 3600
-            raise TimeLimitTooLong(
-                f'指定时刻 {format_clock(*clock)} 距离启动还有 {format_span(planned)}，'
-                f'超过 {limit_hours} 小时，将拒绝启动；请改填启动后 {limit_hours} 小时内的时刻'
-            )
+        is_soon = 0 < planned < SOON_STOP_WARN_SECONDS
         reason = f'已到指定时间 {format_clock(*clock)}'
     elif mode == STOP_MODE_DURATION:
         minutes = duration_minutes(max_run_hours)
@@ -191,26 +180,32 @@ def plan_stop(
         deadline=deadline,
         reason=reason,
         is_long=planned > LONG_RUN_WARN_SECONDS,
+        is_soon=is_soon,
     )
 
 
 def hint_text(plan: TimeLimitPlan | None, now: datetime) -> tuple[str, bool]:
-    """设置页卡片里提示行的文案和是否标红。
+    """设置页提示行的文案和是否需要提醒标色。
 
     Args:
-        plan: 当前启用条件的计划；未启用或配置不可用为 None。
+        plan: 当前启用条件的计划；配置不可用时为 None。
         now: 当前时刻。
 
     Returns:
-        (文案, 是否标红)。超过 8 小时时文案里带上预计运行时长，用红字提醒可能填错。
+        (文案, 是否提醒)。超过 12 小时或指定时刻不足 5 分钟时返回提醒态，但不拒绝启动。
     """
     if plan is None:
         return '填入合法的时刻或时长后开始计时', True
     description = plan.describe(now)
     if plan.is_long:
+        limit_hours = LONG_RUN_WARN_SECONDS // 3600
         return (
-            f'{description}；本次预计运行 {format_span(plan.planned_seconds)}，'
-            '超过 8 小时，请确认不是填错',
+            f'{description}，超过 {limit_hours} 小时请确认',
+            True,
+        )
+    if plan.is_soon:
+        return (
+            f'{description}，不足 5 分钟可能只跑 1 局',
             True,
         )
     return description, False

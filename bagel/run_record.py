@@ -22,6 +22,21 @@ class BagelRunRecord(AppRunRecord):
             self.data = {}
         self.data.pop('collection', None)
 
+    @property
+    def auction_coin_claimed_dt(self) -> str:
+        """最近一次完成拍卖大亨每日竞拍硬币领取的游戏日期（YYYYMMDD）。"""
+        value = self.get('auction_coin_claimed_dt', '')
+        return value if isinstance(value, str) else ''
+
+    @property
+    def is_auction_coin_claimed_today(self) -> bool:
+        """今天（按游戏区服刷新时间）是否已完成拍卖大亨每日竞拍硬币领取检查。"""
+        return self.auction_coin_claimed_dt == self.get_current_dt()
+
+    def mark_auction_coin_claimed(self) -> None:
+        """记录当天已完成拍卖大亨每日竞拍硬币领取检查。"""
+        self.update('auction_coin_claimed_dt', self.get_current_dt())
+
     def save(self) -> None:
         """原子替换记录，写入失败时保留原文件并向调用者报错。"""
         if not self._ensure_write_path_ready():

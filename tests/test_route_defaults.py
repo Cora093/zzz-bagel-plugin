@@ -28,6 +28,18 @@ def test_blackwater_defaults_on_first_use(tmp_path: Path) -> None:
     assert catalog.validate_run_selection('黑水基地') == len(BLACKWATER_ENABLED)
 
 
+def test_rally_defaults_only_apply_to_rally(tmp_path: Path) -> None:
+    """两条拉力专属路线默认开启，单图跑刀不计入这两个出生点。"""
+    catalog = BagelRouteStore(Mock(), data_dir=tmp_path).load_catalog()
+    for spawn_id, route_id, map_id in (
+        ('suburb_rally_south', '绮梦沙滩-拉力跑刀', '城郊幻境'),
+        ('janus_commercial_walk', '商业步道-拉力', '雅努斯幻境'),
+    ):
+        ref = catalog.active_ref(spawn_id)
+        assert ref is not None and ref.route_id == route_id
+        assert catalog.active_count(map_id, '高危', rally=True) == catalog.active_count(map_id, '高危') + 1
+
+
 def test_upgrade_enables_defaults_only_for_unrecorded_spawns(tmp_path: Path) -> None:
     """升级时只给没有记录的出生点开启默认路线，用户关掉的出生点保持关闭。"""
     settings = {
@@ -35,6 +47,7 @@ def test_upgrade_enables_defaults_only_for_unrecorded_spawns(tmp_path: Path) -> 
         'active_routes': {
             'janus_video_store': None,
             'blackwater_warehouse_sw': None,
+            'suburb_rally_south': None,
         },
     }
     (tmp_path / 'route_settings.yml').write_text(yaml.safe_dump(settings, allow_unicode=True), encoding='utf-8')
@@ -49,6 +62,8 @@ def test_upgrade_enables_defaults_only_for_unrecorded_spawns(tmp_path: Path) -> 
     written = yaml.safe_load((tmp_path / 'route_settings.yml').read_text(encoding='utf-8'))
     assert written['active_routes']['blackwater_warehouse_ne']['route_id'] == '仓储区右上角-默认'
     assert written['active_routes']['blackwater_warehouse_sw'] is None
+    assert written['active_routes']['suburb_rally_south'] is None
+    assert written['active_routes']['janus_commercial_walk']['route_id'] == '商业步道-拉力'
 
 
 def test_blackwater_hard_rejects_when_only_hazard_spawns_enabled(

@@ -97,6 +97,7 @@ DEFAULT_LOW_PRIORITY_ITEMS: dict[str, tuple[str, ...]] = {
 # 低出货跳过：路线点类型 -> 出货格数上限，不超过上限就直接关面板，不搬运也不全部拾取。
 LOW_YIELD_SKIP_MAX: dict[str, int] = {
     'mechanical_safe': 3,
+    'mechanical_safe_optional': 3,
     'data_chassis': 3,
     'briefcase': 1,
 }
@@ -108,25 +109,46 @@ LOW_YIELD_FIRST_ITEM_SKIP: dict[str, tuple[int, str, str]] = {
 # 按第 1 格判断时，从数清格数起最多等这么久让第 1 格确认；超时就放弃这条规则照常搜查。
 LOW_YIELD_FIRST_ITEM_WAIT_SECONDS: float = 3.0
 
-# 运行模式：跑刀零携带进雅努斯幻境；开房卡零携带进城郊幻境高危，刷仓库里的门禁卡，只搜一个房间。
+# 运行模式：跑刀零携带进单图；开房卡刷仓库门禁卡；拉力模式三图随机高危，按各图策略执行跑刀、开房卡或跳过。
 MODE_RUN: str = 'run'
 MODE_KEYCARD: str = 'keycard'
-MODES: tuple[str, ...] = (MODE_RUN, MODE_KEYCARD)
+MODE_RALLY: str = 'rally'
+MODES: tuple[str, ...] = (MODE_RUN, MODE_KEYCARD, MODE_RALLY)
 DEFAULT_MODE: str = MODE_RUN
 
 MAP_JANUS: str = '雅努斯幻境'
 MAP_OUTSKIRTS: str = '城郊幻境'
 MAP_BLACKWATER: str = '黑水基地'
+MAP_RALLY: str = '拉力调查模式'
+"""选图页最下方的拉力调查模式入口名称；实际局内会随机进入三张地图之一。"""
 MAPS: tuple[str, ...] = (MAP_JANUS, MAP_OUTSKIRTS, MAP_BLACKWATER)
-SELECT_PAGE_MAPS: tuple[str, ...] = (MAP_OUTSKIRTS, MAP_JANUS, MAP_BLACKWATER)
-"""选图页左栏的地图，按页面从上到下排列，每张在 ``贝果-选图`` 有同名区域。"""
-#: 开房卡模式固定的难度。
+SELECT_PAGE_MAPS: tuple[str, ...] = (MAP_OUTSKIRTS, MAP_JANUS, MAP_BLACKWATER, MAP_RALLY)
+"""选图页左栏的地图与模式入口，按页面从上到下排列，每项在 ``贝果-选图`` 有同名区域。"""
+#: 开房卡与拉力模式固定的难度。
 KEYCARD_DIFFICULTY: str = DIFFICULTY_HAZARD
+RALLY_DIFFICULTY: str = DIFFICULTY_HAZARD
+#: 拉力模式单张地图可选的执行方式；空元组表示跳过，同时开启跑刀与开房卡时同出生点优先跑刀。
+RALLY_ACTION_RUN: str = 'run'
+RALLY_ACTION_KEYCARD: str = 'keycard'
+RALLY_ACTIONS: tuple[str, ...] = (RALLY_ACTION_RUN, RALLY_ACTION_KEYCARD)
+DEFAULT_RALLY_MAP_MODES: dict[str, tuple[str, ...]] = {
+    MAP_JANUS: (RALLY_ACTION_RUN,),
+    MAP_OUTSKIRTS: (RALLY_ACTION_RUN, RALLY_ACTION_KEYCARD),
+    MAP_BLACKWATER: (RALLY_ACTION_RUN,),
+}
 #: 每种模式的默认地图：配置缺 ``map`` 时用。跑刀可选全部地图；开房卡的地图跟着房间走，
 #: 只能选登记了房间的地图，由启动检查和设置页对照房间清单确认。
-MODE_DEFAULT_MAPS: dict[str, str] = {MODE_RUN: MAP_JANUS, MODE_KEYCARD: MAP_OUTSKIRTS}
+MODE_DEFAULT_MAPS: dict[str, str] = {
+    MODE_RUN: MAP_JANUS,
+    MODE_KEYCARD: MAP_OUTSKIRTS,
+    MODE_RALLY: MAP_JANUS,
+}
 #: 每种模式当前可选的难度。
-MODE_DIFFICULTIES: dict[str, tuple[str, ...]] = {MODE_RUN: DIFFICULTIES, MODE_KEYCARD: (KEYCARD_DIFFICULTY,)}
+MODE_DIFFICULTIES: dict[str, tuple[str, ...]] = {
+    MODE_RUN: DIFFICULTIES,
+    MODE_KEYCARD: (KEYCARD_DIFFICULTY,),
+    MODE_RALLY: (RALLY_DIFFICULTY,),
+}
 #: 点按交互键 F 的按住时长（秒）：拾取、普通箱、门、全部拾取、电子保险箱都用它。
 #: 点按期间输入通道忙，按得越短越早能做下一个动作；碎步前进短按 0.08 秒也能被识别。
 INTERACT_TAP_SECONDS: float = 0.05
@@ -138,17 +160,16 @@ KEYCARD_TOPUP: int = 3
 KEYCARD_BUY_LIMIT_DEFAULT: int = 10
 KEYCARD_BUY_LIMIT_MAX: int = 999
 
-# 时间结束条件：指定时刻或运行时长二选一；空串表示不启用，两张卡都关时用。
+# 结束条件：空串表示按局数（默认）、clock 指定时刻、duration 运行时长，三选一互斥。
 STOP_MODE_OFF: str = ''
 STOP_MODE_CLOCK: str = 'clock'
 STOP_MODE_DURATION: str = 'duration'
 STOP_MODES: tuple[str, ...] = (STOP_MODE_OFF, STOP_MODE_CLOCK, STOP_MODE_DURATION)
-#: 运行时长从整个应用启动算起（不是首次入场），暂停、等待、入场准备都照算。
-TIME_LIMIT_MAX_SECONDS: int = 12 * 60 * 60
-"""从启动算起的硬上限：指定时刻取「下一个该时刻」也要封顶 12 小时。"""
-LONG_RUN_WARN_SECONDS: int = 8 * 60 * 60
-"""预计运行超过这么久就提醒：设置页提示行标红、启动日志告警，不弹窗。"""
-#: 启用运行时长时的默认值，以及输入允许的范围（小时）。
+#: 预计运行超过 12 小时提醒确认（不拒绝启动，兼容通宵与跨日挂机）。
+LONG_RUN_WARN_SECONDS: int = 12 * 60 * 60
+#: 指定时刻距启动不足 5 分钟时提醒可能只跑 1 局就结束。
+SOON_STOP_WARN_SECONDS: int = 5 * 60
+#: 运行时长默认小时数与允许范围（0.1 小时 = 6 分钟，上限 24 小时与指定时刻窗口对齐）。
 DEFAULT_MAX_RUN_HOURS: float = 2.0
-MIN_RUN_HOURS: float = 0.01
-MAX_RUN_HOURS: float = 12.0
+MIN_RUN_HOURS: float = 0.1
+MAX_RUN_HOURS: float = 24.0
