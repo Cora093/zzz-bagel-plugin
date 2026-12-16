@@ -67,6 +67,7 @@ from ..defs import (
     CLEAN_MODE_DEFAULT,
     CLEAN_QUALITIES,
     CLEAN_TYPES,
+    ITEM_QUALITIES,
     MAPS,
     MAX_RUN_HOURS,
     MIN_RUN_HOURS,
@@ -161,6 +162,10 @@ class MinuteSpinBox(CountSpinBox):
         super().__init__(0, 59, parent, width=width)
         self.hour_box: CountSpinBox = hour_box
         self.setSingleStep(self.STEP_MINUTES)
+
+    def textFromValue(self, value: int) -> str:
+        """分钟与保存的时刻格式一致，整点显示 00。"""
+        return f'{value:02d}'
 
     def stepBy(self, steps: int) -> None:
         """按 15 分钟一格走，并把结果拆回小时和分钟。
@@ -401,14 +406,11 @@ class QualityLadder(QWidget):
     )
     """未选中按钮的配色：亮色、暗色主题各一组，依次为文字、底色和边框。"""
 
-    def __init__(
-        self, name: str, parent: QWidget, note: str = '', *, qualities: tuple[str, ...] = CLEAN_QUALITIES,
-    ) -> None:
+    def __init__(self, name: str, parent: QWidget, note: str = '') -> None:
         """
         Args:
             name: 物品类型，显示在左侧。
             note: 类型名下方的小字说明，例如「其他」包含哪些物品；空串表示没有。
-            qualities: 可选品质，默认显示所有品质。
         """
         super().__init__(parent)
         self.setFixedWidth(self.WIDTH)
@@ -431,6 +433,7 @@ class QualityLadder(QWidget):
         buttons.setSpacing(3)
         self._buttons: dict[str, QPushButton] = {}
         button_width = 30
+        qualities = ITEM_QUALITIES.get(name, CLEAN_QUALITIES)
         # 只显示 S/Z 的类型也与上方同品质按钮对齐。
         for quality in CLEAN_QUALITIES:
             if quality not in qualities:
@@ -495,7 +498,7 @@ def scope_groups(steps: list[BagelCleanStep]) -> list[BagelCleanStep]:
     for item_type in CLEAN_TYPES:
         qualities = tuple(
             quality
-            for quality in CLEAN_QUALITIES
+            for quality in ITEM_QUALITIES.get(item_type, CLEAN_QUALITIES)
             if any(
                 item_type in step.types and quality in step.qualities for step in steps
             )

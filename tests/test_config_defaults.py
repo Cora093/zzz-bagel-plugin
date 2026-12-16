@@ -83,7 +83,8 @@ def test_legacy_clean_steps_migration_never_maps_other(
 
     config = BagelConfig(0, 'test_legacy_other')
     assert config.active_sell_items == DEFAULT_SELL_ITEMS
-    assert '材料' not in config.active_sell_items and '蓝图' not in config.active_sell_items
+    assert config.active_sell_items['材料'] == ('C', 'B', 'A', 'S')
+    assert '蓝图' not in config.active_sell_items
 
     config.clean_mode = 'custom'
     config.clean_steps = [
@@ -163,7 +164,12 @@ def test_safe_sell_disk_and_keycard_qualities(empty_work_dir: Path) -> None:
     config.clean_mode = 'custom'
     config.clean_steps = [BagelCleanStep(('门禁卡', '其他'), ('C', 'B', 'A', 'S'))]
     assert config.sell_items == {'门禁卡': ('S',)}
+    config.update('low_priority_items', {'门禁卡': 'S'})
+    assert config.active_low_priority_items == {'门禁卡': ('S',)}
     _app, page = _open_settings(empty_work_dir, config)
+    for ladders in (page.low_priority_ladders, page.warehouse_sale_ladders):
+        buttons = ladders['门禁卡'].findChildren(QPushButton, 'ladderButton')
+        assert [button.text() for button in buttons] == ['S', 'Z']
     for name in ('门禁卡', '数据存盘'):
         buttons = page.sale_ladders[name].findChildren(QPushButton, 'ladderButton')
         assert [button.text() for button in buttons] == ['S', 'Z']
@@ -398,7 +404,7 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
 
     # 窗口足够宽时，默认出售范围的类型和品质应同行，避免标签各占一行。
     tags = page.default_scope.findChildren(QLabel, 'scopeTag')
-    assert [tag.text() for tag in tags] == ['贵重物品', '战术棱镜', 'C', 'B', 'A', 'S']
+    assert [tag.text() for tag in tags] == ['贵重物品', '战术棱镜', '材料', 'C', 'B', 'A', 'S']
     bounds = [tag.rect().translated(tag.mapTo(page.default_scope, QPoint())) for tag in tags]
     assert max(rect.top() for rect in bounds) <= min(rect.bottom() for rect in bounds)
 
@@ -609,7 +615,7 @@ def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pyt
     page.sell_mode_selector.setCurrentItem(SELL_MODE_SAFE)
     app.processEvents()
     page.sale_ladders['材料'].quality_clicked.emit('C')
-    assert '材料' in config.sell_items
+    assert config.sell_items['材料'] == ('B', 'A', 'S')
     page.sell_mode_selector.setCurrentItem(SELL_MODE_WAREHOUSE)
     app.processEvents()
     assert any('其他' in step.types and 'S' in step.qualities for step in config.clean_steps)
@@ -622,4 +628,4 @@ def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pyt
     app.processEvents()
     app.processEvents()
     assert config.sell_mode == SELL_MODE_SAFE and config.clean_mode == 'default' and config.sell_interval == 5
-    assert '材料' in config.sell_items
+    assert config.sell_items['材料'] == ('B', 'A', 'S')

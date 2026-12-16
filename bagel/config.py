@@ -23,6 +23,7 @@ from .defs import (
     DIFFICULTY_HARD,
     DIFFICULTY_HAZARD,
     DIFFICULTY_NORMAL,
+    ITEM_QUALITIES,
     KEYCARD_BUY_LIMIT_DEFAULT,
     KEYCARD_BUY_LIMIT_MAX,
     KEYCARD_DIFFICULTY,
@@ -49,7 +50,6 @@ from .defs import (
     SELL_MODE_SAFE,
     SELL_MODE_WAREHOUSE,
     SELL_MODES,
-    SELL_QUALITIES,
     SELL_TYPES,
     STOP_MODE_CLOCK,
     STOP_MODE_DURATION,
@@ -383,14 +383,14 @@ class BagelConfig(ApplicationConfig):
         value = self.get('low_priority_items', {})
         if type(value) is not dict:
             return value
-        return {name: _low_priority_qualities(raw) for name, raw in value.items()}
+        return {name: _low_priority_qualities(name, raw) for name, raw in value.items()}
 
     @low_priority_items.setter
     def low_priority_items(self, value: dict[str, tuple[str, ...]]) -> None:
         """保存低优先级物品；只接受已知类型和品质，品质为空的类型不保存。"""
         _check_low_priority_items(value)
         self.update('low_priority_items', {
-            name: [quality for quality in LOW_PRIORITY_QUALITIES if quality in qualities]
+            name: [quality for quality in ITEM_QUALITIES[name] if quality in qualities]
             for name, qualities in value.items() if qualities
         })
 
@@ -508,14 +508,14 @@ class BagelConfig(ApplicationConfig):
             return {}
         if type(raw) is not dict:
             return raw
-        return {name: _sell_qualities(name, raw_q) for name, raw_q in raw.items()}
+        return {name: _item_qualities(name, raw_q) for name, raw_q in raw.items()}
 
     @sell_items.setter
     def sell_items(self, value: dict[str, tuple[str, ...]]) -> None:
         """按类型校验并保存本局出售范围，品质为空的类型不保存。"""
         _check_sell_items(value)
         self.update('sell_items', {
-            name: [quality for quality in SELL_QUALITIES[name] if quality in qualities]
+            name: [quality for quality in ITEM_QUALITIES[name] if quality in qualities]
             for name, qualities in value.items() if qualities
         })
 
@@ -557,7 +557,7 @@ class BagelConfig(ApplicationConfig):
         for item_type in SELL_TYPES:
             qualities = tuple(
                 quality
-                for quality in SELL_QUALITIES[item_type]
+                for quality in ITEM_QUALITIES[item_type]
                 if any(item_type in step.types and quality in step.qualities for step in steps)
             )
             if qualities:
@@ -794,7 +794,7 @@ def _check_low_priority_items(value: object) -> None:
             raise ValueError(f'低优先级物品品质不在可选范围：{qualities}')
 
 
-def _low_priority_qualities(raw: object) -> tuple[str, ...]:
+def _low_priority_qualities(item_type: str, raw: object) -> tuple[str, ...]:
     """把一种类型存下的品质读成有序元组：旧配置的单个上限展开成该档及以下，列表按 C B A S Z 排序。
 
     不认识的值读成空，启动校验看原值会拦下。
@@ -802,10 +802,8 @@ def _low_priority_qualities(raw: object) -> tuple[str, ...]:
     if type(raw) is str:
         if raw not in LOW_PRIORITY_QUALITIES:
             return ()
-        return LOW_PRIORITY_QUALITIES[:LOW_PRIORITY_QUALITIES.index(raw) + 1]
-    if type(raw) in (list, tuple):
-        return tuple(quality for quality in LOW_PRIORITY_QUALITIES if quality in raw)
-    return ()
+        raw = LOW_PRIORITY_QUALITIES[:LOW_PRIORITY_QUALITIES.index(raw) + 1]
+    return _item_qualities(item_type, raw)
 
 
 def _check_sell_items(value: object, *, allow_legacy_keycard: bool = False) -> None:
@@ -816,13 +814,13 @@ def _check_sell_items(value: object, *, allow_legacy_keycard: bool = False) -> N
         if item_type not in SELL_TYPES:
             raise ValueError(f'出售物品类型不在可选范围：{item_type}')
         # 旧设置可能保存门禁卡 C/B/A。读取时只取有效交集，不因过时选项阻断其他有效类型。
-        allowed = CLEAN_QUALITIES if allow_legacy_keycard and item_type == '门禁卡' else SELL_QUALITIES[item_type]
+        allowed = CLEAN_QUALITIES if allow_legacy_keycard and item_type == '门禁卡' else ITEM_QUALITIES[item_type]
         if type(qualities) not in (list, tuple) or any(quality not in allowed for quality in qualities):
             raise ValueError(f'{item_type}出售品质不在可选范围：{qualities}')
 
 
-def _sell_qualities(item_type: str, raw: object) -> tuple[str, ...]:
-    """把一种类型存下的出售品质读成有序元组；不认识的值读成空，启动校验看原值会拦下。"""
+def _item_qualities(item_type: str, raw: object) -> tuple[str, ...]:
+    """低优先级与本局出售都只读取该物品实际存在的品质，不把旧配置的低品质升档。"""
     if type(raw) in (list, tuple):
-        return tuple(quality for quality in SELL_QUALITIES.get(item_type, ()) if quality in raw)
+        return tuple(quality for quality in ITEM_QUALITIES.get(item_type, ()) if quality in raw)
     return ()

@@ -95,7 +95,6 @@ from ..defs import (
     SELECT_PAGE_MAPS,
     SELL_MODE_SAFE,
     SELL_MODE_WAREHOUSE,
-    SELL_QUALITIES,
     SELL_TYPES,
     STOP_MODE_CLOCK,
     STOP_MODE_DURATION,
@@ -1611,7 +1610,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         tags = (*DEFAULT_SELL_ITEMS, *DEFAULT_SELL_ITEMS['贵重物品'])
         column.addWidget(tag_row(tags, widget))
         label = QualityHintLabel(
-            '不卖：', 'Z', ' 品质、装备、战术道具、材料、蓝图、门禁卡、数据存盘', widget,
+            '不卖：', 'Z', ' 品质、装备、战术道具、蓝图、门禁卡、数据存盘', widget,
         )
         label.setWordWrap(True)
         column.addWidget(label)
@@ -1623,8 +1622,8 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         layout.setSpacing(10)
         layout.addWidget(CaptionLabel('点击品质字母可选中或取消。', widget))
         self.sale_ladders: dict[str, QualityLadder] = {}
-        for name, qualities in SELL_QUALITIES.items():
-            ladder = QualityLadder(name, widget, qualities=qualities)
+        for name in SELL_TYPES:
+            ladder = QualityLadder(name, widget)
             ladder.quality_clicked.connect(
                 lambda quality, item_type=name: self._on_sale_clicked(item_type, quality)
             )

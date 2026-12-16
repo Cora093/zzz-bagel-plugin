@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 from one_dragon.base.geometry.point import Point
 
-from ..defs import SELL_DISK, SELL_QUALITIES
+from ..defs import ITEM_QUALITIES, SELL_DISK
 from .item_vision import (
     ITEM_TYPE_MAZE_DISK,
     QUALITY_UNKNOWN,
@@ -84,7 +84,7 @@ class PreviewVerifyResult:
 def is_sellable(mark: BagelSlotMark, sell_items: Mapping[str, Collection[str]]) -> bool:
     """判断一格物品是否命中本局出售范围；未认出类型或品质的物品一律保留。"""
     return (
-        mark.quality in SELL_QUALITIES.get(mark.item_type, ())
+        mark.quality in ITEM_QUALITIES.get(mark.item_type, ())
         and mark.quality in sell_items.get(mark.item_type, ())
     )
 

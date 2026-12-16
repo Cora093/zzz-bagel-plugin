@@ -249,6 +249,11 @@ def test_settings_three_way_stop_condition_ui_and_timer(
     app.processEvents()
     assert config.stop_mode == STOP_MODE_CLOCK
     assert config.stop_at_time == '21:00'
+    assert page.clock_minute.text() == '00'
+    for minute in ('15', '30', '45', '00'):
+        page.clock_minute.stepUp()
+        assert page.clock_minute.text() == minute
+    assert config.stop_at_time == '22:00'
     assert page.stop_rounds_pane.isHidden() and not page.stop_clock_pane.isHidden()
     assert page.clock_warn.isHidden()
 

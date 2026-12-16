@@ -99,9 +99,8 @@ DEFAULT_LOW_PRIORITY_ITEMS: dict[str, tuple[str, ...]] = {
 }
 """低优先级物品的默认方案：A 及以下的装备、战术道具和材料。首次切到自定义时也从这里开始。"""
 
-# 出售范围：只卖本局安全箱里带出的物品，仓库已有旧库存不卖。
 SELL_DISK: str = '数据存盘'
-SELL_QUALITIES: dict[str, tuple[str, ...]] = {
+ITEM_QUALITIES: dict[str, tuple[str, ...]] = {
     '贵重物品': CLEAN_QUALITIES,
     '战术棱镜': CLEAN_QUALITIES,
     '装备': CLEAN_QUALITIES,
@@ -111,13 +110,15 @@ SELL_QUALITIES: dict[str, tuple[str, ...]] = {
     '门禁卡': ('S', 'Z'),
     SELL_DISK: ('S', 'Z'),
 }
-"""仅卖本局的可选品质。仓库快速选择和低优先级物品各自使用独立范围。"""
-SELL_TYPES: tuple[str, ...] = tuple(SELL_QUALITIES)
+"""游戏物品实际存在的品质。仓库「其他」是合并筛选项，不是单独的物品类型。"""
+SELL_TYPES: tuple[str, ...] = tuple(ITEM_QUALITIES)
+"""本局安全箱允许按类型选择的物品。"""
 DEFAULT_SELL_ITEMS: dict[str, tuple[str, ...]] = {
     '贵重物品': ('C', 'B', 'A', 'S'),
     '战术棱镜': ('C', 'B', 'A', 'S'),
+    '材料': ('C', 'B', 'A', 'S'),
 }
-"""默认出售方案只卖本局 C 至 S 级贵重物品和战术棱镜，不自动选中其他类型。"""
+"""仅卖本局默认出售 C 至 S 级贵重物品、战术棱镜和材料。"""
 
 # 低出货跳过：路线点类型 -> 出货格数上限，不超过上限就直接关面板，不搬运也不全部拾取。
 LOW_YIELD_SKIP_MAX: dict[str, int] = {
