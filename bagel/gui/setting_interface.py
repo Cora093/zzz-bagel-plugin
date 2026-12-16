@@ -238,7 +238,7 @@ class _UsageDialog(MessageBoxBase):
 
 
 class NonHazardNoticeDialog(MessageBoxBase):
-    """非高危难度路线切换提示弹窗，带 10 秒强制阅读倒计时。"""
+    """非高危难度路线切换提示弹窗，倒计时结束后才能确认。"""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
@@ -252,11 +252,12 @@ class NonHazardNoticeDialog(MessageBoxBase):
         self.viewLayout.addWidget(content)
         self.hideCancelButton()
         self.setClosableOnMaskClicked(False)
-        self.remaining_seconds: int = 10
+        self.remaining_seconds: int = 3
         self.yesButton.setEnabled(False)
         self.yesButton.setText(f'确定 ({self.remaining_seconds}s)')
 
         self.timer: QTimer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self._on_tick)
         self.timer.start()
@@ -1452,7 +1453,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self._refresh_status()
 
     def _on_difficulty_changed(self, difficulty: str) -> None:
-        """保存跑刀难度；选困难或常规时弹出 10 秒倒计时路线切换提醒。开房卡与拉力固定高危，不写入。"""
+        """保存跑刀难度。雅努斯幻境选困难或常规时提醒切换路线。开房卡与拉力固定高危，不写入。"""
         if not self._config_loaded or self.config is None or self.config.is_keycard or self.config.is_rally:
             return
         self.config.difficulty = difficulty
