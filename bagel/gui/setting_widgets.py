@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from one_dragon_qt.widgets.adapter_init_mixin import AdapterInitMixin
 from PySide6 import QtCore
 from PySide6.QtCore import (
@@ -34,6 +36,7 @@ from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
     CheckBox,
+    DoubleSpinBox,
     FlowLayout,
     FluentIcon,
     FluentIconBase,
@@ -63,6 +66,8 @@ from ..defs import (
     CLEAN_QUALITIES,
     CLEAN_TYPES,
     MAPS,
+    MAX_RUN_HOURS,
+    MIN_RUN_HOURS,
     RALLY_ACTION_KEYCARD,
     RALLY_ACTION_RUN,
     RALLY_ACTIONS,
@@ -76,6 +81,9 @@ QUALITY_COLORS: dict[str, tuple[tuple[str, str, str], tuple[str, str, str]]] = {
     'Z': (('#a32849', '#ffe9ef', '#dd97aa'), ('#ffb3c6', '#4b2935', '#b56d84')),
 }
 """品质配色：亮色、暗色主题各一组，依次为文字、底色和边框。品质仍靠字母识别，不只靠颜色。"""
+
+WARN_TEXT_COLORS: tuple[str, str] = ('#a4262c', '#f0b6bb')
+"""设置页红字提醒的颜色（亮色、暗色），与启动检查的错误色一致。"""
 
 
 class QualityHintLabel(CaptionLabel):
@@ -105,13 +113,14 @@ class QualityHintLabel(CaptionLabel):
 class CountSpinBox(SpinBox, AdapterInitMixin):
     """句式中的计数输入。"""
 
-    def __init__(self, minimum: int, maximum: int, parent: QWidget) -> None:
-        """设置范围和宽度。"""
+    def __init__(self, minimum: int, maximum: int, parent: QWidget, width: int = 140) -> None:
+        """设置范围、宽度和步进。"""
         SpinBox.__init__(self, parent)
         AdapterInitMixin.__init__(self)
         self.setRange(minimum, maximum)
-        # Fluent 的两个步进按钮并排显示，须为四位数保留输入宽度。
-        self.setFixedWidth(140)
+        # Fluent 的两个步进按钮并排显示，占掉大部分宽度：宽度不够时数字会被整个裁掉，
+        # 实测 92 宽时编辑区为 0 像素，130 宽才留出两位数字的位置。
+        self.setFixedWidth(width)
         self.setKeyboardTracking(False)
         self.valueChanged.connect(self._save_value)
 
@@ -129,6 +138,77 @@ class CountSpinBox(SpinBox, AdapterInitMixin):
         """用户修改后即时保存。"""
         if self.adapter is not None:
             self.adapter.set_value(value)
+
+
+class MinuteSpinBox(CountSpinBox):
+    """停止时刻的分钟输入：每次步进走 15 分钟，越过 0/60 时带着左边的小时框一起变。
+
+    时刻是 ``HH:mm``，分钟按游戏里的整点习惯只走 00/15/30/45；手填了别的分钟值，
+    再点步进时先吸附到最近的刻度（如 37 向上到 45、向下到 30）。
+    """
+
+    STEP_MINUTES: int = 15
+
+    def __init__(self, hour_box: CountSpinBox, parent: QWidget, width: int = 130) -> None:
+        """
+        Args:
+            hour_box: 同一行的小时输入，进位、借位都写到它上面。
+            parent: 父控件。
+            width: 输入框宽度；Fluent 两个步进按钮占掉大部分，窄了会看不到数字。
+        """
+        super().__init__(0, 59, parent, width=width)
+        self.hour_box: CountSpinBox = hour_box
+        self.setSingleStep(self.STEP_MINUTES)
+
+    def stepBy(self, steps: int) -> None:
+        """按 15 分钟一格走，并把结果拆回小时和分钟。
+
+        先写小时再写分钟：两次 ``valueChanged`` 都会让页面按当前两个框保存，
+        后一次写的就是最终值，中间那次只是过渡。
+        """
+        units = (self.hour_box.value() * 60 + self.value()) / self.STEP_MINUTES
+        total = (math.floor(units) + 1 if steps > 0 else math.ceil(units) - 1) * self.STEP_MINUTES
+        total %= 24 * 60
+        self.hour_box.setValue(total // 60)
+        self.setValue(total % 60)
+
+
+class HoursSpinBox(DoubleSpinBox):
+    """运行时长输入：0.1～24 小时，两位小数，步进按 0.5 就近对齐。
+
+    不绑适配器：当前模式和值由页面统一保存，切到其他结束条件时保留上次输入。
+    """
+
+    STEP: float = 0.5
+
+    def __init__(self, parent: QWidget) -> None:
+        """设置范围、小数位和步进。"""
+        super().__init__(parent)
+        self.setRange(MIN_RUN_HOURS, MAX_RUN_HOURS)
+        self.setDecimals(2)
+        self.setSingleStep(self.STEP)
+        self.setFixedWidth(140)
+        # 手填过程中不逐字改值：半夜把 2 打成 1 就当成 1 小时开始跑，代价太大。
+        self.setKeyboardTracking(False)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        """把滚轮交给页面滚动，防止滑过输入框就改掉时长。"""
+        event.ignore()
+
+    def stepBy(self, steps: int) -> None:
+        """步进按钮吸附到 0.5 的整倍：1.25 上到 1.5、下到 1.0，1.6 上到 2.0、下到 1.5。
+
+        单纯加减 singleStep 会让 1.25、1.75 这类手填值停在半档上，步进和手填混用时
+        很难确认最终时长，所以上下都先吸附到 0.5 的整倍再走一格。
+        """
+        units = self.value() / self.STEP
+        target = (math.floor(units) + 1 if steps > 0 else math.ceil(units) - 1) * self.STEP
+        self.setValue(min(max(target, self.minimum()), self.maximum()))
+
+    def textFromValue(self, value: float) -> str:
+        """去掉末尾多余的 0：2 小时显示 2，2.25 显示 2.25。"""
+        text = super().textFromValue(value)
+        return text.rstrip('0').rstrip('.') if '.' in text else text
 
 
 class AutoSaleSwitch(SwitchButton, AdapterInitMixin):

@@ -159,3 +159,17 @@ KEYCARD_TOPUP: int = 3
 #: 自动买卡「本次最多买」的默认张数与上限。
 KEYCARD_BUY_LIMIT_DEFAULT: int = 10
 KEYCARD_BUY_LIMIT_MAX: int = 999
+
+# 结束条件：空串表示按局数（默认）、clock 指定时刻、duration 运行时长，三选一互斥。
+STOP_MODE_OFF: str = ''
+STOP_MODE_CLOCK: str = 'clock'
+STOP_MODE_DURATION: str = 'duration'
+STOP_MODES: tuple[str, ...] = (STOP_MODE_OFF, STOP_MODE_CLOCK, STOP_MODE_DURATION)
+#: 预计运行超过 12 小时提醒确认（不拒绝启动，兼容通宵与跨日挂机）。
+LONG_RUN_WARN_SECONDS: int = 12 * 60 * 60
+#: 指定时刻距启动不足 5 分钟时提醒可能只跑 1 局就结束。
+SOON_STOP_WARN_SECONDS: int = 5 * 60
+#: 运行时长默认小时数与允许范围（0.1 小时 = 6 分钟，上限 24 小时与指定时刻窗口对齐）。
+DEFAULT_MAX_RUN_HOURS: float = 2.0
+MIN_RUN_HOURS: float = 0.1
+MAX_RUN_HOURS: float = 24.0
