@@ -161,7 +161,7 @@ _BOLD_PATTERN = re.compile(r'\*\*(.+?)\*\*')
 
 
 def _linked(body: str) -> str:
-    """转义使用说明正文，把 `**…**` 渲染为粗体，并把反馈入口网址做成可点击的链接。"""
+    """转义弹窗正文，把 `**…**` 渲染为粗体，并把反馈入口网址做成可点击的链接。"""
     url = usage.ISSUES_URL
     html = _BOLD_PATTERN.sub(r'<b>\1</b>', escape(body))
     return html.replace(url, f'<a href="{url}">{url}</a>')
@@ -169,7 +169,7 @@ def _linked(body: str) -> str:
 
 def _confirm_feedback(parent: QWidget) -> None:
     """设置页和使用说明共用确认弹窗，确认后才交给系统浏览器。"""
-    dialog = MessageBox('反馈与建议', usage.FEEDBACK_CONFIRM_HINT, parent)
+    dialog = MessageBox('反馈与建议', _linked(usage.FEEDBACK_CONFIRM_HINT), parent)
     dialog.yesButton.setText('前往 GitHub')
     dialog.cancelButton.setText('取消')
     accepted = dialog.exec()
