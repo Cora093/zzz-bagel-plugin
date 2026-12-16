@@ -283,7 +283,7 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     """高级设置走二级页面入口，三组内容默认展开；两页独立保留滚动位置。"""
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QVBoxLayout, QWidget
+    from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
     from bagel.config import STRATEGY_DEFAULTS, BagelConfig
 
@@ -329,6 +329,12 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     assert page.blueprint_priority.isVisible()
     assert page.sell_mode_selector.isVisible()
     assert page.failure_count.isVisible()
+
+    # 窗口足够宽时，默认出售范围的类型和品质应同行，避免标签各占一行。
+    tags = page.default_scope.findChildren(QLabel, 'scopeTag')
+    assert [tag.text() for tag in tags] == ['贵重物品', '战术棱镜', 'C', 'B', 'A', 'S']
+    bounds = [tag.rect().translated(tag.mapTo(page.default_scope, QPoint())) for tag in tags]
+    assert max(rect.top() for rect in bounds) <= min(rect.bottom() for rect in bounds)
 
     # 二级页内刷新配置仍停留在二级页
     page.init_config()

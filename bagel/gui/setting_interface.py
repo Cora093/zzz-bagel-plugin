@@ -523,7 +523,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self._init = True
 
     def _make_main_content(self) -> QWidget:
-        """按调查入口选策略，运行条件和工具下方显示启动检查。"""
+        """主设置页依次显示页头、启动检查、调查入口与设置、运行设置和高级设置入口。"""
         widget = QWidget()
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -531,6 +531,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         layout.addWidget(self._make_header(widget))
         layout.addSpacing(6)
         self.start_check: _StartCheckCard = _StartCheckCard(widget)
+        layout.addWidget(self.start_check)
         layout.addWidget(_group_title('调查入口', None, widget))
         for card in self._make_target_cards(widget):
             layout.addWidget(card)
@@ -541,22 +542,11 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         layout.addWidget(_group_title('运行设置', None, widget))
         for card in self._make_run_cards(widget):
             layout.addWidget(card)
-        layout.addWidget(_group_title('工具与设置', None, widget))
-        self.editor_entry: NavigationEntryCard = NavigationEntryCard(FluentIcon.EDIT, '路线编辑器', widget)
-        if os_utils.run_in_exe():
-            self.editor_entry.summary.set_full_text('集成启动器暂不支持路线编辑器')
-            self.editor_entry.setEnabled(False)
-        else:
-            self.editor_entry.summary.set_full_text('管理路线、录制与试跑')
-            self.editor_entry.clicked.connect(self._open_route_editor)
-        self.editor_entry.pill.hide()
-        layout.addWidget(self.editor_entry)
+        layout.addWidget(_group_title('高级', None, widget))
         self.advanced_entry: NavigationEntryCard = NavigationEntryCard(FluentIcon.SETTING, '高级设置', widget)
         self.advanced_entry.clicked.connect(self._open_advanced_page)
         self.advanced_entry.add_action(self._make_reset_button(self.advanced_entry, _ADVANCED_KEYS, '全部恢复默认'))
         layout.addWidget(self.advanced_entry)
-        layout.addWidget(_group_title('启动检查', None, widget))
-        layout.addWidget(self.start_check)
         layout.addStretch(1)
         return widget
 
@@ -610,7 +600,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         return widget
 
     def _make_header(self, parent: QWidget) -> QWidget:
-        """页头卡：封面、标题和状态胶囊、作用范围，右侧是使用说明和反馈入口。"""
+        """页头卡：封面、标题和状态胶囊、作用范围，右侧是使用说明与路线编辑器入口。"""
         card = SimpleCardWidget(parent)
         card.setBorderRadius(8)
         row = QHBoxLayout(card)
@@ -630,19 +620,41 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         title.addWidget(SubtitleLabel('贝果计划', card))
         self.page_pill: StatePill = StatePill(card)
         title.addWidget(self.page_pill, 0, Qt.AlignmentFlag.AlignVCenter)
-        title.addWidget(self._make_reset_button(card, _TRACKED_KEYS, '全部恢复默认'), 0, Qt.AlignmentFlag.AlignVCenter)
         title.addStretch(1)
         text.addLayout(title)
+        # 恢复按钮只在配置变动后出现，放在说明行以免在窄窗口挤出右侧编辑器入口。
+        details = QHBoxLayout()
         self.page_hint: CaptionLabel = CaptionLabel(card)
         self.page_hint.setWordWrap(True)
-        text.addWidget(self.page_hint)
+        details.addWidget(self.page_hint, 1)
+        details.addWidget(self._make_reset_button(card, _TRACKED_KEYS, '全部恢复默认'))
+        text.addLayout(details)
         row.addLayout(text, 1)
         help_button = TransparentPushButton('使用说明', card)
         help_button.clicked.connect(self._show_usage)
-        row.addWidget(help_button, 0, Qt.AlignmentFlag.AlignTop)
+        title.addWidget(help_button)
         feedback_button = HyperlinkButton(usage.ISSUES_URL, '反馈与建议', card)
         feedback_button.setToolTip('到 GitHub 提 issue，反馈问题或提功能建议')
-        row.addWidget(feedback_button, 0, Qt.AlignmentFlag.AlignTop)
+        title.addWidget(feedback_button)
+        # 路线编辑器依赖源码目录与网页资源，打包运行时没有这些文件，只在源码模式提供入口。
+        if os_utils.run_in_exe():
+            hint_row = QHBoxLayout()
+            hint_row.setContentsMargins(0, 0, 0, 0)
+            hint_row.setSpacing(6)
+            icon = IconWidget(InfoBarIcon.INFORMATION, card)
+            icon.setFixedSize(16, 16)
+            hint_row.addWidget(icon)
+            hint = CaptionLabel('集成启动器暂不支持路线编辑器。', card)
+            hint.setWordWrap(True)
+            hint_row.addWidget(hint)
+            hint_widget = QWidget(card)
+            hint_widget.setLayout(hint_row)
+            hint_widget.setMinimumHeight(help_button.sizeHint().height())
+            title.addWidget(hint_widget)
+        else:
+            editor_button = PushButton('打开路线编辑器', card)
+            editor_button.clicked.connect(self._open_route_editor)
+            title.addWidget(editor_button)
         return card
 
     def is_advanced_page(self) -> bool:
@@ -1602,9 +1614,8 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         row = QHBoxLayout()
         row.setSpacing(12)
         row.addWidget(CaptionLabel('出售本局', widget))
-        row.addWidget(tag_row(tuple(DEFAULT_SELL_ITEMS.keys()), widget))
-        row.addWidget(tag_row(DEFAULT_SELL_ITEMS['贵重物品'], widget))
-        row.addStretch(1)
+        tags = (*DEFAULT_SELL_ITEMS, *DEFAULT_SELL_ITEMS['贵重物品'])
+        row.addWidget(tag_row(tags, widget), 1)
         column.addLayout(row)
         label = QualityHintLabel(
             '不卖：', 'Z', ' 品质、装备、战术道具、门禁卡、材料、蓝图，以及仓库旧库存', widget,
