@@ -153,6 +153,33 @@ def _open_settings(empty_work_dir: Path, config):
     return app, page
 
 
+def test_feedback_requires_confirmation(empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """两个反馈入口都要先确认，防止超链接控件自行跳转或重复打开浏览器。"""
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QDesktopServices
+
+    from bagel import usage
+    from bagel.config import BagelConfig
+    from bagel.gui import setting_interface as ui
+
+    open_url = Mock()
+    monkeypatch.setattr(QDesktopServices, 'openUrl', open_url)
+    confirm = Mock(side_effect=[0, 1, 0, 1])
+    monkeypatch.setattr(ui.MessageBox, 'exec', confirm)
+    _app, page = _open_settings(empty_work_dir, BagelConfig(0, 'feedback'))
+    button = next(b for b in page.findChildren(ui.HyperlinkButton) if b.text() == '反馈与建议')
+    help_dialog = ui._UsageDialog(page)
+    link = next(label for label in help_dialog.findChildren(ui.BodyLabel) if usage.ISSUES_URL in label.text())
+    assert not link.openExternalLinks()
+    for activate in (button.click, lambda: link.linkActivated.emit(usage.ISSUES_URL)):
+        activate()
+        open_url.assert_not_called()
+        activate()
+        open_url.assert_called_once_with(QUrl(usage.ISSUES_URL))
+        open_url.reset_mock()
+    assert confirm.call_count == 4
+
+
 def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) -> None:
     """默认/自定义方案切换、七类单品质勾选、蓝图优先联动、清空后重开保留自定义与开房卡出售提示。"""
     from bagel.config import BagelConfig

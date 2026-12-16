@@ -42,6 +42,7 @@ INCOMPLETE_SALE_HINT: str = '自定义出售范围没选全，任务无法启动
 ISSUES_URL: str = 'https://github.com/Cora093/zzz-bagel-plugin/issues'
 """反馈问题和功能建议的入口。"""
 FEEDBACK_HINT: str = f'反馈问题或提功能建议，请到 GitHub 提 issue：{ISSUES_URL}'
+FEEDBACK_CONFIRM_HINT: str = '问题反馈请带上问题日志和对应截图'
 FEEDBACK_ATTACH_HINT: str = '反馈问题时，请附上日志、现场截图、所用角色和设置页截图。'
 
 # 每节由标题和若干「短标题，正文」组成，正文里的 **…** 在弹窗中显示为粗体；会写进日志的常量不要用 **。第一节「开始前」用有序列表并默认展开，其余按需展开。

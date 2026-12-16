@@ -12,9 +12,10 @@ from one_dragon_qt.utils.config_utils import get_prop_adapter
 from one_dragon_qt.widgets.base_interface import BaseInterface
 from one_dragon_qt.widgets.fast_scroll_area import FastScrollArea
 from one_dragon_qt.widgets.setting_card.setting_card_base import SettingCardBase
-from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QCloseEvent,
+    QDesktopServices,
     QHideEvent,
     QKeyEvent,
     QResizeEvent,
@@ -166,6 +167,17 @@ def _linked(body: str) -> str:
     return html.replace(url, f'<a href="{url}">{url}</a>')
 
 
+def _confirm_feedback(parent: QWidget) -> None:
+    """设置页和使用说明共用确认弹窗，确认后才交给系统浏览器。"""
+    dialog = MessageBox('反馈与建议', usage.FEEDBACK_CONFIRM_HINT, parent)
+    dialog.yesButton.setText('前往 GitHub')
+    dialog.cancelButton.setText('取消')
+    accepted = dialog.exec()
+    dialog.deleteLater()
+    if accepted:
+        QDesktopServices.openUrl(QUrl(usage.ISSUES_URL))
+
+
 class _UsageDialog(MessageBoxBase):
     """按主题折叠的使用说明，不增加启动或保存操作。"""
 
@@ -208,7 +220,7 @@ class _UsageDialog(MessageBoxBase):
                 card,
             )
             text.setTextFormat(Qt.TextFormat.RichText)
-            text.setOpenExternalLinks(True)
+            text.linkActivated.connect(lambda _url: _confirm_feedback(self))
             text.setWordWrap(True)
             text.setVisible(index == 0)
             heading.toggled.connect(text.setVisible)
@@ -622,7 +634,10 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         help_button = TransparentPushButton('使用说明', card)
         help_button.clicked.connect(self._show_usage)
         title.addWidget(help_button)
-        feedback_button = HyperlinkButton(usage.ISSUES_URL, '反馈与建议', card)
+        # HyperlinkButton 绑定网址后会自动跳转，必须留空以免绕过确认。
+        feedback_button = HyperlinkButton(card)
+        feedback_button.setText('反馈与建议')
+        feedback_button.clicked.connect(lambda: _confirm_feedback(self.window()))
         feedback_button.setToolTip('到 GitHub 提 issue，反馈问题或提功能建议')
         title.addWidget(feedback_button)
         # 路线编辑器依赖源码目录与网页资源，打包运行时没有这些文件，只在源码模式提供入口。

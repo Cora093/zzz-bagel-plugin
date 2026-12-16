@@ -6,7 +6,7 @@
 
 ## 反馈与建议
 
-反馈问题或提功能建议，请到 [GitHub Issues](https://github.com/Cora093/zzz-bagel-plugin/issues) 提 issue。设置页右上角的「反馈与建议」也能打开这个页面。反馈问题时，请附上日志、程序保存的现场截图、所用角色和设置页截图。
+反馈问题或提功能建议，请到 [GitHub Issues](https://github.com/Cora093/zzz-bagel-plugin/issues) 提 issue。也可以点击设置页右上角的「反馈与建议」，确认后打开 GitHub。反馈问题时，请附上日志、程序保存的现场截图、所用角色和设置页截图。
 
 ## 开始前
 
