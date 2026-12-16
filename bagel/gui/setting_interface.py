@@ -41,6 +41,7 @@ from qfluentwidgets import (
     MessageBoxBase,
     PopUpAniStackedWidget,
     PushButton,
+    RadioButton,
     ScrollArea,
     SimpleCardWidget,
     StrongBodyLabel,
@@ -775,12 +776,19 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         rounds_col.setSpacing(6)
         rounds_row = QHBoxLayout()
         rounds_row.setSpacing(8)
-        self.success_count: CountSpinBox = CountSpinBox(0, 1000, self.stop_rounds_pane)
-        self.success_count.setAccessibleName('成功局数上限')
-        rounds_row.addWidget(BodyLabel('成功局数上限', self.stop_rounds_pane))
+        self.limit_rounds: RadioButton = RadioButton('成功完成', self.stop_rounds_pane)
+        self.limit_rounds.setAccessibleName('达到目标局数后停止')
+        self.success_count: CountSpinBox = CountSpinBox(1, 1000, self.stop_rounds_pane)
+        self.success_count.setAccessibleName('目标成功局数')
+        self.unlimited_rounds: RadioButton = RadioButton('不限局数', self.stop_rounds_pane)
+        self.limit_rounds.toggled.connect(self.success_count.setEnabled)
+        self.limit_rounds.toggled.connect(self._save_round_limit)
+        self.success_count.valueChanged.connect(self._save_round_limit)
+        rounds_row.addWidget(self.limit_rounds)
         rounds_row.addWidget(self.success_count)
-        rounds_row.addWidget(BodyLabel('局', self.stop_rounds_pane))
-        rounds_row.addWidget(CaptionLabel('（0 为不限）', self.stop_rounds_pane))
+        rounds_row.addWidget(BodyLabel('局后停止', self.stop_rounds_pane))
+        rounds_row.addSpacing(24)
+        rounds_row.addWidget(self.unlimited_rounds)
         rounds_row.addStretch(1)
         rounds_col.addLayout(rounds_row)
 
@@ -898,6 +906,23 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             self._time_setting = False
         self._sync_time_cards()
 
+    def _save_round_limit(self) -> None:
+        """不限局数仍保存为 0，输入框保留本次设置的正数，切回时可直接恢复。"""
+        if not self._config_loaded or self.config is None:
+            return
+        self.config.max_success_rounds = self.success_count.value() if self.limit_rounds.isChecked() else 0
+        self._refresh_stop_header()
+
+    def _refresh_stop_header(self) -> None:
+        """只解释当前选项的计数方式或停止时机。"""
+        if self.stop_mode_segment.currentRouteKey() != STOP_MODE_OFF:
+            hint = '到点后完成当前局再结束'
+        elif self.limit_rounds.isChecked():
+            hint = '走完路线并完成结算才算成功 1 局'
+        else:
+            hint = '连续失败达到上限时仍会停止'
+        self.stop_condition_header.setContent(hint)
+
     def _save_stop_clock(self) -> None:
         """时刻输入变化即时保存，并刷新提示行与启动检查。"""
         if not self._config_loaded or self.config is None or self._time_setting:
@@ -933,7 +958,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
                 self.max_run_hours.setValue(hours)
         finally:
             self._time_setting = False
-        self.stop_condition_header.setContent('' if mode == STOP_MODE_OFF else '到点后完成当前局再结束')
+        self._refresh_stop_header()
         self.stop_rounds_pane.setVisible(mode == STOP_MODE_OFF)
         self.stop_clock_pane.setVisible(mode == STOP_MODE_CLOCK)
         self.stop_duration_pane.setVisible(mode == STOP_MODE_DURATION)
@@ -2046,9 +2071,13 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             # 开房卡存了一张没有房间的地图（手改配置）：改到第一张有房间的地图。
             log.warning('贝果设置：开房卡没有%s的房间，已改到 %s', previous, self.config.map_name)
         self._normalize_time_settings()
+        # 切换账号或应用组时，不能把上一个账号的目标带到「不限局数」的输入框中。
+        rounds = self.config.max_success_rounds
+        self.success_count.setValue(rounds or 1)
+        self.success_count.setEnabled(rounds != 0)
+        (self.limit_rounds if rounds else self.unlimited_rounds).setChecked(True)
         self.sell_mode_selector.set_value(SELL_MODE_WAREHOUSE if self.config.is_warehouse_sell else SELL_MODE_SAFE)
         for control, field in (
-            (self.success_count, 'max_success_rounds'),
             (self.failure_count, 'max_consecutive_failures'),
             (self.sell_interval, 'sell_interval'),
             (self.auto_clean_switch, 'auto_clean_warehouse'),
