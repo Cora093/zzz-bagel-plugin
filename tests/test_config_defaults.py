@@ -156,7 +156,7 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
 
 
 def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
-    """高级设置走二级页面入口，三组内容平铺展示；返回、快捷键、重置与弹出栈行为互不干扰。"""
+    """高级设置走二级页面入口，三组内容默认展开；返回、快捷键、重置与弹出栈行为互不干扰。"""
     from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
     from PySide6.QtGui import QKeyEvent, QMouseEvent
     from PySide6.QtTest import QTest
@@ -185,7 +185,7 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     assert not page.is_advanced_page()
     assert config.max_consecutive_failures == STRATEGY_DEFAULTS['max_consecutive_failures']
 
-    # 右键不触发进入，左键进入二级页面且三组全部平铺可见
+    # 右键不触发进入，左键进入二级页面且三组默认展开
     QTest.mouseClick(page.advanced_entry, Qt.MouseButton.RightButton, pos=QPoint(40, 28))
     app.processEvents()
     assert not page.is_advanced_page()
@@ -224,6 +224,9 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     page._open_advanced_page()
     QTest.qWait(220)
     assert page.is_advanced_page()
+    page.sale_section.header.click()
+    page.stop_section.header.click()
+    assert not page.sell_interval.isVisible() and not page.failure_count.isVisible()
     app.sendEvent(
         page,
         QMouseEvent(
@@ -248,6 +251,7 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     page._open_advanced_page()
     QTest.qWait(220)
     assert page.is_advanced_page()
+    assert page.sell_interval.isVisible() and not page.failure_count.isVisible()
     viewport = page.advanced_scroll.viewport()
     message = page.sale_validation
     assert message.isVisible()
@@ -258,7 +262,61 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     page.setParent(None)
     app.processEvents()
     assert not page.is_advanced_page()
+    assert page.stop_section.header.isChecked()
     host.close()
+
+
+def test_advanced_sections_keep_state_and_refresh_summary(empty_work_dir: Path) -> None:
+    """收起与恢复默认互不触发，往返保留分组状态，关闭自动出售后不再显示旧间隔。"""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from bagel.config import STRATEGY_DEFAULTS, BagelConfig
+
+    config = BagelConfig(0, 'test_group_sections')
+    config.max_consecutive_failures = 8
+    app, page = _open_settings(empty_work_dir, config)
+    page._open_advanced_page()
+    page.resize(720, 640)
+    page.show()
+    app.processEvents()
+    stop = page.stop_section
+    sale = page.sale_section
+    QTest.mouseClick(stop.header, Qt.MouseButton.LeftButton, pos=QPoint(20, 18))
+    assert not page.failure_count.isVisible() and stop.summary.isVisible()
+    assert '8 次' in stop.summary.text() and '已修改' in stop.pill.text()
+    assert page.blueprint_priority.isVisible() and page.sell_interval.isVisible()
+
+    reset = next(button for button, keys in page._reset_buttons if keys == ('max_consecutive_failures',))
+    QTest.mouseClick(reset, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    app.processEvents()
+    assert stop.summary.isVisible() and '默认' in stop.pill.text()
+    assert f"{STRATEGY_DEFAULTS['max_consecutive_failures']} 次" in stop.summary.text()
+
+    QTest.mouseClick(sale.header, Qt.MouseButton.LeftButton, pos=QPoint(sale.header.width() - 16, 18))
+    assert not page.sell_interval.isVisible()
+    page.hide()
+    page._close_advanced_page()
+    page.auto_clean_switch.setChecked(False)
+    page._open_advanced_page()
+    page.show()
+    app.processEvents()
+    assert stop.summary.isVisible() and sale.summary.isVisible()
+    assert '不出售' in sale.summary.text()
+    sale.header.click()
+    assert page.sale_disabled_card.isVisible() and not page.sell_interval.isVisible()
+
+    # 高级页保持打开时重新加载配置，只有出现阻止启动的错误才自动展开。
+    sale.header.click()
+    config.auto_clean_warehouse = True
+    config.clean_mode = 'custom'
+    config.clean_steps = []
+    page.init_config()
+    for _ in range(3):
+        app.processEvents()
+    assert page.sale_validation.isVisible() and stop.summary.isVisible()
+    page.close()
 
 
 def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:

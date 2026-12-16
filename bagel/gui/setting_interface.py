@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -101,6 +102,7 @@ from .setting_widgets import (
     CardsOutSelector,
     ChoiceSegment,
     CountSpinBox,
+    ElidedCaption,
     HoursSpinBox,
     MinuteSpinBox,
     ModeChoiceCard,
@@ -340,20 +342,58 @@ def _group_title(title: str, hint: str | None, parent: QWidget) -> QWidget:
     return widget
 
 
-def _section_header(
-    title: str, parent: QWidget, reset_button: HyperlinkButton, first: bool = False,
-) -> tuple[QWidget, StatePill]:
-    """二级页面分组标题行：左侧标题，右侧恢复默认按钮与状态胶囊。"""
-    widget = QWidget(parent)
-    row = QHBoxLayout(widget)
-    row.setContentsMargins(2, 4 if first else 14, 0, 4)
-    row.setSpacing(8)
-    row.addWidget(StrongBodyLabel(title, widget))
-    row.addStretch(1)
-    row.addWidget(reset_button)
-    pill = StatePill(widget)
-    row.addWidget(pill)
-    return widget, pill
+class _AdvancedSection(QWidget):
+    """折叠只隐藏整组容器，保留组内由开关和方案决定的卡片可见性。"""
+
+    def __init__(
+        self, title: str, cards: list[QWidget], reset: HyperlinkButton, parent: QWidget,
+    ) -> None:
+        super().__init__(parent)
+        column = QVBoxLayout(self)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(4)
+        self.header: TransparentPushButton = TransparentPushButton(self)
+        self.header.setCheckable(True)
+        self.header.setAccessibleName(title)
+        self.header.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.header.setFixedHeight(38)
+        row = QHBoxLayout(self.header)
+        row.setContentsMargins(4, 0, 10, 0)
+        row.setSpacing(10)
+        label = StrongBodyLabel(title, self.header)
+        self.summary: ElidedCaption = ElidedCaption(self.header)
+        # 展开时留出摘要位置，使恢复按钮、状态和箭头始终靠右。
+        policy = self.summary.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.summary.setSizePolicy(policy)
+        self.pill: StatePill = StatePill(self.header)
+        self._arrow: IconWidget = IconWidget(self.header)
+        self._arrow.setFixedSize(12, 12)
+        # 标题和箭头共用按钮的鼠标与键盘行为，恢复默认独立接收点击。
+        for child in (label, self.pill, self._arrow):
+            child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        row.addWidget(label)
+        row.addWidget(self.summary, 1)
+        row.addWidget(reset)
+        row.addWidget(self.pill)
+        row.addWidget(self._arrow)
+        column.addWidget(self.header)
+        self._body: QWidget = QWidget(self)
+        body = QVBoxLayout(self._body)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(4)
+        for card in cards:
+            body.addWidget(card)
+        column.addWidget(self._body)
+        self.header.toggled.connect(self._show_body)
+        self.header.setChecked(True)
+
+    def _show_body(self, expanded: bool) -> None:
+        self._body.setVisible(expanded)
+        self.summary.setVisible(not expanded)
+        self._arrow.setIcon(FluentIcon.CHEVRON_DOWN_MED if expanded else FluentIcon.CHEVRON_RIGHT_MED)
+        self.header.setToolTip('收起' if expanded else '展开')
 
 
 _ROW_INDENT: int = 32
@@ -495,6 +535,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.config: BagelConfig | None = None
         self._init: bool = False
         self._config_loaded: bool = False
+        self._sale_error: bool = False
         self._rally_read_error: str | None = None
         self._rooms: list[BagelKeycardRoom] = []
         """开房卡房间清单；房间清单随插件发布，打开设置页时读一次。"""
@@ -585,29 +626,23 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         return card
 
     def _make_advanced_content(self) -> QWidget:
-        """高级设置二级页内容：带什么、卖什么、失败保护全部平铺展示，无三级页面。"""
+        """三个分组独立折叠，页面内往返不重新创建分组。"""
         widget = QWidget()
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-        pickup_header, self.pickup_pill = _section_header(
-            '带什么', widget, self._make_reset_button(widget, _PICKUP_KEYS), first=True,
+        layout.setSpacing(10)
+        self.pickup_section: _AdvancedSection = _AdvancedSection(
+            '带什么', self._make_pickup_cards(widget), self._make_reset_button(widget, _PICKUP_KEYS), widget,
         )
-        layout.addWidget(pickup_header)
-        for card in self._make_pickup_cards(widget):
-            layout.addWidget(card)
-        self.sale_section_header, self.sale_pill = _section_header(
-            '卖什么', widget, self._make_reset_button(widget, _SALE_KEYS),
+        self.sale_section: _AdvancedSection = _AdvancedSection(
+            '卖什么', self._make_sale_cards(widget), self._make_reset_button(widget, _SALE_KEYS), widget,
         )
-        layout.addWidget(self.sale_section_header)
-        for card in self._make_sale_cards(widget):
-            layout.addWidget(card)
-        stop_header, self.stop_pill = _section_header(
-            '失败保护', widget, self._make_reset_button(widget, _STOP_KEYS),
+        self.stop_section: _AdvancedSection = _AdvancedSection(
+            '失败保护', self._make_stop_cards(widget), self._make_reset_button(widget, _STOP_KEYS), widget,
         )
-        layout.addWidget(stop_header)
-        for card in self._make_stop_cards(widget):
-            layout.addWidget(card)
+        self._sections: tuple[_AdvancedSection, ...] = (self.pickup_section, self.sale_section, self.stop_section)
+        for section in self._sections:
+            layout.addWidget(section)
         layout.addStretch(1)
         return widget
 
@@ -689,12 +724,16 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
     def _open_advanced_page(self) -> None:
         """进入高级设置二级页面；若自定义出售存在拦截错误，自动滚到错误提示处。"""
         self._show_page(self.advanced_page, animate=True)
-        if self._has_sale_error():
+        self._reveal_sale_error()
+
+    def _reveal_sale_error(self) -> None:
+        if self.is_advanced_page() and self._sale_error:
+            self.sale_section.header.setChecked(True)
             QTimer.singleShot(0, self._scroll_to_sale_error)
 
     def _scroll_to_sale_error(self) -> None:
         """等二级页完成布局后，将自定义出售的拦截提示滚入可视区域。"""
-        if not self.is_advanced_page() or not self._has_sale_error():
+        if not self.is_advanced_page() or not self._sale_error or not self.sale_section.header.isChecked():
             return
         content = self.advanced_scroll.widget()
         if content is not None:
@@ -710,6 +749,8 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         super().changeEvent(event)
         if event.type() == QEvent.Type.ParentChange and self.parent() is None and self._init:
             self._show_page(self.main_page, animate=False)
+            for section in self._sections:
+                section.header.setChecked(True)
             self.main_scroll.verticalScrollBar().setValue(0)
             self.advanced_scroll.verticalScrollBar().setValue(0)
 
@@ -1682,15 +1723,6 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             warnings.append(f'{blueprint_colors}蓝图会被出售，请注意确认。')
         return validation, warnings
 
-    def _has_sale_error(self) -> bool:
-        """自动出售为自定义模式且存在拦截启动的配置问题。"""
-        return (
-            self.config is not None
-            and self.auto_clean_switch.isChecked()
-            and self.clean_mode.currentRouteKey() == CLEAN_MODE_CUSTOM
-            and bool(self._sale_messages(self.config.clean_steps)[0])
-        )
-
     def _refresh_clean_options(self) -> None:
         """刷新出售区的可见部分、各类型阶梯与提示，再刷新摘要和启动检查。"""
         enabled = self.auto_clean_switch.isChecked()
@@ -1717,12 +1749,17 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             else:
                 ladder.set_state(qualities, _sale_text(qualities), warn='Z' in qualities)
         validation, warnings = self._sale_messages(steps)
+        # 仅在新增错误时定位，避免刷新配置或修改其他分组时反复抢走滚动位置。
+        previous_error = self._sale_error
+        self._sale_error = enabled and custom and bool(validation)
         self.sale_validation.setText(validation)
         self.sale_validation.setVisible(bool(validation))
         self.sale_warning.setText('\n'.join(warnings))
         self.sale_warning.setVisible(bool(warnings))
         self._refresh_summaries()
         self._refresh_status()
+        if self._sale_error and not previous_error:
+            self._reveal_sale_error()
 
     def _modified(self, keys: tuple[str, ...]) -> int:
         """``keys`` 里与默认值不同的设置个数。"""
@@ -1737,21 +1774,29 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         enabled = config.auto_clean_warehouse is True
         if enabled:
             scope = '自定义范围' if config.clean_mode == CLEAN_MODE_CUSTOM else '默认范围'
-            self.sale_card.setContent(f'每入仓 {config.sell_interval} 次批量出售一次 · {scope}')
+            sale_summary = f'每入仓 {config.sell_interval} 次批量出售一次 · {scope}'
         else:
-            self.sale_card.setContent('只入仓，不出售')
+            sale_summary = '只入仓，不出售'
+        self.sale_card.setContent(sale_summary)
+        self.sale_section.summary.set_full_text('出售范围未设置完整，无法启动' if self._sale_error else sale_summary)
+        blueprint = '开' if config.blueprint_priority else '关'
+        skip = '开' if config.skip_low_yield else '关'
+        scheme = '自定义' if config.low_priority_mode == CLEAN_MODE_CUSTOM else '默认'
+        self.pickup_section.summary.set_full_text(
+            f'蓝图优先 {blueprint} · 低出货跳过 {skip} · 低优先级物品 {scheme}'
+        )
+        self.stop_section.summary.set_full_text(f'连续失败 {config.max_consecutive_failures} 次后结束')
         changed: list[str] = []
         for pill, keys, name in (
-            (self.pickup_pill, _PICKUP_KEYS, '带什么'),
-            (self.sale_pill, _SALE_KEYS, '卖什么'),
-            (self.stop_pill, _STOP_KEYS, '失败保护'),
+            (self.pickup_section.pill, _PICKUP_KEYS, '带什么'),
+            (self.sale_section.pill, _SALE_KEYS, '卖什么'),
+            (self.stop_section.pill, _STOP_KEYS, '失败保护'),
         ):
             count = self._modified(keys)
             _set_pill(pill, count)
             if count:
                 changed.append(name)
-        sale_error = self._has_sale_error()
-        if sale_error:
+        if self._sale_error:
             self.advanced_entry.summary.set_full_text('卖什么配置未完成，点击进入修改')
         elif changed:
             self.advanced_entry.summary.set_full_text(f'{"、".join(changed)}有改动')
