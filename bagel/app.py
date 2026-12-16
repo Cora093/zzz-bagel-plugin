@@ -16,10 +16,10 @@ from .defs import (
     KEYCARD_TOPUP,
     MAP_RALLY,
     MAPS,
+    SELL_MODE_WAREHOUSE,
 )
 from .operation.buy_keycard import BagelBuyKeycard, plan_keycard_orders
 from .operation.check_keycard import BagelCheckKeycard, KeycardStock
-from .operation.deposit import BagelDeposit
 from .operation.enter import BagelEnter
 from .operation.exit import BagelExit
 from .operation.go_back import BagelReturn
@@ -110,8 +110,9 @@ class BagelApp(ZApplication):
         self.config: BagelConfig = config
         self.attempts: int = 0
         self.success_rounds: int = 0
-        self.rounds_since_sell: int = 0
         self.defeat_rounds: int = 0
+        self.rounds_since_sell: int = 0
+        """批量清仓模式：距上次批量出售后累计有物品入仓的局数。"""
         self.consecutive_failures: int = 0
         """连续失败局数，不分路线和出生点；任一局成功后清零。"""
         self.failure_retry_pending: bool = False
@@ -572,7 +573,7 @@ class BagelApp(ZApplication):
     def _last_round(self) -> bool:
         """本局结算之后是否要结束：已到时间条件，或未启用时间条件时成功局数将达上限。
 
-        只用来决定结算后不再核对库存。
+        用于决定批量清仓是否补卖，以及结算后是否继续核对库存。
         """
         if self._time_limit_reason() is not None:
             return True
@@ -874,11 +875,15 @@ class BagelApp(ZApplication):
         self._round_survey = 0
         self._reset_round_route()
         map_name = self._entry_map_name()
+        sell_mode = self.config.sell_mode
         operation = BagelEnter(
             self.ctx, allow_clear_loadout=allow_clear_loadout, allow_world_recovery=True,
             prepare_shortcut_entry=allow_clear_loadout,
             recovery_auto_clean=self.config.auto_clean_warehouse,
-            recovery_filter_groups=self.config.clean_filter_groups(),
+            recovery_sell_mode=sell_mode,
+            recovery_filter_groups=(
+                self.config.clean_filter_groups() if sell_mode == SELL_MODE_WAREHOUSE and self.config.auto_clean_warehouse else None
+            ),
             difficulty=self.config.run_difficulty,
             map_name=map_name,
             check_card_stock=keycard and not self._stock_known,
@@ -1233,26 +1238,38 @@ class BagelApp(ZApplication):
             # 本局之后达到成功上限就要结束，不再核对库存；仅本局执行了开房卡路线时结算后查卡包。
             if not finishing and self._round_room is not None:
                 self._read_card_stock()
-            log.info('贝果本局结算：第 %s 次入场，%s；已成功 %s 局，出售间隔 %s/%s',
-                     self.attempts, result.status,
-                     self.success_rounds, self.rounds_since_sell, self.config.sell_interval)
+            if self.config.sell_mode == SELL_MODE_WAREHOUSE:
+                log.info('贝果本局结算：第 %s 次入场，%s；已成功 %s 局，出售间隔 %s/%s',
+                         self.attempts, result.status,
+                         self.success_rounds, self.rounds_since_sell, self.config.sell_interval)
+            else:
+                log.info('贝果本局结算：第 %s 次入场，%s；已成功 %s 局',
+                         self.attempts, result.status, self.success_rounds)
         return self.round_by_op_result(result)
 
     def _settle_warehouse(self, finishing: bool = False) -> OperationResult:
-        """应用持有本任务出售计数，结算成功后再更新；失败局也复用。
-
-        Args:
-            finishing: 本局之后就要结束。
-        """
-        due = self.rounds_since_sell + 1 >= self.config.sell_interval
-        log.info('贝果出售计划：自动出售 %s，出售间隔 %s/%s，本局有物品入仓就出售 %s，结束补卖 %s',
-                 _yes_no(self.config.auto_clean_warehouse), self.rounds_since_sell,
-                 self.config.sell_interval, _yes_no(due or finishing), _yes_no(finishing))
-        op = BagelSettleWarehouse(
-            self.ctx, self.config.auto_clean_warehouse,
-            filter_groups=self.config.clean_filter_groups(),
-            sell_due=due or finishing,
-        )
+        """按当前出售模式结算仓库：默认仅卖本局安全箱新物品；批量清仓模式按间隔清理仓库。"""
+        sell_mode = self.config.sell_mode
+        if sell_mode == SELL_MODE_WAREHOUSE:
+            due = self.rounds_since_sell + 1 >= self.config.sell_interval
+            log.info('贝果出售计划：批量清仓，自动出售 %s，出售间隔 %s/%s，本局到期 %s，结束补卖 %s',
+                     _yes_no(self.config.auto_clean_warehouse), self.rounds_since_sell,
+                     self.config.sell_interval, _yes_no(due), _yes_no(finishing))
+            op = BagelSettleWarehouse(
+                self.ctx, self.config.auto_clean_warehouse,
+                sell_mode=SELL_MODE_WAREHOUSE,
+                filter_groups=self.config.clean_filter_groups() if self.config.auto_clean_warehouse else (),
+                sell_due=due or finishing,
+            )
+        else:
+            sell_items = self.config.active_sell_items if self.config.auto_clean_warehouse else {}
+            log.info('贝果出售计划：仅卖本局新物品，自动出售 %s（仓库旧库存始终不卖）',
+                     _yes_no(self.config.auto_clean_warehouse))
+            op = BagelSettleWarehouse(
+                self.ctx, self.config.auto_clean_warehouse,
+                sell_mode=sell_mode,
+                sell_items=sell_items,
+            )
         result = op.execute()
         if op.pre_deposit_screenshot is not None:
             self._round_settle_screenshot = op.pre_deposit_screenshot
@@ -1263,9 +1280,9 @@ class BagelApp(ZApplication):
                 if result.data.get('sale_completed'):
                     self.rounds_since_sell = 0
                     self._stats.record_sale(result.data.get('sale_coins'))
-                elif result.status == BagelDeposit.STATUS_DONE:
+                elif sell_mode == SELL_MODE_WAREHOUSE and result.status == BagelSettleWarehouse.STATUS_DONE:
                     self.rounds_since_sell += 1
-            elif result.status == BagelDeposit.STATUS_DONE:
+            elif sell_mode == SELL_MODE_WAREHOUSE and result.status == BagelSettleWarehouse.STATUS_DONE:
                 self.rounds_since_sell += 1
         return result
 
@@ -1351,9 +1368,13 @@ class BagelApp(ZApplication):
             if self._defeat_limit_subject() is None and self._round_room is not None:
                 self._read_card_stock()
             self.defeat_rounds += 1
-            log.info('贝果失败局结算：第 %s 次入场，%s；累计失败 %s 局，出售间隔 %s/%s',
-                     self.attempts, result.status, self.defeat_rounds,
-                     self.rounds_since_sell, self.config.sell_interval)
+            if self.config.sell_mode == SELL_MODE_WAREHOUSE:
+                log.info('贝果失败局结算：第 %s 次入场，%s；累计失败 %s 局，出售间隔 %s/%s',
+                         self.attempts, result.status, self.defeat_rounds,
+                         self.rounds_since_sell, self.config.sell_interval)
+            else:
+                log.info('贝果失败局结算：第 %s 次入场，%s；累计失败 %s 局',
+                         self.attempts, result.status, self.defeat_rounds)
         return self._finish_failed_round(result, '入仓或清理')
 
     def _defeat_limit_subject(self) -> str | None:

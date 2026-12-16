@@ -12,11 +12,13 @@ from zzz_od.operation.transport import Transport
 from ..defs import (
     DEFAULT_CLEAN_FILTER_GROUPS,
     DEFAULT_DIFFICULTY,
+    DEFAULT_SELL_MODE,
     DIFFICULTY_HAZARD,
     DIFFICULTY_RECOMMENDED_VALUES,
     MAP_JANUS,
     RECOMMENDED_VALUE,
     SELECT_PAGE_MAPS,
+    SELL_MODE_WAREHOUSE,
 )
 from ..vision.screen import (
     complete_containers,
@@ -67,6 +69,7 @@ class BagelEnter(BagelOperation):
         self, ctx: ZContext, *, allow_clear_loadout: bool = False,
         allow_world_recovery: bool = False, prepare_shortcut_entry: bool = False,
         recovery_auto_clean: bool = False,
+        recovery_sell_mode: str = DEFAULT_SELL_MODE,
         recovery_filter_groups: tuple[tuple[str, ...], ...] | None = None,
         difficulty: str = DEFAULT_DIFFICULTY, map_name: str = MAP_JANUS,
         check_card_stock: bool = False, card_rooms: Sequence[tuple[str, str]] = (),
@@ -119,6 +122,7 @@ class BagelEnter(BagelOperation):
         """目标难度的推荐价值；三张地图共用同一张表。"""
         self.need_investment: bool = (self.difficulty == DIFFICULTY_HAZARD)
         self.recovery_auto_clean: bool = recovery_auto_clean
+        self.recovery_sell_mode: str = recovery_sell_mode
         self.recovery_filter_groups: tuple[tuple[str, ...], ...] = (
             recovery_filter_groups if recovery_filter_groups is not None else DEFAULT_CLEAN_FILTER_GROUPS
         )
@@ -260,11 +264,16 @@ class BagelEnter(BagelOperation):
                 or parse_capacity_pair(read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量')) is None):
             return self.round_retry('无法核对启动仓库数量', wait=0.5)
         settlement = self._has('返回研究站', '贝果-仓库')
-        stored = BagelSettleWarehouse(
-            self.ctx, self.recovery_auto_clean,
-            filter_groups=self.recovery_filter_groups,
-            sell_due=False, starting=True,
-        ).execute()
+        if self.recovery_sell_mode == SELL_MODE_WAREHOUSE:
+            stored = BagelSettleWarehouse(
+                self.ctx, self.recovery_auto_clean,
+                sell_mode=SELL_MODE_WAREHOUSE,
+                filter_groups=self.recovery_filter_groups,
+                sell_due=False, starting=True,
+            ).execute()
+        else:
+            # 仅卖本局模式下启动遗留携带物只入仓、绝不出售，保护用户进入前携带或库存物品。
+            stored = BagelSettleWarehouse(self.ctx, False, starting=True).execute()
         self.screenshot()
         if not stored.success:
             return self.round_by_op_result(stored)

@@ -74,6 +74,45 @@ def test_low_priority_migration_and_blueprint_override(empty_work_dir: Path) -> 
     assert config.active_low_priority_items == {'蓝图': ('C',), '材料': ('C',)}
 
 
+def test_legacy_clean_steps_migration_never_maps_other(empty_work_dir: Path) -> None:
+    """旧 clean_steps 只迁移同名类型，绝不把「其他」自动映射到材料或蓝图；仅含「其他」时拦下启动。"""
+    from bagel.config import BagelCleanStep, BagelConfig
+    from bagel.defs import DEFAULT_SELL_ITEMS
+
+    config = BagelConfig(0, 'test_legacy_other')
+    assert config.active_sell_items == DEFAULT_SELL_ITEMS
+    assert '材料' not in config.active_sell_items and '蓝图' not in config.active_sell_items
+
+    config.clean_mode = 'custom'
+    config.clean_steps = [
+        BagelCleanStep(('贵重物品', '其他'), ('C', 'B', 'A')),
+    ]
+    assert config.sell_items == {'贵重物品': ('C', 'B', 'A')}
+    assert '材料' not in config.sell_items and '蓝图' not in config.sell_items
+    assert config.legacy_sell_has_other() is True
+    config.validate()
+
+    # 若旧配置仅勾选了「其他」，迁移后为空，必须阻止启动等待用户单独确认材料或蓝图
+    config_only_other = BagelConfig(0, 'test_legacy_only_other')
+    config_only_other.clean_mode = 'custom'
+    config_only_other.clean_steps = [BagelCleanStep(('其他',), ('C', 'B', 'A'))]
+    assert config_only_other.sell_items == {}
+    assert config_only_other.legacy_sell_has_other() is True
+    with pytest.raises(ValueError, match='其他'):
+        config_only_other.validate()
+
+    config.auto_clean_warehouse = False
+    config.sell_interval = 9
+    config.validate()
+    assert config.sell_mode == 'safe' and not config.auto_clean_warehouse
+    config.sell_items = {'蓝图': ('B',)}
+    config.sell_mode = 'warehouse'
+    assert config.sell_interval == 9
+    assert config.clean_steps == [BagelCleanStep(('贵重物品', '其他'), ('C', 'B', 'A'))]
+    config.sell_mode = 'safe'
+    assert config.active_sell_items == {'蓝图': ('B',)}
+
+
 def _open_settings(empty_work_dir: Path, config):
     from PySide6.QtWidgets import QApplication
 

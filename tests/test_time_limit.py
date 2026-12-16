@@ -132,6 +132,7 @@ def test_app_time_limit_edges_conclusions_and_end_sale(monkeypatch: pytest.Monke
     app.config = Mock(
         max_success_rounds=1,
         auto_clean_warehouse=True,
+        sell_mode='warehouse',
         sell_interval=5,
         clean_filter_groups=Mock(return_value=(('筛选-贵重物品', '筛选-S'),)),
     )
@@ -181,6 +182,13 @@ def test_app_time_limit_edges_conclusions_and_end_sale(monkeypatch: pytest.Monke
     monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', _StubSettle)
     app._settle_warehouse(finishing=True)
     assert captured['sell_due'] is True
+
+    # 仅卖本局到点时仍按本局范围结算，禁止借用仓库结束补卖。
+    captured.clear()
+    app.config.sell_mode = 'safe'
+    app.config.active_sell_items = {'材料': ('C',)}
+    app._settle_warehouse(finishing=True)
+    assert captured == {'sell_mode': 'safe', 'sell_items': {'材料': ('C',)}}
 
     # 到点后：门禁卡用完结束准备买卡时也不再买卡，直接走 STATUS_TIME_LIMIT
     monkeypatch.setattr(app, '_card_decision', Mock(return_value=(True, app.STATUS_BUY_CARDS)))

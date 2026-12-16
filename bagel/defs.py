@@ -60,9 +60,14 @@ RECOMMENDED_VALUE: str = DIFFICULTY_RECOMMENDED_VALUES[DIFFICULTY_HAZARD]
 # 电子保险箱界面显示的点按参考次数，只写进日志，不决定解锁是否完成（以进度条满为准）。
 SAFE_UNLOCK_HITS: int = 4
 
-# 仓库清理：default 按下面的两步出售；custom 按 clean_steps 顺序出售。
+# 仓库清理：default 按默认方案出售；custom 按自定义范围出售。
 CLEAN_MODE_DEFAULT: str = 'default'
 CLEAN_MODE_CUSTOM: str = 'custom'
+# 出售模式：safe 仅卖本局安全箱新物品（新默认，旧库存始终不卖）；warehouse 保留旧版批量清仓（按间隔清整个仓库）。
+SELL_MODE_SAFE: str = 'safe'
+SELL_MODE_WAREHOUSE: str = 'warehouse'
+SELL_MODES: tuple[str, ...] = (SELL_MODE_SAFE, SELL_MODE_WAREHOUSE)
+DEFAULT_SELL_MODE: str = SELL_MODE_SAFE
 # 类型名与游戏仓库「快速选择」的类型筛选一致；顺序与 LOW_PRIORITY_TYPES 的同名类型对齐。
 CLEAN_TYPES: tuple[str, ...] = ('贵重物品', '战术棱镜', '装备', '战术道具', '门禁卡', '其他')
 CLEAN_TYPE_NOTES: dict[str, str] = {'其他': '材料、蓝图等'}
@@ -93,6 +98,15 @@ DEFAULT_LOW_PRIORITY_ITEMS: dict[str, tuple[str, ...]] = {
     '材料': ('C', 'B', 'A'),
 }
 """低优先级物品的默认方案：A 及以下的装备、战术道具和材料。首次切到自定义时也从这里开始。"""
+
+# 出售范围：只卖本局安全箱里带出的物品，仓库已有旧库存不卖。
+# 类型名与物品识别的类型角标一致，与 LOW_PRIORITY_TYPES 同序，不再使用仓库快速选择的「其他」合并分类。
+SELL_TYPES: tuple[str, ...] = LOW_PRIORITY_TYPES
+DEFAULT_SELL_ITEMS: dict[str, tuple[str, ...]] = {
+    '贵重物品': ('C', 'B', 'A', 'S'),
+    '战术棱镜': ('C', 'B', 'A', 'S'),
+}
+"""默认出售方案：只卖本局 C 至 S 级贵重物品和战术棱镜；Z 级、装备、战术道具、门禁卡、材料、蓝图及仓库旧库存不卖。"""
 
 # 低出货跳过：路线点类型 -> 出货格数上限，不超过上限就直接关面板，不搬运也不全部拾取。
 LOW_YIELD_SKIP_MAX: dict[str, int] = {
