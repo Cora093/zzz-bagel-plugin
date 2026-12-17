@@ -474,7 +474,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def sell_mode(self) -> str:
-        """出售模式：safe 仅卖本局安全箱新物品（默认，旧库存始终不卖）；warehouse 保留旧版批量出售。"""
+        """出售模式：safe 仅卖本局安全箱物品和撤离奖励，warehouse 保留旧版批量出售。"""
         return self._text_mode('sell_mode', str(STRATEGY_DEFAULTS['sell_mode']))
 
     @sell_mode.setter
@@ -778,9 +778,9 @@ class BagelDifficulty(Enum):
 
 
 class BagelSellMode(Enum):
-    """自动出售方式：新默认仅卖本局安全箱新物品，同时保留旧版批量出售模式。"""
+    """自动出售方式：默认仅卖本局，同时保留旧版批量出售模式。"""
 
-    SAFE = ConfigItem('仅卖本局', SELL_MODE_SAFE, '入仓前只卖本局安全箱新增物品')
+    SAFE = ConfigItem('仅卖本局', SELL_MODE_SAFE, '入仓前只卖本局安全箱物品和撤离奖励')
     WAREHOUSE = ConfigItem('批量出售', SELL_MODE_WAREHOUSE, '入仓后按间隔出售仓库中符合条件的物品')
 
 

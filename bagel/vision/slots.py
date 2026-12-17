@@ -27,7 +27,10 @@ _SAFE_XS: tuple[int, ...] = (259, 360, 461, 562, 663)
 _SAFE_Y: int = 898
 SAFE_SLOT_CENTERS: tuple[Point, ...] = tuple(Point(x, _SAFE_Y) for x in _SAFE_XS)
 # 仓库安全箱的位置与局内不同，启动转存、结算及空箱核验共用这一组。
-WAREHOUSE_SAFE_CENTERS: tuple[Point, ...] = tuple(Point(x, 897) for x in (267, 371, 475, 579, 683))
+_WAREHOUSE_XS = (267, 371, 475, 579, 683)
+WAREHOUSE_SAFE_CENTERS: tuple[Point, ...] = tuple(Point(x, 897) for x in _WAREHOUSE_XS)
+# 奖励首卡外框 x=218..313、y=174..285，列距沿用仓库的 104。无奖励时这里是背包，必须先认标题。
+WAREHOUSE_REWARD_CENTERS: tuple[Point, ...] = tuple(Point(x, 230) for x in _WAREHOUSE_XS)
 # 卡片 90 宽、列间距 10，采样窗取半边 32（64x64）刚好落在卡片内部。
 _SLOT_HALF: int = 32
 # 实测：空槽灰度标准差 2.98–3.00，其中带时钟图标的闲置槽也只有 5.54；

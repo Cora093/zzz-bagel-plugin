@@ -15,7 +15,7 @@ from ..defs import (
     SELL_MODES,
 )
 from ..vision import screen
-from ..vision.sale_preview import plan_safe_sale
+from ..vision.sale_preview import plan_safe_sale, reward_occupied_indices
 from ..vision.slots import safe_occupied_indices
 from .clean import BagelCleanWarehouse
 from .deposit import BagelDeposit
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 class BagelSettleWarehouse(BagelOperation):
     """结算仓库：支持「仅卖本局（默认）」与「批量出售（旧版）」两种出售模式。
 
-    - ``safe``（默认）：入仓前逐格出售本局安全箱命中物品，再把剩余物品入仓；仓库旧库存与启动携带物绝不出售。
+    - ``safe``（默认）：入仓前逐格出售本局安全箱与撤离奖励中的命中物品，仓库旧库存与启动携带物绝不出售。
     - ``warehouse``（旧版）：先入仓，再按出售间隔或满仓残留执行仓库批量清理（含旧库存），有残留时重试入仓一次。
     """
 
@@ -125,7 +125,7 @@ class BagelSettleWarehouse(BagelOperation):
 
     @operation_node(name='出售本局物品', is_start_node=True, timeout_seconds=110)
     def sell_new_items(self) -> OperationRoundResult:
-        """仅卖本局模式下，在入仓前先逐格出售安全箱里命中范围的本局物品。"""
+        """仅卖本局模式下，在入仓前先逐格出售两栏命中范围的本局物品。"""
         if self.sell_mode == SELL_MODE_WAREHOUSE or self.starting:
             return self.round_success('跳过出售')
         notice = self._close_settle_notice()
@@ -140,17 +140,14 @@ class BagelSettleWarehouse(BagelOperation):
         if not self.sell_items:
             log.info('贝果结算：当前模式没有可出售的物品范围，跳过出售，全部入仓')
             return self.round_success('跳过出售')
-        plan = plan_safe_sale(self.last_screenshot, self.sell_items)
+        plan = plan_safe_sale(self.ctx, self.last_screenshot, self.sell_items)
         if plan is None:
-            return self.round_fail('出售前安全箱格子状态不明，停止并保留现场')
+            return self.round_retry('出售前无法核对本局物品，等待仓库刷新', wait=0.5)
         occupied, planned = plan
-        if not occupied:
-            log.info('贝果结算：安全箱原本 0 件，跳过出售，继续核对仓库容量')
-            return self.round_success('跳过出售')
         if not planned:
-            log.info('贝果结算：本局安全箱 %s 件均不在出售范围，全部入仓', len(occupied))
+            log.info('贝果结算：本局没有符合出售范围的物品，跳过出售')
             return self.round_success('跳过出售')
-        summary = '、'.join(f'格{slot.index + 1}:{slot.quality}{slot.item_type}' for slot in planned)
+        summary = '、'.join(f'{slot.label} {slot.quality}{slot.item_type}' for slot in planned)
         log.info('贝果结算：本局待售 %s/%s 件（%s），仓库旧库存不参与出售',
                  len(planned), len(occupied), summary)
         result = BagelSellSafeItems(self.ctx, planned, occupied).execute()
@@ -254,7 +251,7 @@ class BagelSettleWarehouse(BagelOperation):
     @node_from(from_name='出售后重试入仓')
     @operation_node(name='核对结算后仓库', timeout_seconds=10)
     def verify_warehouse_capacity(self) -> OperationRoundResult:
-        """用新画面确认安全箱为空且容量可读；仓库已满不阻止返回和开新局。"""
+        """核对安全箱与仓库容量，仅卖本局还要为返回时自动转移的撤离奖励留出空位。"""
         if not self._warehouse_ready():
             return self.round_retry('等待结算后仓库画面', wait=0.5)
         occupied = safe_occupied_indices(self.last_screenshot)
@@ -266,7 +263,19 @@ class BagelSettleWarehouse(BagelOperation):
         pair = screen.parse_capacity_pair(header)
         if pair is None:
             return self.round_retry('结算后无法核对仓库容量，停止前再看一帧', wait=0.5)
-        full_capacity = pair if '全部' in header else None
+        full_capacity = pair if '全部' in header or header.strip().casefold().startswith('all') else None
+        if self.sell_mode != SELL_MODE_WAREHOUSE and (
+            not self.starting or self._has('返回研究站', '贝果-仓库')
+        ):
+            rewards = reward_occupied_indices(self.ctx, self.last_screenshot)
+            if rewards is None or (rewards and full_capacity is None):
+                return self.round_retry('无法核对撤离奖励与仓库空位，等待仓库刷新', wait=0.5)
+            if rewards:
+                # 安全箱已空时不会再点入仓。返回时才自动转移，买卡也不能预支这几格。
+                if len(rewards) > pair[1] - pair[0]:
+                    return self.round_fail('仓库空位不足，撤离奖励无法全部转存，停止并保留现场')
+                full_capacity = (pair[0] + len(rewards), pair[1])
+                log.info('贝果结算：已为撤离奖励预留 %s 格仓库空位', len(rewards))
         log.info('贝果结算核验：安全箱已空，仓库 %s/%s，允许结束结算', pair[0], pair[1])
         return self.round_success(self.deposit_status, data={
             'sale_completed': self.sale_completed,

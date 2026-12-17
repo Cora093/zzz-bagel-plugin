@@ -1,8 +1,9 @@
-"""仅出售本局安全箱物品：规划过滤、确认弹窗 1 对 1 核对与逐格点选状态机测试。"""
+"""本局安全箱与撤离奖励的规划、弹窗核对与逐格点选测试。"""
 
 from __future__ import annotations
 
 from pathlib import Path
+from time import perf_counter
 from unittest.mock import Mock
 
 import numpy as np
@@ -12,18 +13,20 @@ from one_dragon.base.operation.operation_round_result import OperationRoundResul
 from one_dragon.base.screen import screen_utils
 from one_dragon.utils import cv2_utils
 
+from bagel.defs import DEFAULT_SELL_ITEMS, ITEM_QUALITIES
 from bagel.operation import sell_safe
 from bagel.operation.sell_safe import BagelSellSafeItems
 from bagel.vision import item_vision, sale_preview
 from bagel.vision.item_vision import ITEM_TYPE_OTHER, QUALITY_UNKNOWN, BagelSlotMark
 from bagel.vision.sale_preview import (
     PREVIEW_CENTERS,
+    SALE_CENTERS,
     PlannedSaleSlot,
     identify_preview_quality,
     is_sellable,
     verify_sale_preview,
 )
-from bagel.vision.slots import WAREHOUSE_SAFE_CENTERS
+from bagel.vision.slots import WAREHOUSE_REWARD_CENTERS, WAREHOUSE_SAFE_CENTERS
 
 REPO_DIR = Path(__file__).resolve().parents[1]
 _IDLE = {'放入仓库', '批量出售', '返回研究站'}
@@ -31,6 +34,85 @@ _EMPTY_SELL = {'取消出售', '批量选择', '确认出售'}
 _PENDING_SELL = {'取消出售', '取消选择', '确认出售'}
 _PREVIEW = {'出售确认标题', '出售弹窗确认'}
 _GAIN = {'出售获得标题', '出售获得货币', '出售获得确认'}
+
+
+def _warehouse(title: str) -> Mock:
+    """只替换左栏标题的 OCR 读数，格子、角标与品质仍从截图识别。"""
+    ctx = Mock()
+    ctx.ocr_service.get_ocr_result_list.return_value = [Mock(data=title, x=0, y=0)]
+    return ctx
+
+
+def _settle_screen() -> np.ndarray:
+    return cv2_utils.read_image(str(REPO_DIR / 'docs/materials/screens/warehouse_after_settle.webp'))
+
+
+def test_reward_only_sale_with_empty_safe() -> None:
+    screen = _settle_screen()
+    empty = cv2_utils.read_image(str(REPO_DIR / 'docs/materials/screens/warehouse_after_deposit.webp'))
+    screen[830:960] = empty[830:960]
+    plan = sale_preview.plan_safe_sale(_warehouse('撤离奖励'), screen, DEFAULT_SELL_ITEMS)
+    assert plan is not None
+    occupied, planned = plan
+    assert [(s.center.tuple(), s.quality, s.item_type) for s in planned] == [((267, 230), 'A', '贵重物品')]
+    assert occupied == (5,)
+
+
+@pytest.mark.parametrize('title', ['背包(1/20)', 'Backpack (1/20)'])
+def test_backpack_never_contributes_a_sale_slot(title: str) -> None:
+    # 同一位置即使出现能卖的卡片也不能读作撤离奖励。
+    ctx = _warehouse(title)
+    plan = sale_preview.plan_safe_sale(ctx, _settle_screen(), DEFAULT_SELL_ITEMS)
+    ctx.screen_loader.get_area.assert_called_once_with('贝果-仓库', '左栏首行标题')
+    assert plan is not None
+    assert plan[0] == (0, 1, 2, 3, 4)
+    assert [s.index for s in plan[1]] == [0, 3, 4]
+
+
+@pytest.mark.parametrize('title', ['', '撤离', '撤离奖励提示', 'Rewards', '背囊'])
+def test_ambiguous_header_cannot_authorize_sale(title: str) -> None:
+    assert sale_preview.plan_safe_sale(_warehouse(title), _settle_screen(), DEFAULT_SELL_ITEMS) is None
+
+
+@pytest.mark.parametrize('title', ['撤离 奖励', 'Extraction Rewards', 'Evacuation Rewards'])
+def test_mixed_sale_preserves_special_z_and_unknown_rewards(title: str) -> None:
+    screen = _settle_screen()
+    for center in WAREHOUSE_REWARD_CENTERS[1:]:
+        x, y = center.tuple()
+        screen[y - 60:y + 58, x - 50:x + 50] = screen[170:288, 217:317]
+    # 模拟一排五件，依次为普通紫卡、切面钻石、Z 级、未知品质、未知角标。
+    special = dict(item_vision._badge_templates())[item_vision.ITEM_TYPE_SPECIAL_REWARD]
+    screen[170:196, 321:345] = special
+    for center, color in zip(WAREHOUSE_REWARD_CENTERS[2:4], [(220, 45, 45), (100, 100, 100)], strict=True):
+        x, y = center.tuple()
+        screen[y - 28:y + 20, x - 36:x - 30] = color
+        screen[y - 28:y + 20, x + 30:x + 36] = color
+    screen[166:202, 627:667] = 0
+    assert item_vision.identify_badge(screen, WAREHOUSE_REWARD_CENTERS[1]) == '特殊奖励'
+    assert item_vision.identify_quality(screen, WAREHOUSE_REWARD_CENTERS[2]) == 'Z'
+    assert item_vision.identify_quality(screen, WAREHOUSE_REWARD_CENTERS[3]) == QUALITY_UNKNOWN
+    assert item_vision.identify_badge(screen, WAREHOUSE_REWARD_CENTERS[4]) == ITEM_TYPE_OTHER
+
+    ctx = _warehouse(title)
+    plan = sale_preview.plan_safe_sale(ctx, screen, DEFAULT_SELL_ITEMS)
+    assert plan is not None and plan[0] == tuple(range(10))
+    assert [s.index for s in plan[1]] == [0, 3, 4, 5]
+    # 自定义允许卖安全箱的 Z 级贵重物品，也不能越过撤离奖励的保护。
+    custom = sale_preview.plan_safe_sale(ctx, screen, ITEM_QUALITIES)
+    assert custom is not None
+    assert [s.index for s in custom[1]] == [0, 1, 2, 3, 4, 5]
+
+
+def test_reward_ring_samples_only_the_measured_center() -> None:
+    center = WAREHOUSE_REWARD_CENTERS[0]
+    before = _settle_screen()
+    after = before.copy()
+    after[168:198, 289:319] = (255, 230, 0)
+    after[177:189, 298:310] = before[177:189, 298:310]
+    assert sale_preview.safe_slot_select_patch(after, center).shape == (12, 12, 3)
+    assert not sale_preview.selection_patch_changed(before, after, center)
+    after[183:186, 298:310] = (255, 230, 0)
+    assert sale_preview.selection_patch_changed(before, after, center)
 
 
 def test_selection_ignores_ring_pulse_but_detects_dim_check() -> None:
@@ -65,8 +147,6 @@ def test_is_sellable_protects_unknown_and_other() -> None:
 
 def test_safe_sale_disk_uses_warehouse_badge_and_selected_quality() -> None:
     """用结算仓库实拍存盘和模拟的 Z 品质色带验证逐格筛选，默认不卖存盘。"""
-    from bagel.defs import DEFAULT_SELL_ITEMS
-
     strip = cv2_utils.read_image(str(REPO_DIR / 'docs/materials/item_badges/maze_disk_samples.webp'))
     screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
     for center in WAREHOUSE_SAFE_CENTERS:
@@ -81,7 +161,7 @@ def test_safe_sale_disk_uses_warehouse_badge_and_selected_quality() -> None:
         ({'数据存盘': ('S',)}, [0, 1, 2, 3]),
         ({'数据存盘': ('Z',)}, [4]),
     ):
-        plan = sale_preview.plan_safe_sale(screen, items)
+        plan = sale_preview.plan_safe_sale(_warehouse('背包(0/20)'), screen, items)
         assert plan is not None
         assert [slot.index for slot in plan[1]] == expected
         assert all(slot.item_type == '数据存盘' for slot in plan[1])
@@ -132,31 +212,78 @@ def test_preview_quality_and_verify_on_real_sell_confirm_archive() -> None:
 
 
 def test_preview_icon_across_warehouse_and_confirmation() -> None:
-    """实拍安全箱下标 2 的 Z 级泡面对应弹窗下标 0，其余九组均不匹配。"""
+    """实拍安全箱的 Z 级泡面和上排的 A 级撤离奖励分别对应弹窗下标 0、1。"""
     screens = REPO_DIR / 'docs/materials/screens'
     warehouse = cv2_utils.read_image(str(screens / 'warehouse_after_settle.webp'))
     dialog = cv2_utils.read_image(str(screens / 'sell_confirm.webp'))
-    for i, center in enumerate(WAREHOUSE_SAFE_CENTERS):
+    for i, center in enumerate(SALE_CENTERS[:6]):
         icon = item_vision.icon_patch(warehouse, center, item_vision.STACK_ICON_HALF)
         assert icon is not None
         for j, target in enumerate(PREVIEW_CENTERS[:2]):
             window = item_vision.icon_patch(dialog, target, sale_preview.PREVIEW_WINDOW_HALF)
             score = sale_preview.preview_icon_match_score(icon, window)
-            if (i, j) == (2, 0):
+            if (i, j) in ((2, 0), (5, 1)):
                 assert score >= sale_preview.PREVIEW_ICON_MATCH_MIN
             else:
                 assert -1 < score < sale_preview.PREVIEW_ICON_MATCH_MIN, (i, j, score)
+    plan = sale_preview.plan_safe_sale(_warehouse('撤离奖励'), warehouse, {'贵重物品': ('A', 'Z')})
+    assert plan is not None and [slot.index for slot in plan[1]] == [2, 5]
+    assert verify_sale_preview(dialog, plan[1][::-1]).ok
+
+
+def test_same_quality_sale_uses_both_preview_rows() -> None:
+    """把同一张实拍奖励卡和对应弹窗卡分别铺满两栏、两排，走完整图像核对。"""
+    screen = _settle_screen()
+    dialog = cv2_utils.read_image(str(REPO_DIR / 'docs/materials/screens/sell_confirm.webp'))
+    source = screen[170:288, 217:317].copy()
+    target = dialog[447:577, 641:755].copy()
+    for center, preview in zip(SALE_CENTERS, PREVIEW_CENTERS[:10], strict=True):
+        x, y = center.tuple()
+        screen[y - 60:y + 58, x - 50:x + 50] = source
+        x, y = preview.tuple()
+        dialog[y - 65:y + 65, x - 57:x + 57] = target
+    plan = sale_preview.plan_safe_sale(_warehouse('撤离奖励'), screen, DEFAULT_SELL_ITEMS)
+    assert plan is not None and len(plan[1]) == 10
+    assert verify_sale_preview(dialog, plan[1]).ok
+    assert not verify_sale_preview(dialog, plan[1][:-1]).ok
+
+
+@pytest.mark.parametrize('count', [6, 7, 8, 9, 10, 14])
+def test_preview_maximizes_the_weakest_pair_without_reusing_a_slot(
+    monkeypatch: pytest.MonkeyPatch, count: int,
+) -> None:
+    """固定图标分数，只测完整核对与指派，不把机器的 OpenCV 速度计入耗时。"""
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    planned = tuple(
+        PlannedSaleSlot(i, center, 'A', '贵重物品', np.array([i]))
+        for i, center in enumerate(PREVIEW_CENTERS[:count])
+    )
+    monkeypatch.setattr(sale_preview, 'slot_occupied', lambda _, c: c in PREVIEW_CENTERS[:count])
+    monkeypatch.setattr(sale_preview, 'identify_preview_quality', lambda *_: 'A')
+    monkeypatch.setattr(sale_preview, 'icon_patch', lambda _, c, __: PREVIEW_CENTERS.index(c))
+    # 贪心或最大总分会选 1.00 + 0.59。正确配对是 0.61 + 0.60，其余格倒序。
+    scores = np.eye(count)
+    scores[:2, :2] = [[1.00, 0.61], [0.60, 0.59]]
+    monkeypatch.setattr(sale_preview, 'preview_icon_match_score', lambda icon, j: scores[icon[0], count - 1 - j])
+    started = perf_counter()
+    result = verify_sale_preview(screen, planned)
+    assert perf_counter() - started < 0.5
+    assert result.ok and result.min_score == 0.60 and result.preview_count == count
+    # 两件都只能匹配同一格，不能重复使用同一个弹窗图标。
+    scores[0, 1] = 0.58
+    result = verify_sale_preview(screen, planned)
+    assert not result.ok and result.icon_mismatch and result.min_score == 0.59
 
 
 class _SafeSaleHarness:
     """用真实节点和边回放 BagelSellSafeItems。"""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, planned: tuple[PlannedSaleSlot, ...], safe_before: tuple[int, ...]) -> None:
-        self.op = op = BagelSellSafeItems(Mock(), planned, safe_before)
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, planned: tuple[PlannedSaleSlot, ...], occupied_before: tuple[int, ...]) -> None:
+        self.op = op = BagelSellSafeItems(Mock(), planned, occupied_before)
         self.time: float = 0.0
         self.warehouse_text: str = '全部(216/280)'
         self.gain_text: str = '320000'
-        self.safe: tuple[int, ...] | None = safe_before
+        self.occupied: tuple[int, ...] | None = occupied_before
         self.changed_slots: set[int] = set()
         self.preview_qualities = [slot.quality for slot in planned]
         self.preview_score = 0.85
@@ -164,7 +291,7 @@ class _SafeSaleHarness:
         self.point_clicks: list[Point] = []
         self.shots = Mock()
 
-        monkeypatch.setattr(sell_safe, 'safe_occupied_indices', lambda _: self.safe)
+        monkeypatch.setattr(sell_safe, 'sale_occupied_indices', lambda *_: self.occupied)
         monkeypatch.setattr(
             sell_safe,
             'read_area',
@@ -174,7 +301,7 @@ class _SafeSaleHarness:
             sell_safe,
             'selection_patch_changed',
             lambda _before, _after, center: any(
-                center == WAREHOUSE_SAFE_CENTERS[idx] for idx in self.changed_slots
+                center == SALE_CENTERS[idx] for idx in self.changed_slots
             ),
         )
         # 只模拟弹窗图像读数，数量、品质和图标的判断走正式核对逻辑。
@@ -237,7 +364,7 @@ class _SafeSaleHarness:
 
 def test_slow_sell_bar_does_not_toggle_selected_slot(monkeypatch: pytest.MonkeyPatch) -> None:
     slot = PlannedSaleSlot(1, WAREHOUSE_SAFE_CENTERS[1], 'S', '战术棱镜', None)
-    h = _SafeSaleHarness(monkeypatch, (slot,), safe_before=(0, 1))
+    h = _SafeSaleHarness(monkeypatch, (slot,), occupied_before=(0, 1))
     assert h.step(_IDLE).result == OperationRoundResultEnum.WAIT
     for _ in range(4):
         assert h.step(set()).result == OperationRoundResultEnum.RETRY
@@ -253,7 +380,7 @@ def test_slow_sell_bar_does_not_toggle_selected_slot(monkeypatch: pytest.MonkeyP
 
 def test_unchanged_slot_can_retry_after_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     slot = PlannedSaleSlot(1, WAREHOUSE_SAFE_CENTERS[1], 'S', '战术棱镜', None)
-    h = _SafeSaleHarness(monkeypatch, (slot,), safe_before=(1,))
+    h = _SafeSaleHarness(monkeypatch, (slot,), occupied_before=(1,))
     h.open_sell()
     h.step(_EMPTY_SELL)
     h.step(_EMPTY_SELL, delta=1.6)
@@ -266,7 +393,7 @@ def test_sell_safe_items_happy_path_keeps_old_stock_unchanged(monkeypatch: pytes
         PlannedSaleSlot(1, WAREHOUSE_SAFE_CENTERS[1], 'S', '战术棱镜', None),
         PlannedSaleSlot(2, WAREHOUSE_SAFE_CENTERS[2], 'A', '贵重物品', None),
     )
-    h = _SafeSaleHarness(monkeypatch, planned, safe_before=(0, 1, 2, 3))
+    h = _SafeSaleHarness(monkeypatch, planned, occupied_before=(0, 1, 2, 3))
 
     h.open_sell()
     assert h.area_clicks == ['批量出售']
@@ -291,7 +418,7 @@ def test_sell_safe_items_happy_path_keeps_old_stock_unchanged(monkeypatch: pytes
     assert not gain_wait.is_success and not gain_wait.is_fail
     assert h.area_clicks[-1] == '出售获得确认'
     # 模拟售出后：格 1、2 清空，保留格 0、3 仍在，仓库旧库存 216 不变
-    h.safe = (0, 3)
+    h.occupied = (0, 3)
     done = h.step(_IDLE)
     assert done.is_success and done.status == BagelSellSafeItems.STATUS_DONE
     assert done.data == {'sale_coins': 320000, 'sold_count': 2}
@@ -301,7 +428,7 @@ def test_sell_safe_items_happy_path_keeps_old_stock_unchanged(monkeypatch: pytes
 @pytest.fixture
 def sale(monkeypatch: pytest.MonkeyPatch) -> _SafeSaleHarness:
     slot = PlannedSaleSlot(1, WAREHOUSE_SAFE_CENTERS[1], 'S', '贵重物品', None)
-    return _SafeSaleHarness(monkeypatch, (slot,), safe_before=(0, 1))
+    return _SafeSaleHarness(monkeypatch, (slot,), occupied_before=(0, 1))
 
 
 @pytest.mark.parametrize('qualities', [['S', 'S'], ['A']])
@@ -381,7 +508,7 @@ def test_before_sale_rechecks_unreadable_count_once(sale: _SafeSaleHarness, reco
         assert sale.step(_PREVIEW).is_success
         # 售前复核不能占用售后等待安全箱刷新的机会。
         assert sale.step(_IDLE).result == OperationRoundResultEnum.RETRY
-        sale.safe = (0,)
+        sale.occupied = (0,)
         assert sale.step(_IDLE).is_success
         assert sale.area_clicks == ['批量出售', '确认出售', '出售弹窗确认']
     else:
@@ -406,11 +533,11 @@ def test_after_sale_rechecks_warehouse_once(
     sale.open_preview()
     assert sale.step(_PREVIEW).is_success
     assert sale.step(_GAIN).result == OperationRoundResultEnum.WAIT
-    sale.warehouse_text, sale.safe = count, safe
+    sale.warehouse_text, sale.occupied = count, safe
     assert sale.step(_IDLE).result == OperationRoundResultEnum.RETRY
     sale.shots.assert_not_called()
     if recover:
-        sale.warehouse_text, sale.safe = '全部(216/280)', (0,)
+        sale.warehouse_text, sale.occupied = '全部(216/280)', (0,)
         assert sale.step(_IDLE).is_success
         sale.shots.assert_not_called()
     else:
@@ -423,7 +550,7 @@ def test_after_sale_rechecks_warehouse_once(
 def test_sell_safe_fails_if_unintended_slot_changes_or_warehouse_shrinks(monkeypatch: pytest.MonkeyPatch) -> None:
     """点选期间其他格子意外变化、或出售后右侧仓库旧库存减少，均立即失败。"""
     planned = (PlannedSaleSlot(1, WAREHOUSE_SAFE_CENTERS[1], 'S', '战术棱镜', None),)
-    h1 = _SafeSaleHarness(monkeypatch, planned, safe_before=(0, 1))
+    h1 = _SafeSaleHarness(monkeypatch, planned, occupied_before=(0, 1))
     h1.open_sell()
     wait_res1 = h1.step(_EMPTY_SELL)
     assert not wait_res1.is_success and not wait_res1.is_fail
@@ -431,7 +558,7 @@ def test_sell_safe_fails_if_unintended_slot_changes_or_warehouse_shrinks(monkeyp
     failed_sel = h1.step(_PENDING_SELL)
     assert failed_sel.is_fail and '意外变化' in failed_sel.status
 
-    h2 = _SafeSaleHarness(monkeypatch, planned, safe_before=(0, 1))
+    h2 = _SafeSaleHarness(monkeypatch, planned, occupied_before=(0, 1))
     h2.open_preview()
     assert h2.step(_PREVIEW).is_success
     # 即使安全箱也没刷新，仓库占用下降仍优先立即停止。
@@ -444,7 +571,7 @@ def test_sell_safe_fails_if_unintended_slot_changes_or_warehouse_shrinks(monkeyp
 def test_selection_must_still_match_before_preview(monkeypatch: pytest.MonkeyPatch) -> None:
     """待售底栏仍在，但已选格被替换时不能继续点确认。"""
     planned = (PlannedSaleSlot(1, WAREHOUSE_SAFE_CENTERS[1], 'S', '战术棱镜', None),)
-    h = _SafeSaleHarness(monkeypatch, planned, safe_before=(0, 1))
+    h = _SafeSaleHarness(monkeypatch, planned, occupied_before=(0, 1))
     h.open_sell()
     h.step(_EMPTY_SELL)
     h.changed_slots.add(1)
@@ -452,3 +579,83 @@ def test_selection_must_still_match_before_preview(monkeypatch: pytest.MonkeyPat
     h.changed_slots = {0}
     assert h.step(_PENDING_SELL).is_fail
     assert h.area_clicks == ['批量出售']
+
+
+def test_unrequested_preview_cannot_bypass_final_selection_check(sale: _SafeSaleHarness) -> None:
+    sale.open_sell()
+    sale.step(_EMPTY_SELL)
+    sale.changed_slots.add(1)
+    assert sale.step(_PENDING_SELL).is_success
+    assert sale.step(_PREVIEW).is_fail
+    assert sale.area_clicks == ['批量出售']
+
+
+@pytest.mark.parametrize('indices', [(5,), (1, 5), tuple(range(10))])
+def test_sell_across_both_rows(monkeypatch: pytest.MonkeyPatch, indices: tuple[int, ...]) -> None:
+    planned = tuple(PlannedSaleSlot(i, SALE_CENTERS[i], 'A', '贵重物品', None) for i in indices)
+    before = (5,) if indices == (5,) else tuple(range(10))
+    h = _SafeSaleHarness(monkeypatch, planned, before)
+    h.open_preview()
+    assert h.point_clicks == [SALE_CENTERS[i] for i in indices]
+    assert h.step(_PREVIEW).is_success
+    h.occupied = tuple(i for i in before if i not in indices)
+    result = h.step(_IDLE)
+    assert result.is_success and result.data['sold_count'] == len(indices)
+    assert h.area_clicks == ['批量出售', '确认出售', '出售弹窗确认']
+
+
+@pytest.mark.parametrize('stage', ['打开前', '点选前', '点选中', '确认前'])
+def test_reward_row_must_still_be_present(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    """连格子也保持原样，仅改变首行标题，模拟背包替换奖励栏。"""
+    screen = _settle_screen()
+    ctx = _warehouse('撤离奖励')
+    before, planned = sale_preview.plan_safe_sale(ctx, screen, DEFAULT_SELL_ITEMS)
+    h = _SafeSaleHarness(monkeypatch, planned, before)
+    monkeypatch.setattr(sell_safe, 'sale_occupied_indices', lambda *_: sale_preview.sale_occupied_indices(ctx, screen))
+    if stage != '打开前':
+        h.open_sell()
+    if stage in ('点选中', '确认前'):
+        h.step(_EMPTY_SELL)
+        for slot in planned:
+            h.changed_slots.add(slot.index)
+            if stage == '点选中' and slot == planned[-2]:
+                break
+            h.step(_PENDING_SELL)
+    ctx.ocr_service.get_ocr_result_list.return_value[0].data = '背包(1/20)'
+    visible = {'打开前': _IDLE, '点选前': _EMPTY_SELL}.get(stage, _PENDING_SELL)
+    assert h.step(visible).is_fail
+    assert '确认出售' not in h.area_clicks
+    if stage != '确认前':
+        assert WAREHOUSE_REWARD_CENTERS[0] not in h.point_clicks
+
+
+@pytest.mark.parametrize(('target', 'other'), [(0, 5), (5, 0)])
+@pytest.mark.parametrize('before_confirm', [False, True])
+def test_other_row_changed_blocks_sale(
+    monkeypatch: pytest.MonkeyPatch, target: int, other: int, before_confirm: bool,
+) -> None:
+    slot = PlannedSaleSlot(target, SALE_CENTERS[target], 'A', '贵重物品', None)
+    h = _SafeSaleHarness(monkeypatch, (slot,), (0, 5))
+    h.open_sell()
+    h.step(_EMPTY_SELL)
+    h.changed_slots.add(target)
+    if before_confirm:
+        assert h.step(_PENDING_SELL).is_success
+    h.changed_slots.add(other)
+    assert h.step(_PENDING_SELL).is_fail
+    assert h.area_clicks == ['批量出售']
+
+
+@pytest.mark.parametrize('after', [(0, 5, 6), (0, 5), (0,), (6,), None])
+def test_partial_reward_sale_rejects_missing_or_shifted_items(
+    monkeypatch: pytest.MonkeyPatch, after: tuple[int, ...] | None,
+) -> None:
+    slot = PlannedSaleSlot(5, SALE_CENTERS[5], 'A', '贵重物品', None)
+    h = _SafeSaleHarness(monkeypatch, (slot,), (0, 5, 6))
+    h.open_preview()
+    assert h.step(_PREVIEW).is_success
+    h.occupied = after  # 保留格必须仍为 (0, 6)，不能只看剩余数量。
+    assert h.step(_IDLE).result == OperationRoundResultEnum.RETRY
+    assert h.step(_IDLE).is_fail
+    h.shots.assert_called_once()
+    assert h.point_clicks == [slot.center]

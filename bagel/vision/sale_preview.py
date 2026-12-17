@@ -1,4 +1,4 @@
-"""本局安全箱逐格出售的规划、点选核验与出售确认弹窗 1 对 1 核对。
+"""本局安全箱与撤离奖励的出售规划、点选核验与确认弹窗 1 对 1 核对。
 
 所有图像处理函数按框架统一约定使用 RGB 1080p 截图。
 """
@@ -6,13 +6,14 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from itertools import permutations
 from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 from one_dragon.base.geometry.point import Point
+from scipy.optimize import linear_sum_assignment
 
 from ..defs import ITEM_QUALITIES, SELL_DISK
 from .item_vision import (
@@ -24,10 +25,21 @@ from .item_vision import (
     identify_badge,
     identify_quality,
 )
-from .slots import WAREHOUSE_SAFE_CENTERS, inspect_safe_slots, slot_occupied
+from .screen import read_area
+from .slots import (
+    WAREHOUSE_REWARD_CENTERS,
+    WAREHOUSE_SAFE_CENTERS,
+    inspect_safe_slots,
+    safe_occupied_indices,
+    slot_occupied,
+)
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
+    from zzz_od.context.zzz_context import ZContext
+
+# 本局格下标固定，空格、锁定格和售后消失的奖励栏均不改变其他格的编号。
+SALE_CENTERS = WAREHOUSE_SAFE_CENTERS + WAREHOUSE_REWARD_CENTERS
 
 # 「确认出售以下道具」弹窗 2×7 网格格心（1080p 游戏坐标）。
 # 卡片外框约 114×130，列距约 131.3、行距 147；由 docs/materials/screens/sell_confirm.webp 实测标定。
@@ -59,18 +71,25 @@ SELECT_CHANGE_MIN: float = 12.0
 
 @dataclass(frozen=True)
 class PlannedSaleSlot:
-    """待出售的一格本局安全箱物品快照。"""
+    """待出售的一格本局物品快照。"""
 
     index: int
-    """安全箱槽位下标（0 起，对应 ``WAREHOUSE_SAFE_CENTERS``）；入仓前安全箱快照取值。"""
+    """对应 ``SALE_CENTERS``，安全箱 0–4，撤离奖励 5–9。"""
     center: Point
-    """该安全箱槽位 1080p 格心。"""
+    """该槽位的 1080p 格心。"""
     quality: str
     """识别到的品质（C/B/A/S/Z）。"""
     item_type: str
     """识别到的物品类型（``SELL_TYPES`` 内）。"""
     icon: MatLike | None
-    """安全箱格心图标裁剪（RGB），用于确认出售弹窗 1 对 1 核对。"""
+    """格心图标裁剪（RGB），用于确认出售弹窗 1 对 1 核对。"""
+
+    @property
+    def label(self) -> str:
+        """两栏各自从第 1 格开始显示。"""
+        if self.index < len(WAREHOUSE_SAFE_CENTERS):
+            return f'安全箱格 {self.index + 1}'
+        return f'撤离奖励格 {self.index - len(WAREHOUSE_SAFE_CENTERS) + 1}'
 
 
 @dataclass(frozen=True)
@@ -87,30 +106,55 @@ class PreviewVerifyResult:
 
 def is_sellable(mark: BagelSlotMark, sell_items: Mapping[str, Collection[str]]) -> bool:
     """判断一格物品是否命中本局出售范围；未认出类型或品质的物品一律保留。"""
+    # 自定义 Z 品质只适用于安全箱。特殊奖励与未知类型不在可售类型表中。
+    if mark.index >= len(WAREHOUSE_SAFE_CENTERS) and mark.quality == 'Z':
+        return False
     return (
         mark.quality in ITEM_QUALITIES.get(mark.item_type, ())
         and mark.quality in sell_items.get(mark.item_type, ())
     )
 
 
+def reward_occupied_indices(ctx: ZContext, screen: MatLike) -> tuple[int, ...] | None:
+    """只在首行标题明确为撤离奖励时读上排。售后须认出背包上移才能按整栏消失处理。"""
+    title = ''.join(read_area(ctx, screen, '贝果-仓库', '左栏首行标题').split()).casefold()
+    if title.startswith(('背包', 'backpack')):
+        return ()
+    if title not in ('撤离奖励', 'extractionrewards', 'evacuationrewards'):
+        return None
+    row = inspect_safe_slots(screen, WAREHOUSE_REWARD_CENTERS)
+    if row is None or row.locked:
+        return None
+    return tuple(len(WAREHOUSE_SAFE_CENTERS) + index for index in row.occupied)
+
+
+def sale_occupied_indices(ctx: ZContext, screen: MatLike) -> tuple[int, ...] | None:
+    """合并两栏已占用格，任一栏状态不明都不能据此出售。"""
+    safe = safe_occupied_indices(screen)
+    if safe is None:
+        return None
+    rewards = reward_occupied_indices(ctx, screen)
+    return None if rewards is None else safe + rewards
+
+
 def plan_safe_sale(
+    ctx: ZContext,
     screen: MatLike,
     sell_items: Mapping[str, Collection[str]],
 ) -> tuple[tuple[int, ...], tuple[PlannedSaleSlot, ...]] | None:
-    """扫描结算仓库安全箱，返回 ``(已占用下标, 待售格快照)``；安全箱状态不明返回 None。
+    """扫描结算仓库两栏，返回 ``(已占用下标, 待售格快照)``，状态不明返回 None。
 
     Args:
+        ctx: 读取左栏首行标题的运行上下文。
         screen: 结算仓库整屏截图，RGB 1080p。
         sell_items: 允许出售的 ``{物品类型: 品质集合}``。
     """
-    slots_state = inspect_safe_slots(screen, WAREHOUSE_SAFE_CENTERS)
-    if slots_state is None:
+    occupied = sale_occupied_indices(ctx, screen)
+    if occupied is None:
         return None
-    if not slots_state.occupied or not sell_items:
-        return slots_state.occupied, ()
     planned: list[PlannedSaleSlot] = []
-    for index in slots_state.occupied:
-        center = WAREHOUSE_SAFE_CENTERS[index]
+    for index in occupied:
+        center = SALE_CENTERS[index]
         # 出售设置的「数据存盘」对应迷宫存盘角标。此处按结算品质筛选，不改变局内拾取优先级。
         badge = identify_badge(screen, center)
         item_type = SELL_DISK if badge == ITEM_TYPE_MAZE_DISK else badge
@@ -124,12 +168,16 @@ def plan_safe_sale(
             item_type=mark.item_type,
             icon=icon_patch(screen, mark.center, STACK_ICON_HALF),
         ))
-    return slots_state.occupied, tuple(planned)
+    return occupied, tuple(planned)
 
 
 def safe_slot_select_patch(screen: MatLike, center: Point) -> MatLike | None:
     """裁出批量出售态下格子右上角勾选圈区域（RGB）；越界返回 None。"""
     left, top, right, bottom = _SELECT_RING_BOX
+    # 实拍两排圈心分别在 y=183、849，相对格心上移 47、48 像素。
+    if center.y == WAREHOUSE_REWARD_CENTERS[0].y:
+        top += 1
+        bottom += 1
     x1, y1 = int(center.x) + left, int(center.y) + top
     x2, y2 = int(center.x) + right, int(center.y) + bottom
     if x1 < 0 or y1 < 0 or x2 > screen.shape[1] or y2 > screen.shape[0]:
@@ -184,10 +232,10 @@ def identify_preview_quality(screen: MatLike, center: Point) -> str:
 
 
 def preview_icon_match_score(source_icon: MatLike | None, preview_window: MatLike | None) -> float:
-    """安全箱图标与确认弹窗大卡图标的相关度，三通道单独比对取最差通道。
+    """本局物品与确认弹窗大卡图标的相关度，三通道单独比对取最差通道。
 
     Args:
-        source_icon: 安全箱源格图标裁剪（RGB）。
+        source_icon: 本局源格图标裁剪（RGB）。
         preview_window: 确认弹窗槽位搜索窗（RGB）。
     """
     if source_icon is None or preview_window is None or source_icon.size == 0 or preview_window.size == 0:
@@ -212,6 +260,22 @@ def preview_icon_match_score(source_icon: MatLike | None, preview_window: MatLik
     return best
 
 
+def _best_min_score(scores: np.ndarray) -> float:
+    """二分能完整配对的最高分界，保留原先最大化最低分的语义，复杂度 O(n³ log n)。"""
+    levels = np.unique(scores)
+    low, high = 0, len(levels)
+    while low + 1 < high:
+        mid = (low + high) // 2
+        # 低于分界的边代价为 1，其余为 0。只有总代价为 0 才能让每一对都达标。
+        below = scores < levels[mid]
+        rows, cols = linear_sum_assignment(below)
+        if below[rows, cols].any():
+            high = mid
+        else:
+            low = mid
+    return float(levels[low])
+
+
 def verify_sale_preview(
     screen: MatLike,
     planned: Sequence[PlannedSaleSlot],
@@ -223,10 +287,10 @@ def verify_sale_preview(
 
     Args:
         screen: 确认弹窗整屏截图，RGB 1080p。
-        planned: 本局计划出售的安全箱物品快照（最多 5 件，全部落在弹窗首排）。
+        planned: 本局实际最多 10 格，核对器支持弹窗两排共 14 格。
         min_icon_score: 图标三通道最低相关度阈值。
     """
-    if not 1 <= len(planned) <= len(WAREHOUSE_SAFE_CENTERS):
+    if not 1 <= len(planned) <= len(PREVIEW_CENTERS):
         return PreviewVerifyResult(False, '计划出售清单数量无效', 0)
     if screen is None or screen.shape != (1080, 1920, 3):
         return PreviewVerifyResult(False, '确认弹窗截图尺寸无效', 0)
@@ -246,19 +310,20 @@ def verify_sale_preview(
             len(occupied),
         )
     windows = [icon_patch(screen, center, PREVIEW_WINDOW_HALF) for center in occupied]
-    count = len(planned)
-    scores: list[list[float]] = [[-1.0] * count for _ in range(count)]
-    for src_idx, slot in enumerate(planned):
-        for dst_idx in range(count):
-            if qualities[dst_idx] != slot.quality:
-                continue
-            scores[src_idx][dst_idx] = preview_icon_match_score(slot.icon, windows[dst_idx])
 
-    best_min = -1.0
-    for assignment in permutations(range(count)):
-        pair_min = min(scores[src_idx][dst_idx] for src_idx, dst_idx in enumerate(assignment))
-        if pair_min > best_min:
-            best_min = pair_min
+    def score_row(slot: PlannedSaleSlot) -> list[float]:
+        return [
+            preview_icon_match_score(slot.icon, window) if quality == slot.quality else -1.0
+            for quality, window in zip(qualities, windows, strict=True)
+        ]
+
+    if len(planned) <= len(WAREHOUSE_SAFE_CENTERS):
+        scores = [score_row(slot) for slot in planned]
+    else:
+        # 大清单的耗时主要在 OpenCV 多尺度比对。各行只读同一帧，不跨帧复用分数。
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            scores = list(pool.map(score_row, planned))
+    best_min = _best_min_score(np.asarray(scores))
     if best_min < min_icon_score:
         return PreviewVerifyResult(
             False,

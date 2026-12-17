@@ -1,15 +1,18 @@
 """正式结算的失败分支与开房卡出售保护。"""
 
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
+from one_dragon.utils import cv2_utils
 
 from bagel import app as bagel_app
 from bagel.config import BagelConfig
 from bagel.operation import settle
 from bagel.operation.deposit import BagelDeposit
+from bagel.operation.go_back import BagelReturn
 from bagel.operation.organize_backpack import BagelOrganizeBackpack
 
 
@@ -70,6 +73,7 @@ def test_protected_only_sale_keeps_deposit_checks(monkeypatch: pytest.MonkeyPatc
         monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
         monkeypatch.setattr(op, '_settle_notice', lambda: None)
         monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _, rem=remaining: (0,) if rem else ())
+        monkeypatch.setattr(settle, 'reward_occupied_indices', lambda *_: ())
         monkeypatch.setattr(settle.screen, 'read_area', lambda *args, cap=capacity: cap)
         sale = Mock()
         monkeypatch.setattr(settle, 'BagelSellSafeItems', sale)
@@ -95,6 +99,100 @@ def test_sell_new_items_waits_for_slow_warehouse(monkeypatch: pytest.MonkeyPatch
     assert op.sell_new_items().status == '跳过出售'
 
 
+@pytest.fixture
+def reward_only(monkeypatch: pytest.MonkeyPatch) -> settle.BagelSettleWarehouse:
+    """保留实拍撤离奖励，把安全箱替换为空箱。"""
+    screens = Path(__file__).resolve().parents[1] / 'docs/materials/screens'
+    op = settle.BagelSettleWarehouse(Mock(), True)
+    op.last_screenshot = cv2_utils.read_image(str(screens / 'warehouse_after_settle.webp'))
+    empty = cv2_utils.read_image(str(screens / 'warehouse_after_deposit.webp'))
+    op.last_screenshot[830:960] = empty[830:960]
+    op.ctx.ocr_service.get_ocr_result_list.return_value = [Mock(data='撤离奖励', x=0, y=0)]
+    monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
+    monkeypatch.setattr(op, '_settle_notice', lambda: None)
+    return op
+
+
+def test_reward_only_sale_then_full_warehouse(monkeypatch: pytest.MonkeyPatch, reward_only) -> None:
+    op = reward_only
+    sale = Mock()
+    sale.STATUS_DONE = settle.BagelSellSafeItems.STATUS_DONE
+    sale.return_value.execute.return_value = OperationResult(True, sale.STATUS_DONE, data={'sale_coins': 40000})
+    monkeypatch.setattr(settle, 'BagelSellSafeItems', sale)
+    monkeypatch.setattr(settle.screen, 'read_area', lambda *_: '全部(280/280)')
+    monkeypatch.setattr(op, '_deposit', lambda: OperationResult(True, BagelDeposit.STATUS_EMPTY))
+    assert op.sell_new_items().status == '已出售本局物品'
+    _, planned, occupied = sale.call_args.args
+    assert occupied == (5,) and [s.center.tuple() for s in planned] == [(267, 230)]
+    op.ctx.ocr_service.get_ocr_result_list.return_value[0].data = '背包(0/20)'
+    assert op.deposit_remaining().is_success
+    assert op.clean_after_deposit().is_success
+    assert op.deposit_after_sale().is_success
+    result = op.verify_warehouse_capacity()
+    assert result.is_success and result.status == BagelDeposit.STATUS_DONE
+    assert result.data == {'sale_completed': True, 'sale_coins': 40000, 'warehouse_capacity': (280, 280)}
+
+
+@pytest.mark.parametrize('used', [279, 280])
+def test_retained_reward_needs_room_before_return(monkeypatch: pytest.MonkeyPatch, reward_only, used: int) -> None:
+    op = reward_only
+    op.sell_items = {'材料': ('S',)}
+    monkeypatch.setattr(settle.screen, 'read_area', lambda *_: f'全部({used}/280)')
+    sale = Mock()
+    monkeypatch.setattr(settle, 'BagelSellSafeItems', sale)
+    monkeypatch.setattr(settle, 'BagelCleanWarehouse', sale)
+    assert op.sell_new_items().status == '跳过出售'
+
+    deposit = BagelDeposit(op.ctx, return_on_remaining=True)
+    deposit.last_screenshot = op.last_screenshot
+    monkeypatch.setattr(deposit, '_warehouse_ready', lambda: True)
+    monkeypatch.setattr(deposit, '_settle_notice', lambda: None)
+    monkeypatch.setattr(deposit, '_warehouse_count', lambda: used)
+    click = Mock()
+    monkeypatch.setattr(deposit, 'round_by_find_and_click_area', click)
+    result = deposit.prepare_and_click()
+    assert result.is_success and result.status == BagelDeposit.STATUS_EMPTY
+    click.assert_not_called()
+    monkeypatch.setattr(op, '_deposit', lambda: OperationResult(True, result.status))
+    assert op.deposit_remaining().is_success
+    assert op.clean_after_deposit().is_success
+    verified = op.verify_warehouse_capacity()
+    sale.assert_not_called()
+    if used == 280:
+        assert verified.is_fail and '空位不足' in verified.status
+    else:
+        assert verified.is_success and verified.data['warehouse_capacity'] == (280, 280)
+
+
+def test_starting_reward_skips_planning_and_only_transfers(monkeypatch: pytest.MonkeyPatch, reward_only) -> None:
+    op = settle.BagelSettleWarehouse(reward_only.ctx, True, starting=True)
+    op.last_screenshot = reward_only.last_screenshot
+    monkeypatch.setattr(settle, 'plan_safe_sale', Mock(side_effect=AssertionError))
+    transfer = Mock()
+    transfer.return_value.execute.return_value = OperationResult(True, '携带物已全部转存', data={'moved': 0})
+    monkeypatch.setattr(settle, 'BagelStoreCarried', transfer)
+    assert op.sell_new_items().status == '跳过出售'
+    assert op.deposit_remaining().is_success
+    transfer.return_value.execute.assert_called_once()
+    assert op.clean_after_deposit().is_success and not op.sale_completed
+
+
+def test_return_confirms_automatic_reward_transfer_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    op = BagelReturn(Mock())
+    visible = {'撤离奖励标题'}
+    monkeypatch.setattr(op, '_has', lambda area, _: area in visible)
+    monkeypatch.setattr(op, '_arrival_status', lambda: None)
+    click = Mock(return_value=op.round_success('撤离奖励确认'))
+    monkeypatch.setattr(op, 'round_by_find_and_click_area', click)
+    assert op.wait_entry().result == OperationRoundResultEnum.WAIT
+    click.assert_not_called()
+    visible.add('撤离奖励说明')
+    assert op.wait_entry().result == OperationRoundResultEnum.WAIT
+    assert op.wait_entry().is_fail
+    click.assert_called_once()
+    assert click.call_args.args[-1] == '撤离奖励确认'
+
+
 def test_sell_new_items_before_deposit_and_starting_never_sells(monkeypatch: pytest.MonkeyPatch) -> None:
     """正式结算先逐格卖本局命中项再入仓；启动转存（starting=True）绝不触发出售。"""
     from one_dragon.base.geometry.point import Point
@@ -106,7 +204,7 @@ def test_sell_new_items_before_deposit_and_starting_never_sells(monkeypatch: pyt
     op.last_screenshot = Mock()
     monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
     monkeypatch.setattr(op, '_settle_notice', lambda: None)
-    monkeypatch.setattr(settle, 'plan_safe_sale', lambda _sc, _items: ((0, 1), planned))
+    monkeypatch.setattr(settle, 'plan_safe_sale', lambda *_: ((0, 1), planned))
     sale_op = Mock()
     sale_op.STATUS_DONE = settle.BagelSellSafeItems.STATUS_DONE
     sale_op.return_value.execute.return_value = OperationResult(
@@ -115,6 +213,7 @@ def test_sell_new_items_before_deposit_and_starting_never_sells(monkeypatch: pyt
     monkeypatch.setattr(settle, 'BagelSellSafeItems', sale_op)
     monkeypatch.setattr(op, '_deposit', Mock(return_value=OperationResult(True, BagelDeposit.STATUS_DONE)))
     monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _: ())
+    monkeypatch.setattr(settle, 'reward_occupied_indices', lambda *_: ())
     monkeypatch.setattr(settle.screen, 'read_area', lambda *args: '全部(216/280)')
 
     assert op.sell_new_items().is_success
@@ -136,7 +235,7 @@ def test_sell_new_items_before_deposit_and_starting_never_sells(monkeypatch: pyt
     all_sold.last_screenshot = Mock()
     monkeypatch.setattr(all_sold, '_warehouse_ready', lambda: True)
     monkeypatch.setattr(all_sold, '_settle_notice', lambda: None)
-    monkeypatch.setattr(settle, 'plan_safe_sale', lambda _sc, _items: ((1,), planned))
+    monkeypatch.setattr(settle, 'plan_safe_sale', lambda *_: ((1,), planned))
     monkeypatch.setattr(settle, 'BagelSellSafeItems', sale_op)
     monkeypatch.setattr(all_sold, '_deposit', Mock(return_value=OperationResult(True, BagelDeposit.STATUS_EMPTY)))
     assert all_sold.sell_new_items().is_success
@@ -151,7 +250,7 @@ def test_sell_new_items_before_deposit_and_starting_never_sells(monkeypatch: pyt
     sale_op.reset_mock()
     monkeypatch.setattr(keep_only, '_warehouse_ready', lambda: True)
     monkeypatch.setattr(keep_only, '_settle_notice', lambda: None)
-    monkeypatch.setattr(settle, 'plan_safe_sale', lambda _sc, _items: ((0, 1), ()))
+    monkeypatch.setattr(settle, 'plan_safe_sale', lambda *_: ((0, 1), ()))
     monkeypatch.setattr(settle, 'BagelSellSafeItems', sale_op)
     monkeypatch.setattr(keep_only, '_deposit', Mock(return_value=OperationResult(True, BagelDeposit.STATUS_FULL)))
     assert keep_only.sell_new_items().status == '跳过出售'
@@ -216,6 +315,7 @@ def test_verify_warehouse_capacity_reports_full_tab_only(monkeypatch: pytest.Mon
     op = settle.BagelSettleWarehouse(Mock(), False)
     monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
     monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _: ())
+    monkeypatch.setattr(settle, 'reward_occupied_indices', lambda *_: ())
     monkeypatch.setattr(settle.screen, 'read_area', lambda *args: '全部(279/280)')
     res_full = op.verify_warehouse_capacity()
     assert res_full.is_success and res_full.data['warehouse_capacity'] == (279, 280)

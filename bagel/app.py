@@ -1248,7 +1248,7 @@ class BagelApp(ZApplication):
         return self.round_by_op_result(result)
 
     def _settle_warehouse(self, finishing: bool = False) -> OperationResult:
-        """按当前出售模式结算仓库：默认仅卖本局安全箱新物品；批量出售模式按间隔清理仓库。"""
+        """默认仅卖本局安全箱物品和撤离奖励，批量出售模式按间隔清理仓库。"""
         sell_mode = self.config.sell_mode
         if sell_mode == SELL_MODE_WAREHOUSE:
             due = self.rounds_since_sell + 1 >= self.config.sell_interval

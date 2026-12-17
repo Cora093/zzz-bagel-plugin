@@ -1,4 +1,4 @@
-"""入仓前逐格出售本局安全箱物品：不点快速选择，绝不触碰右侧仓库旧库存。"""
+"""入仓前逐格出售本局安全箱与撤离奖励中的物品，不点快速选择和右侧仓库。"""
 
 from __future__ import annotations
 
@@ -12,12 +12,13 @@ from one_dragon.utils.log_utils import log
 from .. import screenshot
 from ..stats import parse_value
 from ..vision.sale_preview import (
+    SALE_CENTERS,
     PlannedSaleSlot,
+    sale_occupied_indices,
     selection_patch_changed,
     verify_sale_preview,
 )
 from ..vision.screen import parse_capacity_pair, read_area
-from ..vision.slots import WAREHOUSE_SAFE_CENTERS, safe_occupied_indices
 from .operation import BagelOperation
 
 if TYPE_CHECKING:
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
 
 
 class BagelSellSafeItems(BagelOperation):
-    """仅出售本局安全箱里命中范围的格子；逐格点选、核对确认弹窗后再确认，仓库旧库存零变动。"""
+    """仅出售本局两栏里命中范围的格子，逐格点选、核对确认弹窗后再确认。"""
 
     STATUS_DONE: str = '本局物品出售已完成'
     _CLICK_CONFIRM_SECONDS: float = 1.5
@@ -39,30 +40,30 @@ class BagelSellSafeItems(BagelOperation):
         self,
         ctx: ZContext,
         planned: Sequence[PlannedSaleSlot],
-        safe_before: tuple[int, ...],
+        occupied_before: tuple[int, ...],
     ) -> None:
         """
         Args:
             ctx: 运行上下文。
-            planned: 本局计划出售的安全箱格子快照（非空，下标均在 ``safe_before`` 内）。
-            safe_before: 进入出售前安全箱全部已占用格下标。
+            planned: 本局计划出售的格子快照（非空，下标均在 ``occupied_before`` 内）。
+            occupied_before: 进入出售前安全箱和撤离奖励全部已占用格下标。
         """
         super().__init__(ctx, op_name='贝果-出售本局物品', timeout_seconds=90)
         if not planned:
-            raise ValueError('待出售安全箱清单不能为空')
-        if not {slot.index for slot in planned}.issubset(safe_before):
-            raise ValueError('待出售格子不在安全箱占用清单内')
-        if any(index not in range(len(WAREHOUSE_SAFE_CENTERS)) for index in safe_before):
-            raise ValueError('安全箱占用下标越界')
+            raise ValueError('本局待售清单不能为空')
+        if not {slot.index for slot in planned}.issubset(occupied_before):
+            raise ValueError('待出售格子不在本局占用清单内')
+        if any(index not in range(len(SALE_CENTERS)) for index in occupied_before):
+            raise ValueError('本局物品占用下标越界')
         if len({slot.index for slot in planned}) != len(planned):
             raise ValueError('待出售格子重复')
-        if any(slot.center != WAREHOUSE_SAFE_CENTERS[slot.index] for slot in planned):
-            raise ValueError('待出售格子坐标与安全箱下标不符')
+        if any(slot.center.tuple() != SALE_CENTERS[slot.index].tuple() for slot in planned):
+            raise ValueError('待出售格子坐标与本局下标不符')
         self.planned: tuple[PlannedSaleSlot, ...] = tuple(planned)
-        self.safe_before: tuple[int, ...] = tuple(safe_before)
+        self.occupied_before = occupied_before
         self._planned_indices: frozenset[int] = frozenset(slot.index for slot in self.planned)
-        self._expected_safe_after: tuple[int, ...] = tuple(
-            index for index in self.safe_before if index not in self._planned_indices
+        self._expected_after = tuple(
+            index for index in occupied_before if index not in self._planned_indices
         )
         self._warehouse_before: int | None = None
         self._warehouse_recheck_pending: bool = False
@@ -146,13 +147,10 @@ class BagelSellSafeItems(BagelOperation):
 
     @operation_node(name='打开批量出售', is_start_node=True, node_max_retry_times=8, timeout_seconds=12)
     def open_sell(self) -> OperationRoundResult:
-        """核对安全箱与仓库基线后进入批量出售态；已存在选中项时直接停止。"""
+        """核对两栏与仓库基线后进入批量出售态，已存在选中项时直接停止。"""
         if self._warehouse_idle():
-            occupied = safe_occupied_indices(self.last_screenshot)
-            if occupied != self.safe_before:
-                return self.round_fail(
-                    f'出售前安全箱状态变化（预期 {self.safe_before}，实测 {occupied}），停止并保留现场',
-                )
+            if sale_occupied_indices(self.ctx, self.last_screenshot) != self.occupied_before:
+                return self.round_fail('出售前本局物品状态不符，停止并保留现场')
             count = self._warehouse_count()
             if count is None:
                 return self._recheck_warehouse('出售前无法读取仓库占用')
@@ -177,18 +175,20 @@ class BagelSellSafeItems(BagelOperation):
         if self._sell_base_frame is None:
             return set()
         return {
-            index for index in self.safe_before
-            if selection_patch_changed(self._sell_base_frame, self.last_screenshot, WAREHOUSE_SAFE_CENTERS[index])
+            index for index in self.occupied_before
+            if selection_patch_changed(self._sell_base_frame, self.last_screenshot, SALE_CENTERS[index])
         }
 
     # 首次点击只返回等待。后续由底栏识别成功，或两套底栏同时可见时由框架的 until_find_all 返回成功。
     @node_from(from_name='打开批量出售')
-    @operation_node(name='逐格点选安全箱', timeout_seconds=30)
+    @operation_node(name='逐格点选本局物品', timeout_seconds=60)
     def select_safe_slots(self) -> OperationRoundResult:
-        """逐格点击待售安全箱格心，每点一格核对勾选态变化并确认其余格未受影响。"""
+        """每次点击前重新确认两栏占用，防止奖励栏消失后点到背包。"""
         bar = self._sell_bar()
         if bar is None:
             return self.round_wait('等待批量出售界面就绪', wait=0.4)
+        if sale_occupied_indices(self.ctx, self.last_screenshot) != self.occupied_before:
+            return self.round_fail('点选时本局物品状态不符，停止并保留现场')
         if self._sell_base_frame is None:
             if bar == '待售界面':
                 return self.round_fail('点选前已有选中物品，停止并保留现场')
@@ -198,23 +198,23 @@ class BagelSellSafeItems(BagelOperation):
             slot = self._pending_slot
             changed = self._changed_slots()
             if changed - {slot.index} != self._selected:
-                return self.round_fail(f'点选格 {slot.index + 1} 时其他格状态意外变化，停止并保留现场')
+                return self.round_fail(f'点选{slot.label} 时其他格状态意外变化，停止并保留现场')
             if slot.index in changed:
                 if bar != '待售界面':
                     return self.round_wait('等待待售底栏就绪', wait=0.4)
                 self._selected.add(slot.index)
                 self._pending_slot = None
                 self._pending_retries = 0
-                log.info('贝果本局出售：已选中安全箱格 %s（%s %s）', slot.index + 1, slot.quality, slot.item_type)
+                log.info('贝果本局出售：已选中%s（%s %s）', slot.label, slot.quality, slot.item_type)
             elif self.operation_usage_time - self._pending_clicked_at >= self._CLICK_CONFIRM_SECONDS:
                 if self._pending_retries >= self._MAX_SLOT_RETRIES:
-                    return self.round_fail(f'点击安全箱格 {slot.index + 1} 后未能核对选中态，停止并保留现场')
+                    return self.round_fail(f'点击{slot.label} 后未能核对选中态，停止并保留现场')
                 self._pending_retries += 1
                 self.ctx.controller.click(slot.center)
                 self._pending_clicked_at = self.operation_usage_time
-                return self.round_wait('重点击待售安全箱格', wait=0.35)
+                return self.round_wait('重新点选本局待售物品', wait=0.35)
             else:
-                return self.round_wait('等待安全箱格选中态更新', wait=0.25)
+                return self.round_wait('等待本局物品选中态更新', wait=0.25)
 
         remaining = [slot for slot in self.planned if slot.index not in self._selected]
         if not remaining:
@@ -227,17 +227,20 @@ class BagelSellSafeItems(BagelOperation):
         self._pending_slot = next_slot
         self._pending_clicked_at = self.operation_usage_time
         self._pending_retries = 0
-        return self.round_wait('等待安全箱格选中态更新', wait=0.35)
+        return self.round_wait('等待本局物品选中态更新', wait=0.35)
 
-    @node_from(from_name='逐格点选安全箱', status='点选完成')
+    @node_from(from_name='逐格点选本局物品', status='点选完成')
     @operation_node(name='点击确认出售', node_max_retry_times=8)
     def click_sell(self) -> OperationRoundResult:
         """确认待售底栏后点击确认出售，等待弹出物品确认窗口。"""
         if self._has_area('出售确认标题'):
+            if not self.node_clicked:
+                return self.round_fail('点选后意外出现出售弹窗，停止并保留现场')
             return self.round_success('确认出售')
         if self._sell_bar() != '待售界面':
             return self.round_retry('等待待售底栏就绪', wait=0.4)
-        if self._changed_slots() != self._planned_indices:
+        if (sale_occupied_indices(self.ctx, self.last_screenshot) != self.occupied_before
+                or self._changed_slots() != self._planned_indices):
             return self.round_fail('待售格与本局计划不一致，停止并保留现场')
         return self.round_by_find_and_click_area(
             self.last_screenshot, '贝果-仓库', '确认出售',
@@ -320,16 +323,14 @@ class BagelSellSafeItems(BagelOperation):
             return self.round_fail(
                 f'出售后仓库占用下降（{self._warehouse_before} -> {warehouse_after}），停止并保留现场',
             )
-        safe_after = safe_occupied_indices(self.last_screenshot)
-        if safe_after is None:
-            return self._recheck_warehouse('出售后安全箱状态不明')
-        if safe_after != self._expected_safe_after:
-            return self._recheck_warehouse(
-                f'出售后安全箱占用不符（预期 {self._expected_safe_after}，实测 {safe_after}）',
-            )
+        occupied_after = sale_occupied_indices(self.ctx, self.last_screenshot)
+        if occupied_after is None:
+            return self._recheck_warehouse('出售后本局物品状态不明')
+        if occupied_after != self._expected_after:
+            return self._recheck_warehouse('出售后本局物品占用不符')
         log.info(
-            '贝果本局出售核验：售出 %s 件；安全箱 %s -> %s，仓库旧库存 %s -> %s 保持不变',
-            len(self.planned), self.safe_before, safe_after, self._warehouse_before, warehouse_after,
+            '贝果本局出售核验：售出 %s 件，保留 %s 件，仓库占用 %s -> %s',
+            len(self.planned), len(occupied_after), self._warehouse_before, warehouse_after,
         )
         return self.round_success(
             self.STATUS_DONE,

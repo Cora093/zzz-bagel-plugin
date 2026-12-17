@@ -63,7 +63,7 @@ SAFE_UNLOCK_HITS: int = 4
 # 仓库清理：default 按默认方案出售；custom 按自定义范围出售。
 CLEAN_MODE_DEFAULT: str = 'default'
 CLEAN_MODE_CUSTOM: str = 'custom'
-# 出售模式：safe 仅卖本局安全箱新物品（新默认，旧库存始终不卖）；warehouse 保留旧版批量出售（按间隔清整个仓库）。
+# 出售模式：safe 仅卖本局安全箱物品和撤离奖励，warehouse 保留旧版批量出售（按间隔清整个仓库）。
 SELL_MODE_SAFE: str = 'safe'
 SELL_MODE_WAREHOUSE: str = 'warehouse'
 SELL_MODES: tuple[str, ...] = (SELL_MODE_SAFE, SELL_MODE_WAREHOUSE)
@@ -112,7 +112,7 @@ ITEM_QUALITIES: dict[str, tuple[str, ...]] = {
 }
 """游戏物品实际存在的品质。仓库「其他」是合并筛选项，不是单独的物品类型。"""
 SELL_TYPES: tuple[str, ...] = tuple(ITEM_QUALITIES)
-"""本局安全箱允许按类型选择的物品。"""
+"""仅卖本局允许按类型选择的物品。"""
 DEFAULT_SELL_ITEMS: dict[str, tuple[str, ...]] = {
     '贵重物品': ('C', 'B', 'A', 'S'),
     '战术棱镜': ('C', 'B', 'A', 'S'),

@@ -110,7 +110,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         '带什么',
         (
-            ('只带出安全箱', '插件不走撤离点，从暂停菜单退出。**只有安全箱里的物品能带出来。**'),
+            ('只带出安全箱', '插件不走撤离点，从暂停菜单退出。**搜到的物品只有放进安全箱才能带出。**'),
             ('蓝图优先', '默认开启，安全箱优先放蓝图。'),
             (
                 '低优先级物品',
@@ -129,9 +129,10 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         (
             (
                 '仅卖本局（默认）',
-                '每局入仓前**只卖本局安全箱带出的新物品，不卖仓库旧库存。**'
+                '每局入仓前，**只卖安全箱和本局撤离奖励中符合范围的物品。**'
+                '安全箱为空时也会处理撤离奖励。仓库旧库存和启动时已有的物品不卖。'
                 '默认只卖 C 至 S 级贵重物品、战术棱镜和材料。自定义范围中的数据存盘和门禁卡只可选 S、Z 品质。'
-                '仓库满且保留物品放不下时直接停止，不会为了腾位去卖旧库存。',
+                '撤离奖励中的 Z 级物品、菲林和零号业绩始终保留。仓库空位不足时停止。',
             ),
             (
                 '批量出售',
@@ -281,7 +282,7 @@ def log_start(
                 f'{name} {"/".join(sell_items[name])}' for name in SELL_TYPES if sell_items.get(name)
             ) or '无'
             log.info(
-                '自动出售：仅卖本局新物品，仓库旧库存不卖 · %s范围（%s）。',
+                '自动出售：仅卖本局安全箱物品和撤离奖励，仓库旧库存不卖 · %s范围（%s）。',
                 '自定义' if custom else '默认', sell_text,
             )
             if uses_keycard and custom and any(config.sell_items.get(name) for name in KEYCARD_KEEP_TYPES):
@@ -324,6 +325,8 @@ def log_time_limit(plan: TimeLimitPlan | None) -> None:
 def stop_guidance(status: str | None) -> str:
     """按停止原因给出处理建议，不改变成功与失败判定。"""
     reason = status or ''
+    if '撤离奖励无法全部转存' in reason:
+        return '仓库空位不足。请先腾出空位，确认撤离奖励已转存后再启动。'
     if '视为爆仓' in reason or '自动出售关闭' in reason or '仓库已满' in reason:
         return '安全箱里还有物品没存进仓库。请腾出仓库空位，再重新启动。'
     if '仅部分入仓' in reason and '安全箱' in reason:
