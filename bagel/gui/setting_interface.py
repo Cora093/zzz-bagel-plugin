@@ -58,6 +58,7 @@ from ..config import (
     BagelMode,
     BagelSellMode,
     scope_groups,
+    sell_items_from_steps,
 )
 from ..const import APP_ID
 from ..defs import (
@@ -1699,7 +1700,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             table.addWidget(tag_row(qualities, widget), row, 2)
         column.addLayout(table)
         label = QualityHintLabel(
-            '不卖：金色蓝图、', 'Z', ' 品质、装备、战术道具、门禁卡', widget,
+            '不卖：金色蓝图、', 'Z', ' 品质、装备、战术道具、门禁卡、数据存盘', widget,
         )
         label.setWordWrap(True)
         column.addWidget(label)
@@ -1811,7 +1812,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self._refresh_clean_options()
 
     def _warehouse_sale_messages(self, steps: list[BagelCleanStep]) -> tuple[str, list[str]]:
-        """批量出售自定义范围的提示：无法启动的原因，以及会卖红色物品或蓝图的警告。"""
+        """批量出售自定义范围的启动校验与出售提醒。"""
         incomplete = [
             str(index + 1)
             for index, step in enumerate(steps)
@@ -1824,22 +1825,9 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             validation = '还没选要卖的品质，无法启动'
         else:
             validation = ''
-        protected = KEYCARD_KEEP_TYPES if self.config is not None and self.config.uses_keycard else ()
-
-        def sells(name: str, quality: str) -> bool:
-            return name not in protected and any(name in step.types and quality in step.qualities for step in steps)
-
-        warnings: list[str] = []
-        z_types = '、'.join(name for name in CLEAN_TYPES if sells(name, 'Z'))
-        if z_types:
-            warnings.append(f'红色（Z）「{z_types}」会被出售（含仓库旧库存），请注意确认。')
-        blueprint_colors = '和'.join(
-            color for quality, color in (('S', '金色'), ('Z', '红色'))
-            if sells('其他', quality)
+        return validation, usage.sale_warnings(
+            sell_items_from_steps(steps), warehouse=True, uses_keycard=self.config is not None and self.config.uses_keycard,
         )
-        if blueprint_colors:
-            warnings.append(f'{blueprint_colors}蓝图会被出售（含仓库旧库存），请注意确认。')
-        return validation, warnings
 
     def _active_sale_messages(self) -> tuple[str, list[str]]:
         """按当前选中的出售方式返回对应的校验错误与风险警告。"""
@@ -1850,29 +1838,10 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
     def _sale_messages(self) -> tuple[str, list[str]]:
         """仅卖本局自定义出售的提示：无法启动的原因（没有就是空串），以及高风险出售警告。"""
         items = self._sell_items()
-        legacy_other = self.config is not None and self.config.legacy_sell_has_other()
-        if not any(items.values()):
-            if legacy_other:
-                validation = '旧范围中的「其他」未自动迁移，请重新选择出售范围或改用默认'
-            else:
-                validation = '还没选要卖的品质，无法启动'
-        else:
-            validation = ''
-        protected = KEYCARD_KEEP_TYPES if self.config is not None and self.config.uses_keycard else ()
-
-        def sells(name: str, quality: str) -> bool:
-            return name not in protected and quality in items.get(name, ())
-
-        warnings: list[str] = []
-        if legacy_other and items:
-            warnings.append('旧范围中的「其他」未自动迁移，请按需单独勾选。')
-        z_types = '、'.join(name for name in SELL_TYPES if sells(name, 'Z'))
-        if z_types:
-            warnings.append(f'本局红色（Z）「{z_types}」会被出售，请注意确认。')
-        blueprint_q = items.get('蓝图', ())
-        if blueprint_q:
-            warnings.append(f'本局蓝图（{_quality_text(blueprint_q)}）会被出售，请注意确认。')
-        return validation, warnings
+        validation = '' if any(items.values()) else '还没选要卖的品质，无法启动'
+        return validation, usage.sale_warnings(
+            items, warehouse=False, uses_keycard=self.config is not None and self.config.uses_keycard,
+        )
 
     def _refresh_clean_options(self) -> None:
         """刷新出售区的可见部分、各类型阶梯与提示，再刷新摘要和启动检查。"""
@@ -1902,7 +1871,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             if keep:
                 ladder.set_state((), keep_label)
             else:
-                warn = 'Z' in qualities or (name == '蓝图' and bool(qualities))
+                warn = 'Z' in qualities or (name in usage.WARN_FROM_S and 'S' in qualities)
                 ladder.set_state(qualities, _sale_text(qualities), warn=warn)
         validation, warnings = self._sale_messages()
         self.sale_validation.setText(validation)
@@ -1920,7 +1889,8 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             if keep:
                 ladder.set_state((), keep_label)
             else:
-                ladder.set_state(qualities, _sale_text(qualities), warn='Z' in qualities)
+                warn = 'Z' in qualities or (name in ('其他', '门禁卡') and 'S' in qualities)
+                ladder.set_state(qualities, _sale_text(qualities), warn=warn)
         w_validation, w_warnings = self._warehouse_sale_messages(steps)
         merged_count = len(groups)
         self.warehouse_sale_steps_hint.setText(

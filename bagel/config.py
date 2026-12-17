@@ -10,6 +10,7 @@ from .const import APP_ID
 from .defs import (
     CLEAN_MODE_CUSTOM,
     CLEAN_MODE_DEFAULT,
+    CLEAN_OTHER_TYPES,
     CLEAN_QUALITIES,
     CLEAN_TYPES,
     DEFAULT_CLEAN_FILTER_GROUPS,
@@ -99,6 +100,21 @@ def scope_groups(steps: list[BagelCleanStep]) -> list[BagelCleanStep]:
     return [
         BagelCleanStep(tuple(types), qualities) for qualities, types in groups.items()
     ]
+
+
+def sell_items_from_steps(steps: list[BagelCleanStep]) -> dict[str, tuple[str, ...]]:
+    """把仓库「其他」拆成独立类型，每种物品只保留支持的品质。"""
+    result: dict[str, tuple[str, ...]] = {}
+    for item_type in SELL_TYPES:
+        warehouse_type = '其他' if item_type in CLEAN_OTHER_TYPES else item_type
+        qualities = tuple(
+            quality
+            for quality in ITEM_QUALITIES[item_type]
+            if any(warehouse_type in step.types and quality in step.qualities for step in steps)
+        )
+        if qualities:
+            result[item_type] = qualities
+    return result
 
 
 class BagelConfig(ApplicationConfig):
@@ -517,15 +533,15 @@ class BagelConfig(ApplicationConfig):
     def sell_items(self) -> dict[str, tuple[str, ...]]:
         """自定义出售范围：类型 -> 选中的品质，按 C B A S Z 排序；只卖本局带出物品。
 
-        未保存 ``sell_items`` 但存在旧 ``clean_steps`` 时，只迁移同名类型（贵重物品、战术棱镜、
-        装备、战术道具、门禁卡），不把旧「其他」自动映射到材料、蓝图或数据存盘，防止误卖。
+        未保存 ``sell_items`` 时沿用旧 ``clean_steps`` 中各类型已选的品质。
         手改成非对象时原样返回，启动校验会拦下。
         """
         raw = self.get('sell_items', None)
         if raw is None:
-            if self.get('clean_steps', None) is not None:
-                return self._migrated_sell_items_from_clean_steps()
-            return {}
+            try:
+                return sell_items_from_steps(self.clean_steps)
+            except ValueError:
+                return {}
         if type(raw) is not dict:
             return raw
         return {name: _item_qualities(name, raw_q) for name, raw_q in raw.items()}
@@ -554,35 +570,6 @@ class BagelConfig(ApplicationConfig):
             for name in KEYCARD_KEEP_TYPES:
                 items.pop(name, None)
         return items
-
-    def legacy_sell_has_other(self) -> bool:
-        """旧自定义配置含「其他」且尚未保存新 ``sell_items`` 时返回 True，提示用户单独勾选要卖的类型。"""
-        if self.get('sell_items', None) is not None or self.clean_mode != CLEAN_MODE_CUSTOM:
-            return False
-        if self.get('clean_steps', None) is None:
-            return False
-        try:
-            steps = self.clean_steps
-        except ValueError:
-            return False
-        return any('其他' in step.types and bool(step.qualities) for step in steps)
-
-    def _migrated_sell_items_from_clean_steps(self) -> dict[str, tuple[str, ...]]:
-        """把旧 ``clean_steps`` 中可直接一一对应的类型转为 ``sell_items``，忽略旧「其他」。"""
-        try:
-            steps = self.clean_steps
-        except ValueError:
-            return {}
-        result: dict[str, tuple[str, ...]] = {}
-        for item_type in SELL_TYPES:
-            qualities = tuple(
-                quality
-                for quality in ITEM_QUALITIES[item_type]
-                if any(item_type in step.types and quality in step.qualities for step in steps)
-            )
-            if qualities:
-                result[item_type] = qualities
-        return result
 
     @property
     def clean_steps(self) -> list[BagelCleanStep]:
@@ -726,10 +713,9 @@ class BagelConfig(ApplicationConfig):
                 raise ValueError('自定义出售每一步都要同时选择类型和品质')
             for step in steps:
                 self._step_dict(step)
-            if self.is_warehouse_sell and not scope_groups(steps):
+            scope = scope_groups(steps) if self.is_warehouse_sell else self.sell_items
+            if not scope:
                 raise ValueError('自定义出售还没选要卖的品质')
-            if not self.is_warehouse_sell and not self.sell_items:
-                raise ValueError('旧范围中的「其他」和不支持的品质不自动迁移，请重新选择出售范围或改用默认')
         elif not self.is_warehouse_sell:
             _check_sell_items(self.get('sell_items', {}), allow_legacy_keycard=True)
             if not any(self.sell_items.values()):

@@ -74,10 +74,10 @@ def test_low_priority_migration_and_blueprint_override(empty_work_dir: Path) -> 
     assert config.active_low_priority_items == {'蓝图': ('C',), '材料': ('C',)}
 
 
-def test_legacy_clean_steps_migration_never_maps_other(
+def test_legacy_clean_steps_expand_other(
     empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """旧 clean_steps 只迁移同名类型，绝不把「其他」自动映射到材料或蓝图；仅含「其他」时拦下启动。"""
+    """旧「其他」按原品质拆分，已保存的本局范围和仓库范围互不影响。"""
     from bagel.config import BagelCleanStep, BagelConfig
     from bagel.defs import DEFAULT_SELL_ITEMS
 
@@ -90,41 +90,42 @@ def test_legacy_clean_steps_migration_never_maps_other(
     config.clean_steps = [
         BagelCleanStep(('贵重物品', '其他'), ('C', 'B', 'A')),
     ]
-    assert config.sell_items == {'贵重物品': ('C', 'B', 'A')}
-    assert '材料' not in config.sell_items and '蓝图' not in config.sell_items
-    assert config.legacy_sell_has_other() is True
+    assert config.sell_items == {
+        '贵重物品': ('C', 'B', 'A'), '材料': ('C', 'B', 'A'), '蓝图': ('C', 'B', 'A'),
+    }
     config.validate()
 
-    # 若旧配置仅勾选了「其他」，迁移后为空，必须阻止启动等待用户单独确认材料或蓝图
+    # 仅勾选「其他」也能启动。跨步骤合并已选品质，数据存盘只继承 S、Z。
     config_only_other = BagelConfig(0, 'test_legacy_only_other')
     config_only_other.clean_mode = 'custom'
-    config_only_other.clean_steps = [BagelCleanStep(('其他',), ('C', 'B', 'A'))]
-    assert config_only_other.sell_items == {}
-    assert config_only_other.legacy_sell_has_other() is True
-    with pytest.raises(ValueError, match='其他'):
-        config_only_other.validate()
+    config_only_other.clean_steps = [
+        BagelCleanStep(('其他',), ('Z', 'B')),
+        BagelCleanStep(('其他',), ('B', 'S')),
+    ]
+    expected = {'材料': ('B', 'S', 'Z'), '蓝图': ('B', 'S', 'Z'), '数据存盘': ('S', 'Z')}
+    assert config_only_other.active_sell_items == expected
+    config_only_other.validate()
 
-    # 在设置页打开旧配置：混合「其他」给出警告但不拦截且不改写原 clean_steps；仅「其他」标错并引导改选
+    # 打开旧配置不写回，低品质蓝图不提醒。
     _app, page_mixed = _open_settings(empty_work_dir, config)
     assert 'sell_items' not in config.data
     assert page_mixed.sale_validation.isHidden()
-    assert '其他' in page_mixed.sale_warning.text()
+    assert not page_mixed.sale_warning.text()
 
     _app, page_only = _open_settings(empty_work_dir, config_only_other)
     assert 'sell_items' not in config_only_other.data
-    assert not page_only.sale_validation.isHidden()
-    assert '其他' in page_only.sale_validation.text()
-    assert '卖什么' in page_only.advanced_entry.summary._full_text
+    assert page_only.sale_validation.isHidden()
+    assert '数据存盘' in page_only.sale_warning.text()
 
     # 先修改仓库范围，也不能扩大从旧配置继承的本局范围。
     from bagel.gui import setting_interface
 
     monkeypatch.setattr(setting_interface.MessageBox, 'exec', lambda _self: 1)
     page_only.sell_mode_selector.setCurrentItem('warehouse')
-    page_only.warehouse_sale_ladders['贵重物品'].quality_clicked.emit('Z')
+    page_only.warehouse_sale_ladders['其他'].quality_clicked.emit('A')
     page_only.sell_mode_selector.setCurrentItem('safe')
-    assert config_only_other.sell_items == {}
-    assert not page_only.sale_validation.isHidden()
+    assert config_only_other.sell_items == expected
+    assert page_only.sale_validation.isHidden()
 
     config.auto_clean_warehouse = False
     config.sell_interval = 9
@@ -154,8 +155,52 @@ def _open_settings(empty_work_dir: Path, config):
     return app, page
 
 
+@pytest.mark.parametrize('mode', ['safe', 'warehouse'])
+def test_start_check_sale_warnings(empty_work_dir: Path, mode: str) -> None:
+    """启动检查按实际出售的 S、Z 品质提醒，门禁卡受保护时不提醒。"""
+    from bagel.config import BagelCleanStep, BagelConfig
+    from bagel.gui.setting_interface import BodyLabel
+
+    config = BagelConfig(0, 'sale_warnings')
+    config.sell_mode = mode
+    config.clean_mode = 'custom'
+    config.clean_steps = [BagelCleanStep(('其他',), ('C', 'B', 'A'))]
+    app, page = _open_settings(empty_work_dir, config)
+
+    def reminders() -> list[str]:
+        texts = [row.findChild(BodyLabel).text() for row in page.start_check._rows]
+        return [text for text in texts if text.startswith('自动出售')]
+
+    assert not reminders()
+    if mode == 'safe':
+        ladders = page.sale_ladders
+        ladders['蓝图'].quality_clicked.emit('S')
+        assert '蓝图（S）' in reminders()[0] and '数据存盘' not in reminders()[0]
+        ladders['数据存盘'].quality_clicked.emit('S')
+    else:
+        ladders = page.warehouse_sale_ladders
+        ladders['其他'].quality_clicked.emit('S')
+    ladders['门禁卡'].quality_clicked.emit('S')
+    ladders['门禁卡'].quality_clicked.emit('Z')
+    warning, = reminders()
+    assert '蓝图（S）、数据存盘（S）、门禁卡（S、Z）' in warning
+    assert ('含仓库旧库存' in warning) == (mode == 'warehouse')
+    assert '材料' not in warning
+    ladders['门禁卡'].quality_clicked.emit('S')
+    assert '门禁卡（Z）' in reminders()[0]
+
+    config.mode = 'keycard'
+    page.on_interface_shown()
+    app.processEvents()
+    app.processEvents()
+    warning, = reminders()
+    assert '门禁卡' not in warning and '蓝图（S）、数据存盘（S）' in warning
+    page.auto_clean_switch.setChecked(False)
+    assert not reminders()
+
+
 def test_safe_sell_disk_and_keycard_qualities(empty_work_dir: Path) -> None:
-    """旧范围不得扩展到存盘，门禁卡只继承 S/Z，开房卡仍能保护门禁卡。"""
+    """数据存盘和门禁卡只继承 S/Z，开房卡仍能保护门禁卡。"""
     from PySide6.QtWidgets import QPushButton
 
     from bagel.config import BagelCleanStep, BagelConfig
@@ -163,7 +208,8 @@ def test_safe_sell_disk_and_keycard_qualities(empty_work_dir: Path) -> None:
     config = BagelConfig(0, 'test_sell_disk')
     config.clean_mode = 'custom'
     config.clean_steps = [BagelCleanStep(('门禁卡', '其他'), ('C', 'B', 'A', 'S'))]
-    assert config.sell_items == {'门禁卡': ('S',)}
+    inherited = {'材料': ('C', 'B', 'A', 'S'), '蓝图': ('C', 'B', 'A', 'S')}
+    assert config.sell_items == {**inherited, '门禁卡': ('S',), '数据存盘': ('S',)}
     config.update('low_priority_items', {'门禁卡': 'S'})
     assert config.active_low_priority_items == {'门禁卡': ('S',)}
     _app, page = _open_settings(empty_work_dir, config)
@@ -176,10 +222,10 @@ def test_safe_sell_disk_and_keycard_qualities(empty_work_dir: Path) -> None:
         buttons[1].click()
         with pytest.raises(ValueError, match='品质'):
             config.sell_items = {name: ('A',)}
-    assert config.active_sell_items == {'门禁卡': ('S', 'Z'), '数据存盘': ('Z',)}
+    assert config.active_sell_items == {**inherited, '门禁卡': ('S', 'Z'), '数据存盘': ('S', 'Z')}
     assert '数据存盘' in page.sale_warning.text()
     config.mode = 'keycard'
-    assert config.active_sell_items == {'数据存盘': ('Z',)}
+    assert config.active_sell_items == {**inherited, '数据存盘': ('S', 'Z')}
     assert config.clean_steps[0].qualities == ('C', 'B', 'A', 'S')
     config.mode = 'run'
     config.update('sell_items', {'门禁卡': ['A', 'S']})
@@ -258,7 +304,7 @@ def test_feedback_requires_confirmation(empty_work_dir: Path, monkeypatch: pytes
 def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) -> None:
     """默认/自定义方案切换、单品质勾选、蓝图优先联动、清空后重开保留自定义与开房卡出售提示。"""
     from bagel.config import BagelConfig
-    from bagel.defs import DEFAULT_SELL_ITEMS, SELL_TYPES
+    from bagel.defs import DEFAULT_SELL_ITEMS
 
     default_low = {'装备': ('C', 'B', 'A'), '战术道具': ('C', 'B', 'A'), '材料': ('C', 'B', 'A')}
     config = BagelConfig(0, 'test_group')
@@ -272,7 +318,9 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     assert page.low_priority_default.isHidden() and not page.low_priority_custom.isHidden()
 
     # 出售和低优先级物品独立选择品质，可跳档；材料与蓝图分离
-    assert tuple(page.sale_ladders.keys()) == SELL_TYPES
+    common_order = ('贵重物品', '战术棱镜', '装备', '战术道具', '材料', '蓝图', '门禁卡')
+    assert tuple(page.low_priority_ladders) == common_order
+    assert tuple(page.sale_ladders) == (*common_order, '数据存盘')
     page.clean_mode.setCurrentItem('custom')
     assert config.sell_items == DEFAULT_SELL_ITEMS
     assert page.sale_warning.isHidden() and not page.sale_warning.text()
@@ -683,7 +731,7 @@ def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pyt
     original = config.sell_items
     page.warehouse_sale_ladders['贵重物品'].quality_clicked.emit('Z')
     page.warehouse_sale_ladders['其他'].quality_clicked.emit('S')
-    assert '金色蓝图' in page.warehouse_sale_warning.text()
+    assert '蓝图（S）、数据存盘（S）' in page.warehouse_sale_warning.text()
     assert config.sell_items == original
 
     # 切回仅卖本局并编辑 sell_items，再切回批量出售仍保留原 clean_steps

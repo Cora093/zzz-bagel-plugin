@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from one_dragon.utils.log_utils import log
 
+from .config import sell_items_from_steps
 from .defs import (
     CLEAN_MODE_CUSTOM,
     CLEAN_QUALITIES,
@@ -19,6 +20,7 @@ from .defs import (
     MAPS,
     RALLY_ACTION_KEYCARD,
     RALLY_ACTION_RUN,
+    SELL_DISK,
     SELL_MODE_WAREHOUSE,
     SELL_TYPES,
     STOP_MODE_CLOCK,
@@ -137,7 +139,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             (
                 '批量出售',
                 '保留原有方式：先入仓，按出售间隔用仓库「快速选择」批量清理整个仓库，**已有库存也会出售。**'
-                '带回物品的入仓每满间隔局数、仓库满了或达到成功上限时自动清理；勾选「其他」的 S 时，**金色蓝图和 S 品质材料也会卖。**',
+                '带回物品的入仓每满间隔局数、仓库满了或达到成功上限时自动清理。勾选「其他」的 S 品质时，**S 级数据存盘、材料和蓝图都会出售。**',
             ),
             (
                 '开房卡保护',
@@ -179,6 +181,32 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ),
     ),
 )
+
+
+WARN_FROM_S: tuple[str, ...] = ('蓝图', SELL_DISK, '门禁卡')
+"""这些物品从 S 级起提醒，其余物品只提醒 Z 级。"""
+
+
+def sale_warnings(
+    items: dict[str, tuple[str, ...]], *, warehouse: bool, uses_keycard: bool,
+) -> list[str]:
+    """启动检查、出售设置和启动日志共用的出售提醒，同一物品只列一次。"""
+    prefix = '将出售' if warehouse else '本局将出售'
+    suffix = '，含仓库旧库存' if warehouse else ''
+    warnings: list[str] = []
+    selected = []
+    for name in WARN_FROM_S:
+        if uses_keycard and name in KEYCARD_KEEP_TYPES:
+            continue
+        qualities = '、'.join(q for q in ('S', 'Z') if q in items.get(name, ()))
+        if qualities:
+            selected.append(f'{name}（{qualities}）')
+    if selected:
+        warnings.append(f'{prefix}{"、".join(selected)}{suffix}，请注意确认。')
+    z_types = '、'.join(name for name in SELL_TYPES if name not in WARN_FROM_S and 'Z' in items.get(name, ()))
+    if z_types:
+        warnings.append(f'{prefix}红色（Z）「{z_types}」{suffix}，请注意确认。')
+    return warnings
 
 
 def log_start(
@@ -274,8 +302,6 @@ def log_start(
                 log.info('已启用开房卡，不卖门禁卡：第 %s 步只含门禁卡，整步跳过。', '、'.join(map(str, skipped)))
             elif uses_keycard and custom:
                 log.info('已启用开房卡，不卖门禁卡：已从出售范围中去掉门禁卡。')
-            if custom and any('筛选-其他' in areas and '筛选-S' in areas for areas in groups):
-                log.warning('出售范围包含「其他」的 S 品质：金色蓝图和 S 品质材料也会卖掉。')
         else:
             sell_items = config.active_sell_items
             sell_text = '；'.join(
@@ -287,8 +313,11 @@ def log_start(
             )
             if uses_keycard and custom and any(config.sell_items.get(name) for name in KEYCARD_KEEP_TYPES):
                 log.info('已启用开房卡，不卖门禁卡：已从本局出售范围中去掉门禁卡。')
-            if custom and sell_items.get('蓝图'):
-                log.warning('本局出售范围包含蓝图（%s），请注意确认。', '/'.join(sell_items['蓝图']))
+        if custom:
+            warehouse = sell_mode == SELL_MODE_WAREHOUSE
+            items = sell_items_from_steps(config.clean_steps) if warehouse else config.active_sell_items
+            for warning in sale_warnings(items, warehouse=warehouse, uses_keycard=uses_keycard):
+                log.warning(warning)
     else:
         log.info('自动出售：关闭，只入仓。')
     log.info('首次入场会清空携带物：背包和安全箱里的物品转存到仓库，再卸下装备。')

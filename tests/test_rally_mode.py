@@ -113,7 +113,7 @@ def test_rally_config_defaults_validation_and_keycard_protection(empty_work_dir:
     ]
     assert config.keycard_skipped_steps() == [1]
     assert config.clean_filter_groups() == (('筛选-其他', '筛选-C'),)
-    assert config.active_sell_items == {}
+    assert config.active_sell_items == {'材料': ('C',), '蓝图': ('C',)}
     config.validate()
 
     # 拉力只开跑刀时不再视为用到开房卡，不要求选房间且不跳过门禁卡出售步骤
@@ -125,7 +125,7 @@ def test_rally_config_defaults_validation_and_keycard_protection(empty_work_dir:
     config.keycard_rooms = []
     assert config.uses_keycard is False
     assert config.keycard_skipped_steps() == []
-    assert config.active_sell_items == {'门禁卡': ('S', 'Z')}
+    assert config.active_sell_items == {'门禁卡': ('S', 'Z'), '材料': ('C',), '蓝图': ('C',)}
     config.validate()
 
     # 三张图全部跳过时拦截

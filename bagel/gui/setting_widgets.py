@@ -422,6 +422,7 @@ class QualityLadder(QWidget):
         if note:
             caption = CaptionLabel(note, self)
             caption.setFixedWidth(72)
+            caption.setWordWrap(True)
             caption.setToolTip(f'{name}：{note}')
             names.addWidget(caption)
         row.addLayout(names)
