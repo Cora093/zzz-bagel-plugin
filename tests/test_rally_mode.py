@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import sys
-from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 from one_dragon.base.operation.operation_base import OperationResult
-from one_dragon.utils import os_utils
 
 from bagel import app as bagel_app
 from bagel.config import BagelCleanStep, BagelConfig
@@ -36,38 +33,6 @@ from bagel.route.route_model import (
 from bagel.route.route_stats import BagelRouteRecord
 from bagel.route.route_store import BagelRouteStore
 from bagel.route.route_walker import BagelRouteWalker
-
-REPO_DIR = Path(__file__).resolve().parents[1]
-
-
-@pytest.fixture
-def empty_work_dir(tmp_path: Path) -> Iterator[Path]:
-    """配置文件写进临时工作目录，不碰本机配置。"""
-    entry = str(REPO_DIR)
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
-    original = os_utils.get_work_dir()
-    os_utils.set_work_dir(tmp_path)
-    try:
-        yield tmp_path
-    finally:
-        os_utils.set_work_dir(original)
-
-
-def _open_settings(empty_work_dir: Path, config: BagelConfig):
-    from PySide6.QtWidgets import QApplication
-
-    from bagel.gui.setting_interface import BagelSettingInterface
-
-    app = QApplication.instance() or QApplication(['bagel-test', '-platform', 'offscreen'])
-    ctx = Mock()
-    ctx.run_context.get_config.return_value = config
-    ctx.get_plugin_data_dir.return_value = empty_work_dir / 'bagel'
-    page = BagelSettingInterface(ctx)
-    page.on_interface_shown()
-    app.processEvents()
-    app.processEvents()
-    return app, page, ctx
 
 
 def _dummy_route(route_id: str, spawn_id: str, name: str) -> BagelRoute:
@@ -138,12 +103,14 @@ def test_rally_config_defaults_validation_and_keycard_protection(empty_work_dir:
         config.rally_map_modes = {MAP_JANUS: ('invalid',)}
 
 
-def test_rally_settings_ui_matrix_graying_and_multi_select(empty_work_dir: Path) -> None:
+@pytest.mark.usefixtures('controls_only', 'route_yaml')
+def test_rally_settings_ui_matrix_graying_and_multi_select(open_settings) -> None:
     """设置页四张调查入口卡按选图顺序排列；切入拉力隐藏单图搜刮方式与难度、按路线编辑器置灰并支持双开。"""
     from bagel.defs import SELECT_PAGE_MAPS
 
     config = BagelConfig(0, 'rally_ui')
-    _app, page, ctx = _open_settings(empty_work_dir, config)
+    _app, page = open_settings(config)
+    ctx = page.ctx
 
     assert tuple(page.entry_cards) == SELECT_PAGE_MAPS
     assert page.rally_matrix.isHidden()
@@ -200,15 +167,17 @@ def test_rally_settings_ui_matrix_graying_and_multi_select(empty_work_dir: Path)
     assert skip_btn.isChecked()
 
 
-def test_rally_room_groups_keep_one_selection_per_map(empty_work_dir: Path) -> None:
+@pytest.mark.usefixtures('controls_only', 'readonly_routes')
+def test_rally_room_groups_keep_one_selection_per_map(open_settings) -> None:
     """多图按策略表顺序分组，每组独立换选；退回单图时只保留该图的房间。"""
     from qfluentwidgets import StrongBodyLabel
 
     config = BagelConfig(0, 'rally_room_groups')
     config.mode = MODE_RALLY
     config.keycard_rooms = ['bunless_storage_2f']
-    _app, page, _ctx = _open_settings(empty_work_dir, config)
+    _app, page = open_settings(config)
     # 交错排列两张地图的房间，确保分组不依赖房间清单的排列顺序。
+    page._rooms = page._rooms.copy()
     page._rooms.insert(1, BagelKeycardRoom('a', '房间甲', f'{MAP_JANUS}/0', 1, 1, 1))
     page._rooms.append(BagelKeycardRoom('b', '房间乙', f'{MAP_JANUS}/0', 2, 2, 1))
     config.rally_map_modes = {MAP_JANUS: (RALLY_ACTION_KEYCARD,), MAP_OUTSKIRTS: (RALLY_ACTION_KEYCARD,)}
@@ -234,7 +203,8 @@ def test_rally_room_groups_keep_one_selection_per_map(empty_work_dir: Path) -> N
     assert rooms.selected() == config.keycard_rooms == ['bunless_storage_2f']
 
 
-def test_rally_settings_preserve_modes_on_route_read_error(empty_work_dir: Path) -> None:
+@pytest.mark.usefixtures('controls_only', 'route_yaml')
+def test_rally_settings_preserve_modes_on_route_read_error(open_settings) -> None:
     """路线暂时无法读取时，刷新设置页不能把已保存的分图策略改成跳过。"""
     config = BagelConfig(0, 'rally_read_error')
     config.mode = MODE_RALLY
@@ -244,7 +214,7 @@ def test_rally_settings_preserve_modes_on_route_read_error(empty_work_dir: Path)
         MAP_BLACKWATER: (),
     }
     saved = config.rally_map_modes
-    _app, page, _ctx = _open_settings(empty_work_dir, config)
+    _app, page = open_settings(config)
     with patch.object(BagelRouteStore, 'load_catalog', side_effect=OSError('无法读取路线')):
         page._refresh_target()
         assert config.rally_map_modes == saved

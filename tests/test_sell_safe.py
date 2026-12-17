@@ -27,6 +27,8 @@ from bagel.vision.sale_preview import (
 )
 from bagel.vision.slots import WAREHOUSE_REWARD_CENTERS, WAREHOUSE_SAFE_CENTERS
 
+from .sale_frames import sale_frame
+
 REPO_DIR = Path(__file__).resolve().parents[1]
 _IDLE = {'放入仓库', '批量出售', '返回研究站'}
 _EMPTY_SELL = {'取消出售', '批量选择', '确认出售'}
@@ -43,12 +45,12 @@ def _warehouse(title: str) -> Mock:
 
 
 def _settle_screen() -> np.ndarray:
-    return cv2_utils.read_image(str(REPO_DIR / 'docs/materials/screens/warehouse_after_settle.webp'))
+    return sale_frame('warehouse_after_settle')
 
 
 def test_reward_only_sale_with_empty_safe() -> None:
     screen = _settle_screen()
-    empty = cv2_utils.read_image(str(REPO_DIR / 'docs/materials/screens/warehouse_after_deposit.webp'))
+    empty = sale_frame('warehouse_after_deposit')
     screen[830:960] = empty[830:960]
     plan = sale_preview.plan_safe_sale(_warehouse('撤离奖励'), screen, DEFAULT_SELL_ITEMS)
     assert plan is not None
@@ -168,8 +170,7 @@ def test_safe_sale_disk_uses_warehouse_badge_and_selected_quality() -> None:
 
 def test_preview_quality_and_verify_on_real_sell_confirm_archive() -> None:
     """在实机 1080p 归档图 sell_confirm.webp 上验证弹窗品质识别与分品质格数核对。"""
-    path = REPO_DIR / 'docs' / 'materials' / 'screens' / 'sell_confirm.webp'
-    screen = cv2_utils.read_image(str(path))
+    screen = sale_frame('sell_confirm')
     assert screen is not None and screen.shape == (1080, 1920, 3)
 
     assert identify_preview_quality(screen, PREVIEW_CENTERS[0]) == 'Z'
@@ -216,9 +217,8 @@ def test_preview_counts_each_quality_in_mixed_sale() -> None:
 
 def test_preview_qualities_across_warehouse_and_confirmation() -> None:
     """实拍安全箱的 Z 级泡面和上排的 A 级撤离奖励分别对应弹窗下标 0、1。"""
-    screens = REPO_DIR / 'docs/materials/screens'
-    warehouse = cv2_utils.read_image(str(screens / 'warehouse_after_settle.webp'))
-    dialog = cv2_utils.read_image(str(screens / 'sell_confirm.webp'))
+    warehouse = sale_frame('warehouse_after_settle')
+    dialog = sale_frame('sell_confirm')
     plan = sale_preview.plan_safe_sale(_warehouse('撤离奖励'), warehouse, {'贵重物品': ('A', 'Z')})
     assert plan is not None and [slot.index for slot in plan[1]] == [2, 5]
     assert verify_sale_preview(dialog, plan[1][::-1]).ok
@@ -227,7 +227,7 @@ def test_preview_qualities_across_warehouse_and_confirmation() -> None:
 def test_same_quality_sale_uses_both_preview_rows() -> None:
     """把同一张实拍奖励卡和对应弹窗卡分别铺满两栏、两排，走完整图像核对。"""
     screen = _settle_screen()
-    dialog = cv2_utils.read_image(str(REPO_DIR / 'docs/materials/screens/sell_confirm.webp'))
+    dialog = sale_frame('sell_confirm')
     source = screen[170:288, 217:317].copy()
     target = dialog[447:577, 641:755].copy()
     for center, preview in zip(SALE_CENTERS, PREVIEW_CENTERS[:10], strict=True):

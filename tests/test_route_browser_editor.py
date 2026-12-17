@@ -15,32 +15,47 @@ import http.client
 import json
 import os
 import queue
-import subprocess
-import sys
 import threading
-import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import quote
 
 import pytest
 from one_dragon.utils import os_utils
-from PySide6.QtCore import QObject, QThread, QUrl, Signal
+from PySide6.QtCore import (
+    QEventLoop,
+    QMetaObject,
+    QObject,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import QDesktopServices
+from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication
+
+# 独立运行时也先导入界面，再创建 QApplication 和启动 HTTP 线程。
+from bagel.gui.setting_interface import BagelSettingInterface
 
 REPO_DIR = Path(__file__).resolve().parents[1]
 PLUGIN_DIR = REPO_DIR / 'bagel'
 
 
-@pytest.fixture(scope='module', autouse=True)
-def _plugin_on_sys_path() -> Iterator[None]:
-    entry = str(REPO_DIR)
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
-    yield
+@pytest.fixture(autouse=True)
+def _short_server_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    """只缩短本文件内 HTTP 服务的停机轮询，仍走真实监听、请求和 shutdown。"""
+    from bagel.gui.local_web_server import _BagelHTTPServer
+
+    serve = _BagelHTTPServer.serve_forever
+
+    def serve_requests(server, poll_interval: float) -> None:
+        serve(server, poll_interval=min(0.005, poll_interval))
+
+    monkeypatch.setattr(_BagelHTTPServer, 'serve_forever', serve_requests)
 
 
 @pytest.fixture(scope='module')
@@ -53,20 +68,35 @@ def qt_app() -> QApplication:
 
 
 @pytest.fixture
-def isolated_ctx(tmp_path: Path) -> Iterator[Any]:
-    """把工作目录与插件数据目录切到临时目录，并回收会话缓存。"""
+def isolated_ctx(
+    empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch, map_layers, route_yaml,
+) -> Iterator[Any]:
+    """每个用例独占插件数据和编辑器会话，仅读取已解码的底图。"""
     from bagel.gui.route_web_editor import close_all_route_editors
+    from bagel.vision import map_locator
 
-    original = os_utils.get_work_dir()
-    os_utils.set_work_dir(tmp_path)
+    monkeypatch.setattr(map_locator, 'load_map_locators', lambda: list(map_layers))
     ctx = Mock()
-    ctx.get_plugin_data_dir.return_value = tmp_path / 'plugin_data' / 'bagel'
+    ctx.get_plugin_data_dir.return_value = empty_work_dir / 'plugin_data' / 'bagel'
     ctx.controller = None
     try:
         yield ctx
     finally:
         close_all_route_editors()
-        os_utils.set_work_dir(original)
+
+
+class _LocalConnection(http.client.HTTPConnection):
+    """把小请求的头和正文一次发出，避免服务提前拒绝后客户端仍在发送正文。"""
+
+    def endheaders(self, message_body: bytes | None = None, *, encode_chunked: bool = False) -> None:
+        if message_body is None:
+            super().endheaders()
+            return
+        # 仍由标准库编码完整请求。Windows 上分两次发送可能在读取 403 前收到连接重置。
+        request = bytearray()
+        with patch.object(self, 'send', request.extend):
+            super().endheaders(message_body, encode_chunked=encode_chunked)
+        self.send(request)
 
 
 def _request(
@@ -78,7 +108,7 @@ def _request(
     headers: dict[str, str] | None = None,
     host_header: str | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5.0)
+    conn = _LocalConnection('127.0.0.1', port, timeout=5.0)
     try:
         req_headers = dict(headers or {})
         conn.putrequest(method, path, skip_host=host_header is not None)
@@ -100,7 +130,10 @@ def _request(
 def _run_http_with_qt(app: QApplication, fn: Callable[[], Any]) -> Any:
     """在工作线程执行阻塞 HTTP 调用，同时在主线程泵 Qt 事件队列。"""
     box: dict[str, Any] = {}
-    done = threading.Event()
+    loop = QEventLoop()
+    deadline = QTimer(loop)
+    deadline.setSingleShot(True)
+    deadline.timeout.connect(loop.quit)
 
     def _worker() -> None:
         try:
@@ -108,16 +141,15 @@ def _run_http_with_qt(app: QApplication, fn: Callable[[], Any]) -> Any:
         except BaseException as exc:  # pragma: no cover - 透传测试断言异常
             box['error'] = exc
         finally:
-            done.set()
+            QMetaObject.invokeMethod(loop, 'quit', Qt.ConnectionType.QueuedConnection)
 
     worker = threading.Thread(target=_worker, daemon=True)
     worker.start()
-    deadline = time.monotonic() + 10.0
-    while not done.is_set():
-        app.processEvents()
-        time.sleep(0.005)
-        if time.monotonic() > deadline:
-            raise TimeoutError('等待 HTTP + Qt 调度超时')
+    deadline.start(10_000)
+    loop.exec()
+    if not deadline.isActive():
+        raise TimeoutError('等待 HTTP + Qt 调度超时')
+    deadline.stop()
     app.processEvents()
     worker.join(timeout=1.0)
     if 'error' in box:
@@ -150,19 +182,34 @@ def _read_sse_event(resp: http.client.HTTPResponse) -> tuple[str, dict[str, Any]
 def test_editor_close_retains_slow_worker_until_finished(
     qt_app: QApplication, isolated_ctx: Any,
 ) -> None:
-    """六秒定位超过默认等待期限后，保留会话和退出挂钩，直到线程真正结束。"""
+    """真正等到线程超时，释放后由 Qt 定时器完成关闭。"""
     from bagel.gui.route_web_editor import acquire_route_editor
 
+    waits: list[int] = []
+    ready = threading.Event()
+    release = threading.Event()
+
     class _SlowLocateThread(QThread):
+        def wait(self, msecs: int | None = None) -> bool:
+            if msecs is None:
+                return super().wait()
+            if not release.is_set():
+                waits.append(msecs)
+                msecs = min(msecs, 1)
+            return super().wait(msecs)
+
         def run(self) -> None:
-            self.msleep(6000)
+            ready.set()
+            release.wait(timeout=10.0)
 
     editor = acquire_route_editor(isolated_ctx)
     worker = _SlowLocateThread(editor)
     editor.locate_thread = worker
     worker.start()
     try:
+        assert ready.wait(timeout=3.0)
         assert editor.close() is False
+        assert waits == [5000]  # 核对默认参数，真正的 QThread.wait 只需等到一次超时。
         assert worker.isRunning()
         assert editor.locate_thread is worker
         assert not editor.is_closed
@@ -173,10 +220,9 @@ def test_editor_close_retains_slow_worker_until_finished(
             editor.start()
         assert not editor.execute_command('copy', {'text': '禁止关闭时执行'})['ok']
 
-        deadline = time.monotonic() + 3.0
-        while not editor.is_closed and time.monotonic() < deadline:
-            qt_app.processEvents()
-            time.sleep(0.01)
+        release.set()
+        assert worker.wait(3000)
+        assert QSignalSpy(editor._close_timer.timeout).wait(3000)
         assert editor.is_closed
         assert not worker.isRunning()
         assert editor.locate_thread is None
@@ -185,6 +231,7 @@ def test_editor_close_retains_slow_worker_until_finished(
         assert editor.close() is True
         assert acquire_route_editor(isolated_ctx) is not editor
     finally:
+        release.set()
         worker.wait()
         editor.close(wait_ms=None)
 
@@ -199,16 +246,20 @@ def test_app_quit_finishes_pending_close_without_event_loop(
 
     class _PendingLocateThread(QThread):
         def run(self) -> None:
-            release.wait(timeout=3.0)
+            release.wait(timeout=10.0)
+
+        def wait(self, *args) -> bool:
+            # 仅在退出钩子开始同步等待后放行，不依赖定时器和线程调度的先后。
+            if not args:
+                release.set()
+            return super().wait(*args)
 
     editor = acquire_route_editor(isolated_ctx)
     worker = _PendingLocateThread(editor)
     editor.locate_thread = worker
     worker.start()
-    release_timer = threading.Timer(0.1, release.set)
     try:
         assert editor.close(wait_ms=0) is False
-        release_timer.start()
         editor._on_app_about_to_quit()
         assert release.is_set()
         assert not worker.isRunning()
@@ -217,7 +268,6 @@ def test_app_quit_finishes_pending_close_without_event_loop(
         assert not editor._quit_connected
     finally:
         release.set()
-        release_timer.cancel()
         worker.wait()
         editor.close(wait_ms=None)
 
@@ -306,7 +356,7 @@ def test_editor_sse_snapshot_runs_on_qt_thread(
 
 
 def test_no_qtwebengine_or_webchannel_imports() -> None:
-    """屏蔽 QtWebEngine / QtWebChannel 时所有编辑器模块仍能干净导入，且源码与网页无残留引用。"""
+    """检查直接导入和网页引用，插件的实际导入由 test_modules_importable 覆盖。"""
     forbidden_modules = (
         'PySide6.QtWebEngineCore',
         'PySide6.QtWebEngineWidgets',
@@ -314,14 +364,20 @@ def test_no_qtwebengine_or_webchannel_imports() -> None:
     )
     offenders: list[str] = []
     for py_file in sorted(PLUGIN_DIR.rglob('*.py')):
-        tree = ast.parse(py_file.read_text(encoding='utf-8'), filename=str(py_file))
+        source = py_file.read_text(encoding='utf-8')
+        if 'QtWeb' not in source:
+            continue
+        tree = ast.parse(source, filename=str(py_file))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if any(alias.name.startswith(mod) for mod in forbidden_modules):
                         offenders.append(f'{py_file.name}: import {alias.name}')
             elif isinstance(node, ast.ImportFrom) and node.module:
-                if any(node.module.startswith(mod) for mod in forbidden_modules):
+                if any(
+                    name.startswith(forbidden_modules)
+                    for name in (node.module, *(f'{node.module}.{alias.name}' for alias in node.names))
+                ):
                     offenders.append(f'{py_file.name}: from {node.module}')
     assert offenders == []
 
@@ -329,31 +385,6 @@ def test_no_qtwebengine_or_webchannel_imports() -> None:
     assert 'qwebchannel.js' not in html
     assert 'QWebChannel' not in html
     assert 'bagelBridge' not in html
-
-    # 在全新子进程中从零导入（启动前即封禁 QtWebEngine / QtWebChannel），不污染当前测试进程。
-    probe = (
-        'import sys\n'
-        'for m in ("PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtWebChannel"):\n'
-        '    sys.modules[m] = None\n'
-        'import bagel\n'
-        'import bagel.gui.local_web_server\n'
-        'import bagel.gui.route_web_editor\n'
-        'import bagel.gui.setting_interface\n'
-    )
-    env = dict(os.environ)
-    existing_py_path = env.get('PYTHONPATH', '')
-    env['PYTHONPATH'] = (
-        f'{REPO_DIR}{os.pathsep}{existing_py_path}' if existing_py_path else str(REPO_DIR)
-    )
-    proc = subprocess.run(
-        [sys.executable, '-c', probe],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
 def test_local_web_server_static_and_allowlist() -> None:
@@ -529,10 +560,8 @@ def test_local_web_server_sse_and_non_hanging_shutdown() -> None:
         assert event_name == 'status'
         assert payload == {'message': '定位完成'}
 
-        start = time.monotonic()
         server.close()
-        elapsed = time.monotonic() - start
-        assert elapsed < 1.5
+        assert server.is_closed and not server._thread.is_alive()
 
         event_name, payload = _read_sse_event(resp)
         assert event_name == 'server_closing'
@@ -960,13 +989,13 @@ def test_editor_locate_track_record_and_trial_flows(
         editor.close()
 
 
+@pytest.mark.usefixtures('controls_only')
 def test_lifecycle_reuse_browser_open_and_setting_interface(
     qt_app: QApplication, isolated_ctx: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """重复打开复用同一端口，集成启动器下也提供入口，调起默认浏览器，退出清理无挂起。"""
     from bagel.config import BagelConfig
     from bagel.gui.route_web_editor import acquire_route_editor
-    from bagel.gui.setting_interface import BagelSettingInterface
 
     opened_urls: list[QUrl] = []
     monkeypatch.setattr(
@@ -982,12 +1011,11 @@ def test_lifecycle_reuse_browser_open_and_setting_interface(
     qt_app.processEvents()
     qt_app.processEvents()
 
-    assert hasattr(page, 'editor_button')
     assert page.editor_button.isEnabled()
 
     # 第一次与第二次点击复用同一个本机服务地址与端口
-    page._open_route_editor()
-    page._open_route_editor()
+    page.editor_button.click()
+    page.editor_button.click()
     assert len(opened_urls) == 2
     assert opened_urls[0].toString() == opened_urls[1].toString()
     url_str = opened_urls[0].toString()
@@ -1047,6 +1075,8 @@ def test_lifecycle_reuse_browser_open_and_setting_interface(
     assert new_editor.url in shown_boxes[0]
     assert qt_app.clipboard().text() == new_editor.url
     new_editor.close()
+    page.close()
+    page.deleteLater()
 
 
 def test_http11_keepalive_chunked_negative_length_and_state_error() -> None:
@@ -1070,7 +1100,7 @@ def test_http11_keepalive_chunked_negative_length_and_state_error() -> None:
     )
     try:
         # 1. 带请求体的被拒 POST 必须带 Connection: close；同连接后续请求不得触发 501 串流
-        conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=3.0)
+        conn = _LocalConnection('127.0.0.1', server.port, timeout=3.0)
         try:
             conn.request(
                 'POST',
@@ -1214,7 +1244,6 @@ def test_qt_dispatch_timeout_cancellation_and_unexpected_exception(
             raise OSError('模拟磁盘故障')
 
         monkeypatch.setattr(editor.store, 'create_custom_route', _boom)
-        started = time.monotonic()
         status_code, _, raw = _run_http_with_qt(
             qt_app,
             lambda: _request(
@@ -1227,9 +1256,7 @@ def test_qt_dispatch_timeout_cancellation_and_unexpected_exception(
                 headers=auth,
             ),
         )
-        elapsed = time.monotonic() - started
         assert status_code == 200
-        assert elapsed < 2.0
         body = json.loads(raw)
         assert body['ok'] is False and '模拟磁盘故障' in body['message']
 

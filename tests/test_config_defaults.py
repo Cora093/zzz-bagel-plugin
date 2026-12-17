@@ -5,30 +5,12 @@
 
 from __future__ import annotations
 
-import sys
-from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from one_dragon.utils import os_utils
 
-REPO_DIR = Path(__file__).resolve().parents[1]
-"""插件仓库根，放进 sys.path 后插件以 ``bagel`` 包名加载。"""
-
-
-@pytest.fixture
-def empty_work_dir(tmp_path: Path) -> Iterator[Path]:
-    """配置文件写进临时工作目录，不碰本机配置。"""
-    entry = str(REPO_DIR)
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
-    original = os_utils.get_work_dir()
-    os_utils.set_work_dir(tmp_path)
-    try:
-        yield tmp_path
-    finally:
-        os_utils.set_work_dir(original)
+pytestmark = pytest.mark.usefixtures('readonly_routes')
 
 
 def test_strategy_defaults_and_blackwater_difficulty(empty_work_dir: Path) -> None:
@@ -74,8 +56,9 @@ def test_low_priority_migration_and_blueprint_override(empty_work_dir: Path) -> 
     assert config.active_low_priority_items == {'蓝图': ('C',), '材料': ('C',)}
 
 
+@pytest.mark.usefixtures('controls_only')
 def test_legacy_clean_steps_expand_other(
-    empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch,
+    open_settings, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """旧「其他」按原品质拆分，已保存的本局范围和仓库范围互不影响。"""
     from bagel.config import BagelCleanStep, BagelConfig
@@ -107,12 +90,12 @@ def test_legacy_clean_steps_expand_other(
     config_only_other.validate()
 
     # 打开旧配置不写回，低品质蓝图不提醒。
-    _app, page_mixed = _open_settings(empty_work_dir, config)
+    _app, page_mixed = open_settings(config)
     assert 'sell_items' not in config.data
     assert page_mixed.sale_validation.isHidden()
     assert not page_mixed.sale_warning.text()
 
-    _app, page_only = _open_settings(empty_work_dir, config_only_other)
+    _app, page_only = open_settings(config_only_other)
     assert 'sell_items' not in config_only_other.data
     assert page_only.sale_validation.isHidden()
     assert '数据存盘' in page_only.sale_warning.text()
@@ -139,24 +122,9 @@ def test_legacy_clean_steps_expand_other(
     assert config.active_sell_items == {'蓝图': ('B',)}
 
 
-def _open_settings(empty_work_dir: Path, config):
-    from PySide6.QtWidgets import QApplication
-
-    from bagel.gui.setting_interface import BagelSettingInterface
-
-    app = QApplication.instance() or QApplication(['bagel-test', '-platform', 'offscreen'])
-    ctx = Mock()
-    ctx.run_context.get_config.return_value = config
-    ctx.get_plugin_data_dir.return_value = empty_work_dir / 'bagel'
-    page = BagelSettingInterface(ctx)
-    page.on_interface_shown()
-    app.processEvents()  # 适配器先读取配置，再在下一轮事件中应用到控件。
-    app.processEvents()
-    return app, page
-
-
 @pytest.mark.parametrize('mode', ['safe', 'warehouse'])
-def test_start_check_sale_warnings(empty_work_dir: Path, mode: str) -> None:
+@pytest.mark.usefixtures('controls_only')
+def test_start_check_sale_warnings(open_settings, mode: str) -> None:
     """启动检查按实际出售的 S、Z 品质提醒，门禁卡受保护时不提醒。"""
     from bagel.config import BagelCleanStep, BagelConfig
     from bagel.gui.setting_interface import BodyLabel
@@ -165,7 +133,7 @@ def test_start_check_sale_warnings(empty_work_dir: Path, mode: str) -> None:
     config.sell_mode = mode
     config.clean_mode = 'custom'
     config.clean_steps = [BagelCleanStep(('其他',), ('C', 'B', 'A'))]
-    app, page = _open_settings(empty_work_dir, config)
+    app, page = open_settings(config)
 
     def reminders() -> list[str]:
         texts = [row.findChild(BodyLabel).text() for row in page.start_check._rows]
@@ -199,7 +167,8 @@ def test_start_check_sale_warnings(empty_work_dir: Path, mode: str) -> None:
     assert not reminders()
 
 
-def test_safe_sell_disk_and_keycard_qualities(empty_work_dir: Path) -> None:
+@pytest.mark.usefixtures('controls_only')
+def test_safe_sell_disk_and_keycard_qualities(open_settings) -> None:
     """数据存盘和门禁卡只继承 S/Z，开房卡仍能保护门禁卡。"""
     from PySide6.QtWidgets import QPushButton
 
@@ -212,7 +181,7 @@ def test_safe_sell_disk_and_keycard_qualities(empty_work_dir: Path) -> None:
     assert config.sell_items == {**inherited, '门禁卡': ('S',), '数据存盘': ('S',)}
     config.update('low_priority_items', {'门禁卡': 'S'})
     assert config.active_low_priority_items == {'门禁卡': ('S',)}
-    _app, page = _open_settings(empty_work_dir, config)
+    _app, page = open_settings(config)
     for ladders in (page.low_priority_ladders, page.warehouse_sale_ladders):
         buttons = ladders['门禁卡'].findChildren(QPushButton, 'ladderButton')
         assert [button.text() for button in buttons] == ['S', 'Z']
@@ -236,7 +205,8 @@ def test_safe_sell_disk_and_keycard_qualities(empty_work_dir: Path) -> None:
         config.validate()
 
 
-def test_legacy_warehouse_keycard_scope(empty_work_dir: Path) -> None:
+@pytest.mark.usefixtures('controls_only')
+def test_legacy_warehouse_keycard_scope(open_settings) -> None:
     from bagel.config import BagelCleanStep, BagelConfig
 
     config = BagelConfig(0, 'legacy_warehouse')
@@ -245,7 +215,7 @@ def test_legacy_warehouse_keycard_scope(empty_work_dir: Path) -> None:
     config.clean_mode = 'custom'
     legacy = BagelCleanStep(('门禁卡',), ('C', 'B', 'A'))
     config.clean_steps = [legacy]
-    _app, page = _open_settings(empty_work_dir, config)
+    _app, page = open_settings(config)
     assert not page.warehouse_sale_steps_hint.text()
     assert '还没选' in page.warehouse_sale_validation.text()
     assert config.clean_filter_groups() == ()
@@ -274,7 +244,8 @@ def test_low_priority_omits_filtered_empty_types(empty_work_dir: Path) -> None:
     assert config.data['low_priority_items'] == {'门禁卡': ['S']}
 
 
-def test_feedback_requires_confirmation(empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.usefixtures('controls_only')
+def test_feedback_requires_confirmation(open_settings, monkeypatch: pytest.MonkeyPatch) -> None:
     """两个反馈入口都要先确认，防止超链接控件自行跳转或重复打开浏览器。"""
     from PySide6.QtCore import QUrl
     from PySide6.QtGui import QDesktopServices
@@ -287,7 +258,7 @@ def test_feedback_requires_confirmation(empty_work_dir: Path, monkeypatch: pytes
     monkeypatch.setattr(QDesktopServices, 'openUrl', open_url)
     confirm = Mock(side_effect=[0, 1, 0, 1])
     monkeypatch.setattr(ui.MessageBox, 'exec', confirm)
-    _app, page = _open_settings(empty_work_dir, BagelConfig(0, 'feedback'))
+    _app, page = open_settings(BagelConfig(0, 'feedback'))
     button = next(b for b in page.findChildren(ui.HyperlinkButton) if b.text() == '反馈与建议')
     help_dialog = ui._UsageDialog(page)
     link = next(label for label in help_dialog.findChildren(ui.BodyLabel) if usage.ISSUES_URL in label.text())
@@ -301,14 +272,15 @@ def test_feedback_requires_confirmation(empty_work_dir: Path, monkeypatch: pytes
     assert confirm.call_count == 4
 
 
-def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) -> None:
+@pytest.mark.usefixtures('controls_only')
+def test_settings_schemes_toggles_and_clear_persistence(open_settings) -> None:
     """默认/自定义方案切换、单品质勾选、蓝图优先联动、清空后重开保留自定义与开房卡出售提示。"""
     from bagel.config import BagelConfig
     from bagel.defs import DEFAULT_SELL_ITEMS
 
     default_low = {'装备': ('C', 'B', 'A'), '战术道具': ('C', 'B', 'A'), '材料': ('C', 'B', 'A')}
     config = BagelConfig(0, 'test_group')
-    app, page = _open_settings(empty_work_dir, config)
+    app, page = open_settings(config)
 
     # 默认方案显示默认名单，首次切自定义从默认名单起步
     assert config.active_low_priority_items == default_low
@@ -350,7 +322,7 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     config2 = BagelConfig(0, 'test_group_2')
     config2.clean_mode = 'custom'
     config2.low_priority_items = {'材料': ('C',)}
-    app, page2 = _open_settings(empty_work_dir, config2)
+    app, page2 = open_settings(config2)
     assert 'sell_items' not in config2.data and 'low_priority_mode' not in config2.data
     page2.low_priority_ladders['材料'].quality_clicked.emit('C')
     page2.clean_mode.setCurrentItem('default')
@@ -358,7 +330,7 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     assert config2.sell_items == DEFAULT_SELL_ITEMS
     config2.sell_items = {}
     config2.mode = 'keycard'
-    app, page2 = _open_settings(empty_work_dir, config2)
+    app, page2 = open_settings(config2)
     assert config2.low_priority_items == {} and page2.low_priority_selector.currentRouteKey() == 'custom'
     assert config2.sell_items == {}
     assert not page2.is_advanced_page()
@@ -378,7 +350,8 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     assert '门禁卡' not in warning and '蓝图' in warning and '材料' not in warning
 
 
-def test_map_entry_cards_and_difficulty_preservation(empty_work_dir: Path) -> None:
+@pytest.mark.usefixtures('controls_only')
+def test_map_entry_cards_and_difficulty_preservation(open_settings) -> None:
     """四张调查入口卡按游戏选图顺序排列；切入拉力保留单图难度，切到无房间地图自动切跑刀。"""
     from bagel.config import BagelConfig
     from bagel.defs import (
@@ -397,7 +370,7 @@ def test_map_entry_cards_and_difficulty_preservation(empty_work_dir: Path) -> No
     config = BagelConfig(0, 'test_map_entries')
     config.map_name = MAP_JANUS
     config.difficulty = DIFFICULTY_HARD
-    _app, page = _open_settings(empty_work_dir, config)
+    _app, page = open_settings(config)
 
     assert tuple(page.entry_cards.keys()) == SELECT_PAGE_MAPS
     assert not page.strategy_card.isHidden() and not page.difficulty_card.isHidden()
@@ -440,7 +413,21 @@ def test_map_entry_cards_and_difficulty_preservation(empty_work_dir: Path) -> No
     assert config.mode == MODE_RUN and not page.strategy_segment.items[MODE_KEYCARD].isEnabled()
 
 
-def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
+def _finish_transition(app, stack) -> None:
+    """推进真实切页动画到终点，保留完成信号、布局更新和零延迟滚动。"""
+    from PySide6.QtCore import QAbstractAnimation
+    from PySide6.QtTest import QSignalSpy
+
+    finished = QSignalSpy(stack.aniFinished)
+    animation = stack._ani
+    assert animation.state() == QAbstractAnimation.State.Running
+    animation.setCurrentTime(animation.duration())
+    assert finished.count() == 1
+    app.processEvents()
+    app.processEvents()
+
+
+def test_advanced_settings_subpage_navigation(open_settings) -> None:
     """高级设置走二级页面入口，三组内容默认展开；两页独立保留滚动位置。"""
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
@@ -450,7 +437,7 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
 
     config = BagelConfig(0, 'test_group_nav')
     config.max_consecutive_failures = 8
-    app, page = _open_settings(empty_work_dir, config)
+    app, page = open_settings(config)
     host = QWidget()
     host.resize(960, 560)
     layout = QVBoxLayout(host)
@@ -485,7 +472,7 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     assert not page.is_advanced_page()
 
     QTest.mouseClick(page.advanced_entry, Qt.MouseButton.LeftButton, pos=QPoint(40, 28))
-    QTest.qWait(220)
+    _finish_transition(app, page._page_stack)
     assert page.is_advanced_page()
     assert page.advanced_back_button.text() == '返回主设置'
     assert page.advanced_back_button.icon().isNull()
@@ -519,19 +506,21 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     assert position > 0
 
     QTest.mouseClick(page.advanced_back_button, Qt.MouseButton.LeftButton)
-    QTest.qWait(220)
+    _finish_transition(app, page._page_stack)
     assert not page.is_advanced_page()
     assert main_scroll.value() == main_position
 
     QTest.mouseClick(page.advanced_entry, Qt.MouseButton.LeftButton, pos=QPoint(40, 28))
-    QTest.qWait(220)
+    _finish_transition(app, page._page_stack)
     assert page.is_advanced_page()
     assert scroll.value() == position
     page.sale_section.set_expanded(False)
     page.stop_section.set_expanded(False)
     assert not page.sell_mode_selector.isVisible() and not page.failure_count.isVisible()
-    QTest.keyClick(page.advanced_back_button, Qt.Key.Key_Escape)
-    QTest.qWait(220)
+    page.advanced_back_button.setFocus()
+    assert app.focusWidget() is page.advanced_back_button
+    QTest.keyClick(app.focusWidget(), Qt.Key.Key_Escape)
+    _finish_transition(app, page._page_stack)
     assert not page.is_advanced_page()
 
     # 有阻止启动的配置时，错误定位优先于上次的滚动位置。
@@ -542,7 +531,7 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     app.processEvents()
     scroll.setValue(0)
     page._open_advanced_page()
-    QTest.qWait(220)
+    _finish_transition(app, page._page_stack)
     assert page.is_advanced_page()
     assert page.sell_mode_selector.isVisible() and not page.failure_count.isVisible()
     viewport = page.advanced_scroll.viewport()
@@ -553,30 +542,34 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     host.close()
 
 
-def test_pop_during_advanced_transition(empty_work_dir: Path) -> None:
+@pytest.mark.usefixtures('controls_only')
+def test_pop_during_advanced_transition(open_settings) -> None:
     """宿主在入场动画结束前弹出设置页，旧动画不能把再次打开的页面切回高级设置。"""
     from one_dragon_qt.widgets.base_interface import BaseInterface
     from one_dragon_qt.widgets.page_stack_wrapper import PageStackWrapper
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QAbstractAnimation, Qt
     from PySide6.QtTest import QTest
 
     from bagel.config import BagelConfig
 
-    _, page = _open_settings(empty_work_dir, BagelConfig(0, 'test_group_pop'))
+    app, page = open_settings(BagelConfig(0, 'test_group_pop'))
     host = PageStackWrapper(BaseInterface('test', '测试', ''))
     host.resize(960, 560)
     host.show()
     host.push_setting('贝果计划', page)
-    QTest.qWait(230)
+    _finish_transition(app, host._page_stack)
     page.main_scroll.ensureWidgetVisible(page.advanced_entry)
     QTest.mouseClick(page.advanced_entry, Qt.MouseButton.LeftButton)
     assert page.is_advanced_page()
+    entering = page._page_stack._ani
+    assert entering.state() == QAbstractAnimation.State.Running
     page.stop_section.set_expanded(False)
     host.reset_to_root()
+    assert entering.state() == QAbstractAnimation.State.Stopped
     assert not page.is_advanced_page()
 
     host.push_setting('贝果计划', page)
-    QTest.qWait(250)
+    _finish_transition(app, host._page_stack)
     assert not page.is_advanced_page()
     assert page.stop_section.is_expanded()
     assert page.main_scroll.verticalScrollBar().value() == 0
@@ -584,7 +577,8 @@ def test_pop_during_advanced_transition(empty_work_dir: Path) -> None:
     host.close()
 
 
-def test_advanced_sections_keep_state_and_refresh_summary(empty_work_dir: Path) -> None:
+@pytest.mark.usefixtures('controls_only')
+def test_advanced_sections_keep_state_and_refresh_summary(open_settings) -> None:
     """收起与恢复默认互不触发，往返保留分组状态，关闭自动出售后不再显示旧间隔。"""
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
@@ -593,7 +587,7 @@ def test_advanced_sections_keep_state_and_refresh_summary(empty_work_dir: Path) 
 
     config = BagelConfig(0, 'test_group_sections')
     config.max_consecutive_failures = 8
-    app, page = _open_settings(empty_work_dir, config)
+    app, page = open_settings(config)
     page._open_advanced_page()
     page.resize(720, 640)
     page.show()
@@ -637,7 +631,8 @@ def test_advanced_sections_keep_state_and_refresh_summary(empty_work_dir: Path) 
     page.close()
 
 
-def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:
+@pytest.mark.usefixtures('controls_only')
+def test_reset_buttons_restore_defaults(open_settings) -> None:
     """「恢复默认」只在有改动时显示；分组按钮只改回本组，自定义内容保留。"""
     from bagel.config import STRATEGY_DEFAULTS, BagelConfig
 
@@ -647,7 +642,7 @@ def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:
     config.sell_interval = 3
     config.low_priority_mode = 'custom'
     config.low_priority_items = {'材料': ('C', 'B')}
-    app, page = _open_settings(empty_work_dir, config)
+    app, page = open_settings(config)
 
     visible = {keys: not button.isHidden() for button, keys in page._reset_buttons}
     assert all(visible.values())
@@ -665,8 +660,9 @@ def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:
 
 
 @pytest.mark.parametrize('invalid_mode', ['warehosue', 1, ['safe']])
+@pytest.mark.usefixtures('controls_only')
 def test_settings_repairs_invalid_sell_mode(
-    empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch, invalid_mode: object,
+    open_settings, monkeypatch: pytest.MonkeyPatch, invalid_mode: object,
 ) -> None:
     """手改非法出售方式时，打开设置页恢复默认并写回，重开后无需再次修复。"""
     from bagel.config import BagelConfig
@@ -679,7 +675,7 @@ def test_settings_repairs_invalid_sell_mode(
         config.validate()
     warning = Mock()
     monkeypatch.setattr(setting_interface.log, 'warning', warning)
-    _app, page = _open_settings(empty_work_dir, config)
+    _app, page = open_settings(config)
     assert page.sell_mode_selector.currentRouteKey() == DEFAULT_SELL_MODE
     assert page.sale_interval_card.isHidden()
     saved = BagelConfig(0, 'test_invalid_sell_mode')
@@ -690,7 +686,8 @@ def test_settings_repairs_invalid_sell_mode(
     assert '出售方式' in warning.call_args.args[0]
 
 
-def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.usefixtures('controls_only')
+def test_dual_sell_mode_ui_and_validation(open_settings, monkeypatch: pytest.MonkeyPatch) -> None:
     """新默认「仅卖本局」与保留的旧版「批量出售」可在设置页切换，各自范围互不覆盖且校验生效。"""
     from bagel.config import BagelCleanStep, BagelConfig
     from bagel.defs import DEFAULT_CLEAN_STEPS, SELL_MODE_SAFE, SELL_MODE_WAREHOUSE
@@ -700,7 +697,7 @@ def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pyt
     assert config.sell_mode == SELL_MODE_SAFE
     config.sell_interval = 3  # 仅卖本局模式下隐藏出售间隔，不应计入已修改
 
-    app, page = _open_settings(empty_work_dir, config)
+    app, page = open_settings(config)
     assert page.sell_mode_selector.currentRouteKey() == SELL_MODE_SAFE
     assert page.sale_interval_card.isHidden()
     assert not page.default_scope.isHidden() and page.warehouse_default_scope.isHidden()
@@ -756,14 +753,15 @@ def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pyt
     assert config.sell_items['材料'] == ('B', 'A', 'S')
 
 
-def test_account_switch_rejects_bad_rounds_and_detaches_previous_bindings(empty_work_dir: Path) -> None:
+@pytest.mark.usefixtures('controls_only')
+def test_account_switch_rejects_bad_rounds_and_detaches_previous_bindings(open_settings) -> None:
     from bagel.config import BagelConfig
 
     first = BagelConfig(0, 'sale_account')
     second = BagelConfig(1, 'sale_account')
     first.sell_mode = 'warehouse'
     first.auto_clean_warehouse = second.auto_clean_warehouse = False
-    app, page = _open_settings(empty_work_dir, first)
+    app, page = open_settings(first)
     for invalid in ('5', True, -1, 1001):
         # 上一账号的异步读数仍在队列中时切换。
         page.ctx.run_context.get_config.return_value = first
@@ -791,7 +789,8 @@ def test_account_switch_rejects_bad_rounds_and_detaches_previous_bindings(empty_
     page.close()
 
 
-def test_incomplete_legacy_scope_rejected_until_saved_independently(empty_work_dir: Path) -> None:
+@pytest.mark.usefixtures('controls_only')
+def test_incomplete_legacy_scope_rejected_until_saved_independently(open_settings) -> None:
     from bagel.config import BagelCleanStep, BagelConfig
     from bagel.gui.setting_interface import BodyLabel
 
@@ -800,7 +799,7 @@ def test_incomplete_legacy_scope_rejected_until_saved_independently(empty_work_d
     config.clean_steps = [BagelCleanStep(('其他',), ('A',)), BagelCleanStep(('装备',), ())]
     config.auto_clean_warehouse = False
     config.validate()
-    _app, page = _open_settings(empty_work_dir, config)
+    _app, page = open_settings(config)
     assert not page._sale_error
     page.auto_clean_switch.setChecked(True)
     assert page._sale_error and '不完整' in page.sale_validation.text()
@@ -814,14 +813,15 @@ def test_incomplete_legacy_scope_rejected_until_saved_independently(empty_work_d
     page.close()
 
 
-def test_warehouse_step_hint_respects_saved_boundaries_and_keycard_protection(empty_work_dir: Path) -> None:
+@pytest.mark.usefixtures('controls_only')
+def test_warehouse_step_hint_respects_saved_boundaries_and_keycard_protection(open_settings) -> None:
     from bagel.config import BagelCleanStep, BagelConfig
 
     config = BagelConfig(0, 'sale_steps')
     config.sell_mode = 'warehouse'
     config.clean_mode = 'custom'
     config.clean_steps = [BagelCleanStep(('其他',), (quality,)) for quality in ('A', 'S')]
-    app, page = _open_settings(empty_work_dir, config)
+    app, page = open_settings(config)
     assert len(config.clean_filter_groups()) == 2 and '2 步' in page.warehouse_sale_steps_hint.text()
     config.mode = 'keycard'
     config.clean_steps = [BagelCleanStep(('门禁卡',), ('S',))]

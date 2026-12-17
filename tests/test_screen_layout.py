@@ -6,12 +6,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
-import yaml
 from one_dragon.utils import str_utils
-
-SCREEN_DIR = Path(__file__).resolve().parents[1] / 'bagel/screen_info'
 
 # (画面, 区域): (OCR 读到的文字, 文字框 x1, y1, x2, y2)
 OBSERVED: dict[tuple[str, str], tuple[str, tuple[int, int, int, int]]] = {
@@ -53,31 +48,18 @@ NOT_MATCH: list[tuple[str, str, str]] = [
 ]
 
 
-def _areas() -> dict[tuple[str, str], dict]:
-    """读出全部画面定义，按 (画面, 区域) 索引。"""
-    areas = {}
-    for path in SCREEN_DIR.glob('*.yml'):
-        data = yaml.safe_load(path.read_text(encoding='utf-8'))
-        for area in data['area_list']:
-            areas[(data['screen_name'], area['area_name'])] = area
-    return areas
-
-
-AREAS = _areas()
-
-
-def test_observed_text_inside_area() -> None:
+def test_observed_text_inside_area(screen_areas) -> None:
     """3.4 画面上的文字框完整落在区域内；有区域文字的按区域的 LCS 门槛命中。"""
     for key, (text, (x1, y1, x2, y2)) in OBSERVED.items():
-        area = AREAS[key]
+        area = screen_areas[key]
         left, top, right, bottom = area['pc_rect']
         assert left <= x1 and top <= y1 and x2 <= right and y2 <= bottom, (key, area['pc_rect'])
         if area.get('text') and key != ('贝果-选图', '选中地图'):
             assert str_utils.find_by_lcs(area['text'], text, percent=area.get('lcs_percent', 0.7)), key
 
 
-def test_area_rejects_other_text() -> None:
+def test_area_rejects_other_text(screen_areas) -> None:
     """区域文字不会被同位置的其他文字命中。"""
     for screen, name, text in NOT_MATCH:
-        area = AREAS[(screen, name)]
+        area = screen_areas[(screen, name)]
         assert not str_utils.find_by_lcs(area['text'], text, percent=area.get('lcs_percent', 0.7)), (screen, name, text)

@@ -2,32 +2,13 @@
 
 from __future__ import annotations
 
-import sys
 import time
-from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from one_dragon.base.operation.operation_base import OperationResult
-from one_dragon.utils import os_utils
-
-REPO_DIR = Path(__file__).resolve().parents[1]
-
-
-@pytest.fixture
-def empty_work_dir(tmp_path: Path) -> Iterator[Path]:
-    """配置文件写进临时工作目录，不碰本机配置。"""
-    entry = str(REPO_DIR)
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
-    original = os_utils.get_work_dir()
-    os_utils.set_work_dir(tmp_path)
-    try:
-        yield tmp_path
-    finally:
-        os_utils.set_work_dir(original)
 
 
 def test_parse_clock_next_occurrence_and_default_clock() -> None:
@@ -203,6 +184,7 @@ def test_app_time_limit_edges_conclusions_and_end_sale(monkeypatch: pytest.Monke
     assert conclusion == '结束原因：指定时刻 ' + f'{past:%H:%M}' + ' 到点'
 
 
+@pytest.mark.usefixtures('readonly_routes', 'controls_only')
 def test_settings_three_way_stop_condition_ui_and_timer(
     empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
