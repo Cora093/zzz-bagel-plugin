@@ -40,10 +40,11 @@ from ..defs import (
     LOW_YIELD_SKIP_MAX,
     MAP_BLACKWATER,
     MAP_JANUS,
+    RALLY_ACTION_KEYCARD,
+    RALLY_ACTION_RUN,
 )
 from ..diag import diag
 from ..operation.close_search import BagelCloseSearch
-from ..operation.container import INTERACT_KEY_THRESHOLD
 from ..operation.operation import BagelOperation
 from ..operation.organize_backpack import BagelOrganizeBackpack
 from ..operation.store import BagelStoreSafe
@@ -62,9 +63,13 @@ from ..vision.map_locator import (
     load_map_locators,
 )
 from ..vision.minimap_angle import analyze
-from ..vision.prompt_list import PromptFrame, PromptRow, PromptSelection
+from ..vision.prompt_list import (
+    ICON_ROW_TOLERANCE,
+    PromptFrame,
+    PromptRow,
+    PromptSelection,
+)
 from ..vision.slots import slot_occupied
-from ..vision.template import load_template
 from .capture_stats import CaptureStats, movement_stage
 from .input_worker import (
     STEP_REST_SECONDS,
@@ -82,6 +87,7 @@ from .route_model import (
     ELEVATOR_EXIT_BACKWARD,
     KEYCARD_DOOR,
     KIND_LABELS,
+    OPTIONAL_CONTAINER_KINDS,
     BagelRoute,
     BagelRoutePoint,
     BagelRouteRef,
@@ -133,6 +139,20 @@ ELEVATOR_EXIT_CONFIRM_FRAMES: int = 2
 
 电梯里没有小地图时，朝向识别偶尔会把小地图位置上的场景（如巴哈姆特仓库直通电梯的橙色灯条）
 认成扇形；只看朝向会在电梯还没到时判成已出梯。
+"""
+
+ELEVATOR_EXIT_RELOCATE_RADIUS: int = 40
+"""出梯时定位层与下一点不同，就在下一点所在层、下一点附近这个半径（地图像素）内重新定位。
+
+出梯第一帧小地图还在淡入，全层搜索可能锁到别的分块；之后追踪只在当前层附近找，
+错层分数过了追踪门槛就不会再比较其它层，出梯判定会一直等下去。
+电梯出口离下一点不远，40 是推断值，尚未标定。
+"""
+
+ELEVATOR_EXIT_STUCK_TIMEOUT: float = 20.0
+"""小地图回来（读到朝向且定位成功）后，多久还没确认离开电梯就判失败（秒）。
+
+小地图回来说明已经不在电梯里，判失败后能正常退出游戏；读不到朝向时清零重计。
 """
 
 ELEVATOR_PHASE_ENTER: str = 'enter'
@@ -339,9 +359,9 @@ MECHANICAL_HOLD_SECONDS: float = 5.0
 """机械保险箱长按 F 的最长时间（秒）。"""
 
 MECHANICAL_PROMPT_LOST_SECONDS: float = 0.5
-"""机械保险箱长按中 F 键连续消失多久（秒），就松手回碎步移动重新靠近。
+"""机械保险箱长按中选中框连续消失多久（秒），就松手回碎步移动重新靠近。
 
-正常长按时「长按 F 机械保险箱」条目和 F 键一直在，面板一出才消失。
+正常长按时「长按交互键 机械保险箱」条目和外侧选中框一直在，面板一出才消失。
 角色带着余势滑到采信距离边缘时就开始长按，可能接着滑出交互范围，
 条目消失后长按不会生效，干等只会两次超时判失败。
 """
@@ -358,6 +378,33 @@ PRESS_PROMPT_LOST_SECONDS: float = 0.5
 
 PRESS_PROMPT_LOST_LIMIT: int = 2
 """同一个点因按键前提示消失而重新靠近的最多次数，用完后按选行超时处理。"""
+
+OPTIONAL_SMALL_STEP_TIMEOUT: float = 2.0
+"""概率容器碎步超时（秒）：比普通箱子更短，避免未刷出时在空位附近久蹭。"""
+
+OPTIONAL_BOX_PROMPT_SECONDS: float = 0.5
+"""概率容器贴到目标点后原地等提示的上限（秒）。"""
+
+OPTIONAL_SCAN_TIMEOUT: float = 2.0
+"""概率容器原地等提示时向下遍历隐藏提示行的最长时间（秒）。"""
+
+OPTIONAL_SLOW_STUCK_SECONDS: float = 3.0
+"""概率容器慢步或短步逼近时判定受阻的无位移时长（秒）。"""
+
+OPTIONAL_STUCK_STEP_LIMIT: int = 2
+"""概率容器卡位时的侧移上限，减少反复挪动。"""
+
+OPTIONAL_RETREAT_LIMIT: int = 1
+"""概率容器远离目标受阻时最多退回上一个点重走的次数；已在近点内受阻则直接跳过。"""
+
+OPTIONAL_POINT_TIMEOUT: float = 25.0
+"""概率容器单点超时（秒）：到期直接跳过此点，不判本局失败。"""
+
+OPTIONAL_ACTION_LIMIT: int = 40
+"""概率容器单点输入次数上限：达到后直接跳过此点，不判本局失败。"""
+
+OPTIONAL_PROMPT_LOST_LIMIT: int = 1
+"""概率容器因交互提示消失而回碎步重新靠近的最多次数。"""
 
 
 PRESS_F_RESULT_SECONDS: float = 0.4
@@ -377,13 +424,13 @@ CARD_HOLD_SECONDS: float = 4.0
 """刷卡处单次长按 F 的上限（秒）。录像里进度圈约 1.5 秒填满。"""
 
 CARD_HOLD_MIN_SECONDS: float = 1.5
-"""长按满这么久后，F 键消失才算刷完；更早消失多半是读帧抖动。
+"""长按满这么久后，选中框消失才算刷完；更早消失多半是滑出范围或读帧抖动。
 
-录像里进度圈约 1.5 秒填满。实机出现过长按 1.1 秒时 F 键读不到、提前松手、门没开。
+录像里进度圈约 1.5 秒填满。实机出现过长按 1.1 秒时提示误判消失、提前松手、门没开。
 """
 
 CARD_STABLE_SECONDS: float = 0.5
-"""刷卡条目与 F 键连续对准这么久（秒）才开始长按。
+"""刷卡条目稳定选中这么久（秒）才开始长按。
 
 碎步刚到点或试探侧移后角色还带着余势，提示一出现就长按，角色可能在长按中滑出
 刷卡器范围，长按不再生效。先原地等余势停下：仍在范围内就提示不变，滑出去了就
@@ -393,16 +440,16 @@ CARD_STABLE_SECONDS: float = 0.5
 CARD_HOLD_LOST_LIMIT: int = 2
 """长按中刷卡条目整条消失、松手回去试探的最多次数，用完后按本局失败处理。
 
-正常刷完时条目一直在，计数先变成 0，松手后提示才消失。长按开始时角色还带着
-余势滑动，可能滑出交互范围，条目和 F 键一起消失；这时只看「满 1.5 秒 F 键消失」
-会把没刷上当成刷完，后面顶着关着的门走。
+正常刷完时条目一直在，计数先变成 0、选中框消失，松手后提示才消失。长按开始时
+角色还带着余势滑动，可能滑出交互范围，条目和选中框一起消失；这时只看「满 1.5 秒
+选中框消失」会把没刷上当成刷完，后面顶着关着的门走。
 """
 
 CARD_VERIFY_WAIT_SECONDS: float = 0.5
-"""判定刷完并松手后，等这么久再看第一帧，确认 F 键没有重新对准刷卡条目（秒）。"""
+"""判定刷完并松手后，等这么久再看第一帧，确认选中框没有重新落在刷卡条目上（秒）。"""
 
 CARD_SWIPE_SETTLE_SECONDS: float = 2.0
-"""松手后 F 键仍对准刷卡条目时，最多等多久让提示消失，才判没刷上（秒，从松手起算）。
+"""松手后刷卡条目仍被选中时，最多等多久让提示消失，才判没刷上（秒，从松手起算）。
 
 实机刷开门时都是长按约 1.6 秒读到计数「0」就松手，松手约 0.56 秒后提示已消失。
 刷完的瞬间提示还显示「0/1」，若只看松手 0.5 秒后的一帧就判没刷上，会多按一次。
@@ -425,9 +472,6 @@ CARD_PROMPT_LOST_SECONDS: float = 0.5
 原地等不会把角色带回去，所以提示稳定消失后改回移动节点试探。留 0.5 秒是为了
 不把单帧闪烁当成消失。
 """
-
-CARD_KEY_ROW_TOLERANCE: int = 12
-"""F 键与刷卡条目算同一行的纵向容差（像素）。实测对齐时相差 2 像素。"""
 
 CARD_PROBE_SEQUENCE: tuple[int, ...] = (-1, -1, 1, 1, 1, 1)
 """房卡门到点没有刷卡提示时的左右试探顺序：-1 向左（A），1 向右（D）。
@@ -557,6 +601,8 @@ class BagelRouteWalker(BagelOperation):
         difficulty: str | None = None,
         keycard_reserve: int = 0,
         keycard_stocks: Mapping[str, int | None] | None = None,
+        rally: bool = False,
+        rally_map_modes: Mapping[str, Collection[str]] | None = None,
     ) -> None:
         """加载出生点清单并准备定位。
 
@@ -592,7 +638,15 @@ class BagelRouteWalker(BagelOperation):
         self.keycard_rooms: tuple[str, ...] | None = (
             tuple(keycard_rooms) if keycard_rooms is not None and route_ref is None else None
         )
-        """正式运行开房卡模式本局可去的房间，可用卡多的在前；跑刀与试跑为 None。"""
+        """正式运行开房卡或拉力模式本局可去的房间，可用卡多的在前；纯跑刀与试跑为 None。"""
+        self.rally: bool = rally and route_ref is None
+        """是否为拉力调查模式正式运行：出生点识别纳入三图全部常规与拉力专属出生点。"""
+        self.rally_map_modes: dict[str, tuple[str, ...]] | None = (
+            {map_id: tuple(actions) for map_id, actions in rally_map_modes.items()}
+            if rally_map_modes is not None and route_ref is None
+            else None
+        )
+        """拉力模式各图策略（地图 -> 执行方式元组）；非拉力或试跑为 None。"""
         self.keycard_room_id: str | None = None
         """开房卡模式本局选中的房间；还没选或没有可去的房间时为 None。"""
         self.keycard_reserve: int = max(0, keycard_reserve)
@@ -655,7 +709,9 @@ class BagelRouteWalker(BagelOperation):
         self.prompt_lost_count: int = 0
         """当前点因按键前提示消失而重新靠近的次数。"""
         self.card_hold_started: float | None = None
-        """刷卡处开始长按 F 的时刻；没在长按时为 None。"""
+        """刷卡处开始长按交互键的时刻；没在长按时为 None。"""
+        self.card_hold_title: str = ''
+        """本次长按开始时刷卡条目的房间名文字，用于长按期间排除切到其他条目。"""
         self.card_retried: bool = False
         """刷卡处是否已经超时重按过一次。"""
         self.card_held: bool = False
@@ -671,7 +727,7 @@ class BagelRouteWalker(BagelOperation):
         self.card_lost_since: float | None = None
         """还没长按时刷卡条目消失的起始时刻。"""
         self.card_stable_since: float | None = None
-        """刷卡条目与 F 键开始连续对准的时刻；未对准时为 None。"""
+        """刷卡条目开始连续稳定选中的时刻；未选中时为 None。"""
         self.card_count_wait_since: float | None = None
         """保留张数大于 0 且入场前库存未知时，等刷卡处读清持卡数的起始时刻。"""
         self.card_hold_lost_since: float | None = None
@@ -805,9 +861,11 @@ class BagelRouteWalker(BagelOperation):
         self.elevator_near_since: float | None = None
         """进门阶段首次进入电梯点 SPRINT_DISTANCE 范围的时刻，用于门口超时。"""
         self.elevator_last_tap: float = 0.0
+        """上次为推进对话而点按的时刻，控制每秒一次。"""
         self.elevator_exit_streak: int = 0
         """出梯阶段连续确认已离开电梯的截图数。"""
-        """上次为推进对话而点按的时刻，控制每秒一次。"""
+        self.elevator_minimap_since: float | None = None
+        """出梯阶段小地图回来的时刻，用于出梯超时；读不到朝向时清空。"""
         self.capture_stats: CaptureStats = CaptureStats(ctx.controller.game_win.get_hwnd)
         self._captured_frame: MatLike | None = None
         self._capture_start: float = 0.0
@@ -971,24 +1029,20 @@ class BagelRouteWalker(BagelOperation):
         """定位一次并更新所在地图。"""
         with self.perf.measure('定位'):
             result = self.locator.locate(self.minimap())
-        if result is None:
-            return None
-        locator, _score, center = result
-        self.last_map_id = locator.map_id
-        self.position_layer = locator.name
-        self.position = (float(center[0]), float(center[1]))
-        return self.position
+        return self._apply_located(result)
 
     def spawn_candidates(self) -> list[BagelSpawnPoint]:
         """出生点识别参与比较的出生点：本局难度会出现的那些；试跑只比较路线所在地图。"""
-        trial_map = next(
-            (spawn.map_id for spawn in self.spawns
+        trial_spawn = next(
+            (spawn for spawn in self.spawns
              if self.trial_route is not None and spawn.spawn_id == self.trial_route.spawn_id),
             None,
         )
+        rally = self.rally or (trial_spawn is not None and trial_spawn.rally_only)
         return [
             spawn for spawn in self.spawns
-            if spawn.appears_in(self.difficulty) and (trial_map is None or spawn.map_id == trial_map)
+            if spawn.appears_in(self.difficulty, rally=rally)
+            and (trial_spawn is None or spawn.map_id == trial_spawn.map_id)
         ]
 
     def locate_at_spawns(self, candidates: list[BagelSpawnPoint]) -> tuple[float, float] | None:
@@ -1008,6 +1062,27 @@ class BagelRouteWalker(BagelOperation):
             return None
         with self.perf.measure('定位'):
             result = self.locator.locate_at(self.minimap(), anchors)
+        return self._apply_located(result)
+
+    def locate_near(self, point: BagelRoutePoint, radius: int) -> tuple[float, float] | None:
+        """只在指定点所在分层、该点附近定位同一帧小地图，命中后从该层继续追踪。
+
+        Args:
+            point: 期望角色附近的路线点。
+            radius: 搜索半径（地图像素）。
+
+        Returns:
+            命中时的全局坐标；该点附近达不到定位门槛时返回 None。
+        """
+        anchors = [(point.layer, (round(point.x), round(point.y)), radius)]
+        with self.perf.measure('定位'):
+            result = self.locator.locate_at(self.minimap(), anchors)
+        return self._apply_located(result)
+
+    def _apply_located(
+        self, result: tuple[MapLocator, float, tuple[int, int]] | None,
+    ) -> tuple[float, float] | None:
+        """把定位结果写入所在地图、所在层和位置；没有结果时不改动。"""
         if result is None:
             return None
         locator, _score, center = result
@@ -1067,6 +1142,36 @@ class BagelRouteWalker(BagelOperation):
             return self.round_fail(self.STATUS_SPAWN_FAILED, data=match.describe())
         return self._start_route_at(match.spawn)
 
+    def _pick_rally_route(self, spawn: BagelSpawnPoint) -> BagelRoute | OperationRoundResult:
+        """拉力模式按出生点所在地图的策略选路线；同出生点同时开启跑刀与开房卡时优先跑刀。"""
+        assert self.rally_map_modes is not None
+        actions = self.rally_map_modes.get(spawn.map_id, ())
+        if not actions:
+            log.info('贝果拉力模式：%s（%s）设为跳过，退出重开', spawn.map_id, spawn.name)
+            return self.round_fail(self.STATUS_ANCHOR_MISS)
+        if RALLY_ACTION_RUN in actions:
+            try:
+                route = self.store.active_route(spawn.spawn_id)
+            except BagelRouteConfigError as error:
+                log.error('贝果出生点 %s 的路线配置无效：%s', spawn.name, error)
+                return self.round_fail(self.STATUS_CONFIG_INVALID, data=str(error))
+            if route is not None:
+                self.keycard_room_id = None
+                log.info('贝果拉力模式：%s 优先使用跑刀路线「%s」', spawn.name, route.name)
+                return route
+        if RALLY_ACTION_KEYCARD in actions and self.keycard_rooms:
+            try:
+                picked = self.store.pick_keycard_route(spawn.spawn_id, self.keycard_rooms)
+            except BagelRouteConfigError as error:
+                log.error('贝果开房卡房间 %s 的路线配置无效：%s', '、'.join(self.keycard_rooms), error)
+                return self.round_fail(self.STATUS_CONFIG_INVALID, data=str(error))
+            if picked is not None:
+                self.keycard_room_id, route = picked
+                log.info('贝果拉力模式：%s 选中开房卡房间 %s', spawn.name, self.keycard_room_id)
+                return route
+        log.info('贝果拉力模式：%s（%s）在当前启用策略下没有可执行路线，退出重开', spawn.map_id, spawn.name)
+        return self.round_fail(self.STATUS_ANCHOR_MISS)
+
     def _room_anchor(self, route: BagelRoute) -> BagelSpawnPoint:
         """房间段试跑用的起点：所属房间的入口。
 
@@ -1101,6 +1206,11 @@ class BagelRouteWalker(BagelOperation):
                     self.STATUS_SPAWN_FAILED,
                     data=f'角色在{spawn.name}，路线「{route.name}」绑定的是{bound}',
                 )
+        elif self.rally_map_modes is not None:
+            chosen = self._pick_rally_route(spawn)
+            if not isinstance(chosen, BagelRoute):
+                return chosen
+            route = chosen
         elif self.keycard_rooms is not None:
             try:
                 picked = self.store.pick_keycard_route(spawn.spawn_id, self.keycard_rooms)
@@ -1308,6 +1418,7 @@ class BagelRouteWalker(BagelOperation):
                 return self.round_wait('小地图已消失，视为进入电梯', wait=0.2)
             self.elevator_phase = ELEVATOR_PHASE_EXIT
             self.elevator_exit_streak = 0
+            self.elevator_minimap_since = None
             return self.round_wait('小地图已消失，这电梯没有楼层选项', wait=0.2)
         now = self._route_time()
         if self.elevator_since is None:
@@ -1377,6 +1488,7 @@ class BagelRouteWalker(BagelOperation):
         if found is None:
             self.elevator_phase = ELEVATOR_PHASE_EXIT
             self.elevator_exit_streak = 0
+            self.elevator_minimap_since = None
             return self.round_wait('楼层选项已消失，准备出梯', wait=0.1)
         self.ctx.controller.click(found.rect.center)
         return self.round_wait(f'点选楼层：{found.data}', wait=0.2)
@@ -1403,38 +1515,70 @@ class BagelRouteWalker(BagelOperation):
         return None
 
     def _elevator_exit(self, point: BagelRoutePoint) -> OperationRoundResult:
-        """一直按住配置的方向往前走，直到小地图回来。不设超时。
+        """一直按住配置的方向往前走，直到确认离开电梯。
 
-        小地图回来以 `_elevator_left` 为准：只读到朝向不算，电梯里的场景可能被认成扇形。
+        离开电梯以 `_elevator_left` 为准：只读到朝向不算，电梯里的场景可能被认成扇形。
+        还在电梯里时不设超时；小地图回来后满 `ELEVATOR_EXIT_STUCK_TIMEOUT` 秒仍未确认，
+        按可恢复失败结束，此时已在场景里，能正常退出游戏。
         """
         if self._elevator_left():
             self._release_forward()
             self._release_backward()
             self.elevator_phase = None
             self.elevator_since = None
+            self.elevator_minimap_since = None
             self._enter_point(self.route_index, self.cursor + 1)
             return self.round_success('已离开电梯')
+        now = self._route_time()
         if self.elevator_since is None:
-            self.elevator_since = self._route_time()
+            self.elevator_since = now
+        if (
+            self.elevator_minimap_since is not None
+            and now - self.elevator_minimap_since >= ELEVATOR_EXIT_STUCK_TIMEOUT
+        ):
+            self._release_forward()
+            self._release_backward()
+            self.elevator_phase = None
+            self.elevator_since = None
+            self.elevator_minimap_since = None
+            return self.round_recoverable_fail(
+                f'出电梯后 {ELEVATOR_EXIT_STUCK_TIMEOUT:.0f} 秒仍没定位到下一点所在层',
+            )
         if point.elevator_exit == ELEVATOR_EXIT_BACKWARD:
             self.input_worker.hold_backward()
         else:
             self.input_worker.hold_forward()
-        elapsed = self._route_time() - self.elevator_since
+        elapsed = now - self.elevator_since
         return self.round_wait(f'出电梯 {elapsed:.1f}s', wait=0.15)
 
     def _elevator_left(self) -> bool:
         """本帧是否确认已离开电梯；连续 `ELEVATOR_EXIT_CONFIRM_FRAMES` 帧确认才返回 True。
 
         一帧确认要同时满足：读到朝向；定位成功；有下一点时，定位所在层与下一点相同。
+        定位成功但层与下一点不同时，在下一点附近重新定位一次：出梯第一帧可能锁到错层，
+        之后的追踪不会自己换回来。读到朝向且定位成功时开始计出梯超时。
         """
-        if self.player_angle() is None or self.locate() is None:
+        if self.player_angle() is None:
+            self.elevator_exit_streak = 0
+            self.elevator_minimap_since = None
+            return False
+        if self.locate() is None:
             self.elevator_exit_streak = 0
             return False
+        if self.elevator_minimap_since is None:
+            self.elevator_minimap_since = self._route_time()
         points = self.routes[self.route_index].points
-        if self.cursor + 1 < len(points) and points[self.cursor + 1].layer != self.position_layer:
-            self.elevator_exit_streak = 0
-            return False
+        following = points[self.cursor + 1] if self.cursor + 1 < len(points) else None
+        if following is not None and following.layer != self.position_layer:
+            wrong_layer = self.position_layer
+            relocated = self.locate_near(following, ELEVATOR_EXIT_RELOCATE_RADIUS)
+            if relocated is None:
+                self.elevator_exit_streak = 0
+                return False
+            log.info(
+                '贝果出梯：定位在 %s，与下一点所在层 %s 不同，在下一点附近重新定位到 (%.0f,%.0f)',
+                wrong_layer, following.layer, relocated[0], relocated[1],
+            )
         self.elevator_exit_streak += 1
         return self.elevator_exit_streak >= ELEVATOR_EXIT_CONFIRM_FRAMES
 
@@ -1522,22 +1666,27 @@ class BagelRouteWalker(BagelOperation):
         return self.round_wait('长按F等待面板', wait=0.3)
 
     def _mechanical_prompt_lost(self) -> OperationRoundResult | None:
-        """长按中 F 键连续消失 ``MECHANICAL_PROMPT_LOST_SECONDS``：松手回碎步移动重新靠近。
+        """长按中选中框连续消失 ``MECHANICAL_PROMPT_LOST_SECONDS``：松手回碎步移动重新靠近。
 
         只在路线上的机械保险箱点生效；路线末尾的现场交互没有当前点，
         回不到碎步移动，仍按原超时逻辑处理。同一点最多重新靠近
         ``MECHANICAL_PROMPT_LOST_LIMIT`` 次。
 
         Returns:
-            转回碎步移动的结果；F 键仍在、还没确认消失或次数用完时返回 None。
+            转回碎步移动的结果；选中框仍在、还没确认消失或次数用完时返回 None。
         """
         point = self._current_point()
         if point is None or interaction_kind(point.kind) != 'mechanical_safe':
             return None
-        if self.mechanical_lost_count >= MECHANICAL_PROMPT_LOST_LIMIT:
+        limit = (
+            OPTIONAL_PROMPT_LOST_LIMIT
+            if self._is_optional_container(point)
+            else MECHANICAL_PROMPT_LOST_LIMIT
+        )
+        if self.mechanical_lost_count >= limit:
             return None
         now = self._route_time()
-        if self._interact_key_rows():
+        if self._prompts().center is not None:
             self.mechanical_lost_since = None
             return None
         if self.mechanical_lost_since is None:
@@ -1552,22 +1701,22 @@ class BagelRouteWalker(BagelOperation):
         self.target_wait_since = None
         self.small_step_since = None
         log.info(
-            '贝果第 %s 点（机械保险箱）长按中提示消失，松手回碎步移动重新靠近（第 %s/%s 次），位置 %s',
-            self.cursor + 1, self.mechanical_lost_count, MECHANICAL_PROMPT_LOST_LIMIT, self.position,
+            '贝果第 %s 点（%s）长按中提示消失，松手回碎步移动重新靠近（第 %s/%s 次），位置 %s',
+            self.cursor + 1, self._current_kind_name(),
+            self.mechanical_lost_count, limit, self.position,
         )
         return self.round_success('机械保险箱提示消失')
 
     def _hold_card_reader(self) -> OperationRoundResult:
-        """刷卡处：确认 F 键对准刷卡条目后长按 F，直到刷完。
+        """刷卡处：确认选中框对准刷卡条目后长按交互键，直到刷完。
 
         条目第二行是持卡计数。本点还没长按就读到 0，说明没带这个房间的门禁卡，
-        重开也没用，直接停止任务；长按过后读到 0 见 ``_card_spent``。长按期间进度圈盖住钥匙图标，图标匹配不到，所以完成判据
-        不看图标，而看 F 键：长按满 ``CARD_HOLD_MIN_SECONDS`` 后 F 键消失，
-        或计数读成 0，就算刷完。
+        重开也没用，直接停止任务；长按过后读到 0 见 ``_card_spent``。长按期间进度圈
+        盖住钥匙图标但不会遮住外侧选中框，因此完成判据不看图标或 F 键模板，而看选中框：
+        长按满 ``CARD_HOLD_MIN_SECONDS`` 后刷卡条目不再被选中，或计数读成 0，就算刷完。
 
-        判定刷完松手后确认：F 键在松手后 ``CARD_SWIPE_SETTLE_SECONDS`` 内仍对准刷卡条目，
+        判定刷完松手后确认：松手后 ``CARD_SWIPE_SETTLE_SECONDS`` 内选中框仍对准刷卡条目，
         说明没刷上，重按一次。
-
         """
         now = self._route_time()
         if self.card_hold_started is not None:
@@ -1643,6 +1792,7 @@ class BagelRouteWalker(BagelOperation):
             return self.round_wait('刷卡提示已对准，等角色停稳', wait=0.1)
         self.card_stable_since = None
         self.card_hold_started = self._route_time()
+        self.card_hold_title = self._card_title(text)
         self.card_held = True
         self.card_pressed = True
         self.input_worker.hold_interact()
@@ -1656,23 +1806,26 @@ class BagelRouteWalker(BagelOperation):
             now: 本轮的单调时钟读数。
         """
         elapsed = now - (self.card_hold_started or now)
+        frame = self._prompts()
         card = self._card_entry()
-        count = self._card_count(card[1]) if card is not None else None
+        highlighted, held_text = self._card_hold_highlighted(frame, card)
+        text = card[1] if card is not None else held_text
+        count = self._card_count(text) if text else None
         if count is not None and count > 0:
             self.card_seen_loaded = True
-        keys = self._interact_key_rows()
-        if card is None and not keys:
+        if card is None and not highlighted:
             lost = self._card_hold_lost(now, elapsed)
             if lost is not None:
                 return lost
         else:
             self.card_hold_lost_since = None
-        done = count == 0 or (elapsed >= CARD_HOLD_MIN_SECONDS and not keys)
+        done = count == 0 or (elapsed >= CARD_HOLD_MIN_SECONDS and not highlighted)
         if done:
             self.input_worker.release_interact()
             self.card_released_at = now
             log.info('贝果刷卡松手：长按 %.1f 秒，计数 %s', elapsed, '未读到' if count is None else count)
             self.card_hold_started = None
+            self.card_hold_title = ''
             self.card_verify_since = now
             return self.round_wait('松手确认刷卡结果', wait=CARD_VERIFY_WAIT_SECONDS)
         if elapsed < CARD_HOLD_SECONDS:
@@ -1680,11 +1833,45 @@ class BagelRouteWalker(BagelOperation):
         self.input_worker.release_interact()
         self.card_released_at = now
         self.card_hold_started = None
+        self.card_hold_title = ''
         if self.card_retried:
             self._reset_point_state()
             return self.round_recoverable_fail('刷卡处长按F超时')
         self.card_retried = True
         return self.round_wait('刷卡长按超时，释放后重按', wait=0.3)
+
+    def _card_hold_highlighted(
+        self, frame: PromptFrame, card: tuple[int, str] | None,
+    ) -> tuple[bool, str | None]:
+        """长按刷卡期间，判断黄色选中框是否仍在刷卡条目上。
+
+        进度圈只盖住钥匙图标、不遮住外侧选中框，因此不依赖 F 键模板，改由选中框
+        搭配条目类型和文字识别当前条目，排除滑出后选中框切到其他条目的情况。
+
+        Args:
+            frame: 本轮的提示列表。
+            card: 本轮通过钥匙图标直接识别到的刷卡条目；图标被进度圈遮挡时为 None。
+
+        Returns:
+            （选中框是否在刷卡条目上，若能读到选中行文字则返回文字否则为 None）。
+        """
+        center = frame.center
+        if center is None:
+            return False, None
+        if card is not None:
+            return abs(center - card[0]) <= ICON_ROW_TOLERANCE, card[1]
+        row = frame.selected
+        if row is None:
+            return True, None
+        if row.kind == 'card_reader':
+            return True, row.text
+        if row.kind in ('door', 'box', 'mechanical_safe', 'electronic_safe', 'searched'):
+            return False, None
+        if self._card_count(row.text) is not None:
+            return True, row.text
+        if not self.card_hold_title or str_utils.find_by_lcs(self.card_hold_title, row.text, 0.4):
+            return True, row.text
+        return False, None
 
     def _card_spent(self, now: float, text: str) -> OperationRoundResult:
         """本点长按过后读到计数 0：不再重按，等提示消失。
@@ -1709,12 +1896,12 @@ class BagelRouteWalker(BagelOperation):
         return self.round_fail(self.STATUS_KEYCARD_MISSING, data=text)
 
     def _card_hold_lost(self, now: float, elapsed: float) -> OperationRoundResult | None:
-        """长按中刷卡条目与 F 键一起消失：在满 ``CARD_HOLD_MIN_SECONDS`` 前开始消失就没刷上。
+        """长按中刷卡条目与选中框一起消失：在满 ``CARD_HOLD_MIN_SECONDS`` 前开始消失就没刷上。
 
-        正常长按时进度圈会盖住钥匙图标，图标分数掉到 0.75–0.79、匹配不到，但 F 键一直在；
-        滑出交互范围或转开时，条目和 F 键一起消失。所以只在两者都没有时才算消失。
-        消失始于 ``CARD_HOLD_MIN_SECONDS`` 之后的，交回原判据（多半是刷完）；之前的，
-        连续 ``CARD_PROMPT_LOST_SECONDS`` 后松手回碎步试探，与还没长按时提示消失走同一条路。
+        正常长按时进度圈会盖住钥匙图标，图标分数掉到 0.75–0.79、匹配不到，但外侧选中框一直在；
+        滑出交互范围或转开时，条目和选中框一起消失（或选中框切到其他条目）。所以只在两者都
+        没有时才算消失。消失始于 ``CARD_HOLD_MIN_SECONDS`` 之后的，交回原判据（多半是刷完）；
+        之前的，连续 ``CARD_PROMPT_LOST_SECONDS`` 后松手回碎步试探，与还没长按时提示消失走同一条路。
         同一个门最多 ``CARD_HOLD_LOST_LIMIT`` 次。
 
         Args:
@@ -1730,9 +1917,10 @@ class BagelRouteWalker(BagelOperation):
         if self.card_hold_lost_since - started >= CARD_HOLD_MIN_SECONDS:
             return None
         if now - self.card_hold_lost_since < CARD_PROMPT_LOST_SECONDS:
-            return self.round_wait('长按F刷卡中：刷卡条目和 F 键消失', wait=0.1)
+            return self.round_wait('长按F刷卡中：刷卡提示消失', wait=0.1)
         self.input_worker.release_interact()
         self.card_hold_started = None
+        self.card_hold_title = ''
         self.card_hold_lost_since = None
         self.card_held = False
         self.card_hold_lost_count += 1
@@ -1753,10 +1941,10 @@ class BagelRouteWalker(BagelOperation):
     def _verify_card_swipe(self, now: float) -> OperationRoundResult:
         """松手后确认刷卡结果。
 
-        刷完后计数变成 0、F 键消失；F 键仍与刷卡条目同一行，说明这次长按没刷上
-        （提前松手或长按被打断）。计数 OCR 常读不到，所以这里只看 F 键模板。
-        F 键仍对准时先等提示消失，从松手起满 ``CARD_SWIPE_SETTLE_SECONDS`` 仍对准
-        才判没刷上；没刷上时重按一次，重按后仍没刷上按失败局收尾。
+        刷完后计数变成 0、外侧选中框消失；选中框仍与刷卡条目同一行，说明这次长按没刷上
+        （提前松手或长按被打断）。计数 OCR 常读不到，所以这里看选中框是否仍对准刷卡条目，
+        不依赖交互键模板。选中框仍对准时先等提示消失，从松手起满 ``CARD_SWIPE_SETTLE_SECONDS``
+        仍对准才判没刷上；没刷上时重按一次，重按后仍没刷上按失败局收尾。
 
         Args:
             now: 本轮的单调时钟读数。
@@ -1765,21 +1953,21 @@ class BagelRouteWalker(BagelOperation):
         card = self._card_entry()
         if card is not None:
             card_y, text = card
-            keys = self._interact_key_rows()
-            if any(abs(key_y - card_y) <= CARD_KEY_ROW_TOLERANCE for key_y in keys):
+            center = self._prompts().center
+            if center is not None and abs(center - card_y) <= ICON_ROW_TOLERANCE:
                 if now - released_at < CARD_SWIPE_SETTLE_SECONDS:
-                    return self.round_wait('松手后 F 键仍对准刷卡条目，等提示消失', wait=0.2)
+                    return self.round_wait('松手后刷卡条目仍处于选中状态，等提示消失', wait=0.2)
                 self.card_verify_since = None
                 if self.card_retried:
                     self._reset_point_state()
-                    return self.round_recoverable_fail('刷卡重按后 F 键仍对准刷卡条目，门没刷开')
+                    return self.round_recoverable_fail('刷卡重按后刷卡条目仍处于选中状态，门没刷开')
                 self.card_retried = True
-                log.info('贝果刷卡松手 %.1f 秒后 F 键仍对准刷卡条目，判定没刷上，重按：%s',
+                log.info('贝果刷卡松手 %.1f 秒后刷卡条目仍处于选中状态，判定没刷上，重按：%s',
                          now - released_at, text)
                 return self.round_wait('刷卡没刷上，重按', wait=0.1)
         self.card_verify_since = None
         log.info('贝果刷卡完成：松手 %.1f 秒后%s', now - released_at,
-                 '刷卡提示已消失' if card is None else f'F 键已消失，条目 {card[1]}')
+                 '刷卡提示已消失' if card is None else f'选中框已消失，条目 {card[1]}')
         self.card_swiped = True
         self._reset_point_state()
         return self.round_success('已完成')
@@ -1838,7 +2026,7 @@ class BagelRouteWalker(BagelOperation):
         return self.round_success('刷卡提示消失')
 
     def _card_entry(self) -> tuple[int, str] | None:
-        """长按时外框可能被进度动画盖住，仍可单独读取钥匙图标与计数。"""
+        """未选中或刷完选中框消失时，仍可单独读取钥匙图标与持卡计数。"""
         frame = self._prompts()
         ys = frame.icons('card_key_icon')
         if not ys:
@@ -1863,20 +2051,10 @@ class BagelRouteWalker(BagelOperation):
             return None
         return int(found[-1][0])
 
-    def _interact_key_rows(self) -> list[int]:
-        """提示区左侧所有 F 键的整屏纵坐标。F 键所在行就是按 F 生效的条目。"""
-        area = self.ctx.screen_loader.get_area('贝果-局内', '交互F键')
-        loaded = load_template('interact_key_f')
-        if area is None or loaded is None:
-            return []
-        crop = cv2_utils.crop_image_only(self.last_screenshot, area.pc_rect)
-        if crop is None or crop.size == 0:
-            return []
-        result = cv2_utils.match_template(
-            crop, loaded[0], INTERACT_KEY_THRESHOLD,
-            mask=loaded[1], only_best=False, ignore_inf=True,
-        )
-        return [area.pc_rect.y1 + item.center.y for item in result]
+    @staticmethod
+    def _card_title(text: str) -> str:
+        """去掉条目文字中的持卡计数，留下房间名供长按期间比对。"""
+        return CARD_COUNT_PATTERN.sub('', text).strip()
 
     def _prompts(self) -> PromptFrame:
         """同一轮的拾取、停步和选行共享截图与识别结果。"""
@@ -1907,7 +2085,12 @@ class BagelRouteWalker(BagelOperation):
                 or self.mechanical_hold_until is not None or frame.center is not None):
             self.prompt_lost_since = None
             return None
-        if self.prompt_lost_count >= PRESS_PROMPT_LOST_LIMIT:
+        limit = (
+            OPTIONAL_PROMPT_LOST_LIMIT
+            if self._is_optional_container(point)
+            else PRESS_PROMPT_LOST_LIMIT
+        )
+        if self.prompt_lost_count >= limit:
             return None
         now = self._route_time()
         if self.prompt_lost_since is None:
@@ -1924,7 +2107,7 @@ class BagelRouteWalker(BagelOperation):
         log.info(
             '贝果第 %s 点（%s）按键前交互提示消失，回碎步移动重新靠近（第 %s/%s 次），位置 %s',
             self.cursor + 1, KIND_LABELS.get(point.kind, point.kind),
-            self.prompt_lost_count, PRESS_PROMPT_LOST_LIMIT, self.position,
+            self.prompt_lost_count, limit, self.position,
         )
         return self.round_success('交互提示消失')
 
@@ -2455,7 +2638,7 @@ class BagelRouteWalker(BagelOperation):
         if passed is not None:
             return passed
         if (
-            point.kind == 'electronic_safe'
+            interaction_kind(point.kind) == 'electronic_safe'
             and map_id_of(point.layer) == MAP_JANUS
             and distance <= ELECTRONIC_SMALL_STEP_RADIUS
             and not self.electronic_small_steps
@@ -2501,6 +2684,7 @@ class BagelRouteWalker(BagelOperation):
         if point.kind == KEYCARD_DOOR and self.card_probe_step is not None:
             # 试探中不再按坐标逼近，否则会被拉回门板正中，试探白做。
             return self._probe_card_reader()
+        optional = self._is_optional_container(point)
         if distance < BOX_WAIT_RADIUS:
             self.small_step_since = None
             return self._wait_here(point)
@@ -2510,7 +2694,14 @@ class BagelRouteWalker(BagelOperation):
             if timeout is not None:
                 return timeout
             return self._short_step()
-        self.small_step_since = None
+        if optional and self.small_step_since is not None:
+            # 概率容器进入 3px 后若短步迈过头回到 3px 外，不清空近点计时，
+            # 防止未刷出容器时在空位两侧反复折返贴点。
+            timeout = self._check_small_step_timeout()
+            if timeout is not None:
+                return timeout
+        else:
+            self.small_step_since = None
         return self._slow_step(point, position, short_press=self.electronic_small_steps)
 
     def _nudge_camera(self, missed: float) -> OperationRoundResult | None:
@@ -2669,8 +2860,11 @@ class BagelRouteWalker(BagelOperation):
         if not self._has('大保险解锁提示'):
             return None
         self.locate_miss_since = None
-        if point.kind == 'electronic_safe':
-            log.info('贝果第 %s 点（电子保险箱）移动中已进入解锁界面，直接接着解锁', self.cursor + 1)
+        if interaction_kind(point.kind) == 'electronic_safe':
+            log.info(
+                '贝果第 %s 点（%s）移动中已进入解锁界面，直接接着解锁',
+                self.cursor + 1, self._current_kind_name(),
+            )
             self.current_kind = 'electronic_safe'
             self.target_wait_since = None
             return self.round_success('提示已出现')
@@ -2699,22 +2893,20 @@ class BagelRouteWalker(BagelOperation):
         if self.target_wait_since is None:
             self.target_wait_since = self._route_time()
             return self.round_wait('原地等待交互提示', wait=0.2)
+        optional = self._is_optional_container(point)
+        scan_limit = OPTIONAL_SCAN_TIMEOUT if optional else SELECT_TIMEOUT
+        wait_limit = OPTIONAL_BOX_PROMPT_SECONDS if optional else BOX_PROMPT_SECONDS
         elapsed = self._route_time() - self.target_wait_since
-        if elapsed < SELECT_TIMEOUT:
+        if elapsed < scan_limit:
             scan = self._scan_more()
             if scan is not None:
                 return scan
-        if elapsed >= BOX_PROMPT_SECONDS:
+        if elapsed >= wait_limit:
             self.target_wait_since = None
             if point.kind == KEYCARD_DOOR:
                 # 房卡门不开，后面的点都在门里，不能跳过；改为左右试探找刷卡提示。
                 return self._start_card_probe('到点等 1 秒没有刷卡提示')
-            log.info(
-                '贝果第 %s 点（%s）原地等 %ss 无提示，跳到下一个点',
-                self.cursor + 1, KIND_LABELS.get(point.kind, point.kind), f'{BOX_PROMPT_SECONDS:.0f}',
-            )
-            self._enter_point(self.route_index, self.cursor + 1)
-            return self.round_success('跳过此点')
+            return self._skip_point(f'原地等 {wait_limit:g}s 无提示')
         return self.round_wait('原地等待交互提示', wait=0.2)
 
     def _prompt_stop(self, distance: float) -> OperationRoundResult | None:
@@ -2960,19 +3152,35 @@ class BagelRouteWalker(BagelOperation):
         Returns:
             跳过结果；未超时返回 None。
         """
+        point = self._current_point()
+        limit = (
+            OPTIONAL_SMALL_STEP_TIMEOUT
+            if self._is_optional_container(point)
+            else SMALL_STEP_TIMEOUT
+        )
         if self.small_step_since is None:
             self.small_step_since = self._route_time()
             return None
-        if self._route_time() - self.small_step_since < SMALL_STEP_TIMEOUT:
+        if self._route_time() - self.small_step_since < limit:
             return None
         self.small_step_since = None
         self._release_forward()
-        point = self._current_point()
         if point is not None and point.kind == KEYCARD_DOOR:
             return self._start_card_probe('碎步贴不上')
+        return self._skip_point(f'碎步 {limit:g}s 没贴上')
+
+    def _is_optional_container(self, point: BagelRoutePoint | None = None) -> bool:
+        """当前点（或指定点）是否为概率出现的容器。"""
+        target = self._current_point() if point is None else point
+        return target is not None and target.kind in OPTIONAL_CONTAINER_KINDS
+
+    def _skip_point(self, reason: str) -> OperationRoundResult:
+        """跳过当前点并推进游标到下一个点，供移动节点转回点调度。"""
+        self._release_forward()
+        self.input_worker.submit_turn(None)
         log.info(
-            '贝果第 %s 点（%s）碎步 %ss 没贴上，跳到下一个点',
-            self.cursor + 1, self._current_kind_name(), f'{SMALL_STEP_TIMEOUT:.0f}',
+            '贝果第 %s 点（%s）%s，跳到下一个点',
+            self.cursor + 1, self._current_kind_name(), reason,
         )
         self._enter_point(self.route_index, self.cursor + 1)
         return self.round_success('跳过此点')
@@ -3099,7 +3307,12 @@ class BagelRouteWalker(BagelOperation):
         barrier = self._fail_if_energy_barrier()
         if barrier is not None:
             return barrier
-        if self.stuck_steps >= STUCK_STEP_LIMIT:
+        step_limit = (
+            OPTIONAL_STUCK_STEP_LIMIT
+            if self._is_optional_container()
+            else STUCK_STEP_LIMIT
+        )
+        if self.stuck_steps >= step_limit:
             return self._blocked('持续前进但位置未变化，侧移多次仍无法脱离')
         direction = self._path_side(position, point, angle)
         on_line = direction is None and self._previous_point() is not None
@@ -3123,10 +3336,15 @@ class BagelRouteWalker(BagelOperation):
         不单独判的话，顶着扶手原地踏步要等单点超时才停。
         """
         now = self._route_time()
+        limit = (
+            OPTIONAL_SLOW_STUCK_SECONDS
+            if self._is_optional_container()
+            else SLOW_STUCK_SECONDS
+        )
         if self.slow_stuck_since is not None:
             origin, started = self.slow_stuck_since
             if hypot(position[0] - origin[0], position[1] - origin[1]) < STUCK_DISTANCE:
-                if now - started < SLOW_STUCK_SECONDS:
+                if now - started < limit:
                     return None
                 door = self._open_blocking_door()
                 if door is not None:
@@ -3192,9 +3410,18 @@ class BagelRouteWalker(BagelOperation):
         self._release_forward()
         point = self._current_point()
         origin = self._previous_point()
+        optional = self._is_optional_container(point)
+        retreat_limit = RETREAT_LIMIT
+        if optional and point is not None:
+            near_target = (
+                self.last_position is not None
+                and hypot(point.x - self.last_position[0], point.y - self.last_position[1])
+                <= NEAR_STEP_TURN_RADIUS
+            )
+            retreat_limit = 0 if near_target else OPTIONAL_RETREAT_LIMIT
         if (
             self.retreat_point is None and origin is not None and origin.kind != ELEVATOR
-            and self.retreats < RETREAT_LIMIT
+            and self.retreats < retreat_limit
         ):
             self.retreats += 1
             self.retreat_point = origin
@@ -3204,13 +3431,15 @@ class BagelRouteWalker(BagelOperation):
             log.warning(
                 '贝果第 %s 点（%s）%s，位置 %s，退回上一个点 (%.0f,%.0f) 重走（第 %s/%s 次）',
                 self.cursor + 1, point.kind if point is not None else '无', reason,
-                self.last_position, origin.x, origin.y, self.retreats, RETREAT_LIMIT,
+                self.last_position, origin.x, origin.y, self.retreats, retreat_limit,
             )
             return self.round_wait('受阻，退回上一个点', wait=0.1)
         if self.retreat_point is not None:
             reason = f'退回上一个点途中{reason}'
         elif self.retreats:
             reason = f'{reason}（已退回重走 {self.retreats} 次）'
+        if optional:
+            return self._skip_point(reason)
         return self.round_recoverable_fail(reason)
 
     def _retreat(self, position: tuple[float, float]) -> OperationRoundResult:
@@ -3281,8 +3510,15 @@ class BagelRouteWalker(BagelOperation):
         if self.point_started_at is None:
             self.point_started_at = self._route_time()
             return None
-        limit = POINT_TIMEOUT.get(point.kind, POINT_TIMEOUT['default'])
+        optional = self._is_optional_container(point)
+        limit = (
+            OPTIONAL_POINT_TIMEOUT
+            if optional
+            else POINT_TIMEOUT.get(point.kind, POINT_TIMEOUT['default'])
+        )
         if self._route_time() - self.point_started_at >= limit:
+            if optional:
+                return self._skip_point(f'超时 {limit:g}s')
             self._release_forward()
             return self.round_recoverable_fail(
                 f'第 {self.cursor + 1} 点（{KIND_LABELS.get(point.kind, point.kind)}）超时 {limit:.0f}s',
@@ -3323,8 +3559,12 @@ class BagelRouteWalker(BagelOperation):
 
     def _fail_if_action_limit(self) -> OperationRoundResult | None:
         """单点输入次数上限。"""
-        if self.steps < ACTION_LIMIT:
+        optional = self._is_optional_container()
+        limit = OPTIONAL_ACTION_LIMIT if optional else ACTION_LIMIT
+        if self.steps < limit:
             return None
+        if optional:
+            return self._skip_point(f'单点输入达到上限 {limit} 次')
         self._release_forward()
         return self.round_recoverable_fail('单点输入达到上限')
 
@@ -3367,6 +3607,7 @@ class BagelRouteWalker(BagelOperation):
         self.prompt_lost_since = None
         self.prompt_lost_count = 0
         self.card_hold_started = None
+        self.card_hold_title = ''
         self.card_retried = False
         self.card_held = False
         self.card_pressed = False
@@ -3498,6 +3739,7 @@ class BagelRouteWalker(BagelOperation):
         self.card_hold_lost_since = None
         if self.card_hold_started is not None:
             self.card_hold_started = None
+            self.card_hold_title = ''
             self.card_held = False
         self.mechanical_hold_until = None
         self.mechanical_lost_since = None

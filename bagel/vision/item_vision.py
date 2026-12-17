@@ -26,13 +26,20 @@ ITEM_TYPE_MATERIAL: str = '材料'
 ITEM_TYPE_TACTIC: str = '战术道具'
 # 特殊奖励专指使用切面钻石角标的菲林、零号业绩，不代表全部撤离奖励。
 ITEM_TYPE_SPECIAL_REWARD: str = '特殊奖励'
+# 迷宫存盘仅有 S（常规，局内拾取）和 Z（高速，局外由 3 个 S 合成，三合一）两种；
+# 局内拾取仅认 S 级，非 S 品质回退为「其他」不提权；游戏内明确不允许叠放，不纳入 STACKABLE_TYPES。
+ITEM_TYPE_MAZE_DISK: str = '迷宫存盘'
+MAZE_DISK_PICKUP_QUALITIES: frozenset[str] = frozenset({'S'})
+"""局内拾取认定的迷宫存盘品质：仅 S 级常规迷宫存盘（Z 级由局外 3 个 S 合成）。"""
 QUALITY_UNKNOWN: str = '?'
 STACKABLE_TYPES: frozenset[str] = frozenset({ITEM_TYPE_MATERIAL, ITEM_TYPE_TACTIC})
-"""允许叠放的类型；其他类型游戏是否允许叠放尚未确认，一律不叠。"""
+"""允许叠放的类型；迷宫存盘明确不允许叠放，其余类型游戏是否允许叠放尚未确认，一律不叠。"""
 
 # 同组、同品质时的类型顺序；两种蓝图开关状态共用。
+# 开启蓝图优先时蓝图独立最高组；同品质普通物品中 特殊奖励 > 迷宫存盘 > 贵重物品。
 TYPE_RANK: dict[str, int] = {
-    ITEM_TYPE_SPECIAL_REWARD: 7,
+    ITEM_TYPE_SPECIAL_REWARD: 8,
+    ITEM_TYPE_MAZE_DISK: 7,
     '贵重物品': 6,
     ITEM_TYPE_BLUEPRINT: 5,
     '门禁卡': 4,
@@ -77,6 +84,7 @@ _BADGE_FILES: tuple[tuple[str, str], ...] = (
     ('装备', 'backpack'),
     ('贵重物品', 'valuable'),
     (ITEM_TYPE_SPECIAL_REWARD, 'valuable_reward'),
+    (ITEM_TYPE_MAZE_DISK, 'maze_disk'),
     ('门禁卡', 'keycard'),
     # 历史文件 other 也是白色箱子材料角标，不能因匹配到不同实拍而改变优先级。
     ('材料', 'other'),
@@ -100,7 +108,9 @@ class BagelSlotMark:
 
     @property
     def type_rank(self) -> int:
-        """类型排序值；未识别按其他。"""
+        """类型排序值；未识别按其他。迷宫存盘仅 S/Z 两种且仅 S 局内拾取（Z 为局外三合一），非 S 回退其他不提权。"""
+        if self.item_type == ITEM_TYPE_MAZE_DISK and self.quality not in MAZE_DISK_PICKUP_QUALITIES:
+            return TYPE_RANK[ITEM_TYPE_OTHER]
         return TYPE_RANK.get(self.item_type, 0)
 
     def priority(self, blueprint_priority: bool = True) -> tuple[int, int, int]:
@@ -188,13 +198,27 @@ def identify_quality(screen: MatLike, center: Point) -> str:
     return QUALITY_UNKNOWN
 
 
-def identify_type(screen: MatLike, center: Point) -> str:
+def identify_type(screen: MatLike, center: Point, quality: str | None = None) -> str:
     """在格心左上搜索角标模板；低于阈值视为其他。
+
+    命中迷宫存盘角标时仅对 S 级常规迷宫存盘返回「迷宫存盘」；迷宫存盘仅有 S/Z 两种，
+    Z 级高速迷宫存盘为局外由 3 个 S 合成（三合一）、局内不掉落，非 S 品质按「其他」回退。
 
     Args:
         screen: 整屏 RGB。
         center: 格子中心。
+        quality: 已识别的品质；为 None 且命中迷宫存盘角标时自动读取底色品质。
     """
+    item_type = identify_badge(screen, center)
+    if item_type == ITEM_TYPE_MAZE_DISK:
+        actual_quality = identify_quality(screen, center) if quality is None else quality
+        if actual_quality not in MAZE_DISK_PICKUP_QUALITIES:
+            return ITEM_TYPE_OTHER
+    return item_type
+
+
+def identify_badge(screen: MatLike, center: Point) -> str:
+    """根据 RGB 截图的格子角标返回类型，未命中返回其他。结算不套用局内拾取的品质限制。"""
     crop = _badge_search_crop(screen, center)
     if crop is None:
         return ITEM_TYPE_OTHER
@@ -231,12 +255,13 @@ def inspect_occupied(
                 continue
         elif not slot_occupied(screen, center):
             continue
+        quality = identify_quality(screen, center)
         marks.append(
             BagelSlotMark(
                 index=index,
                 center=center,
-                quality=identify_quality(screen, center),
-                item_type=identify_type(screen, center),
+                quality=quality,
+                item_type=identify_type(screen, center, quality=quality),
             ),
         )
     return marks

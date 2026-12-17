@@ -74,6 +74,7 @@
   .group-head.active { background: #dceafd; }
   .group-head .count { margin-left: auto; color: #6f839b; font-size: 12px; }
   .group-head .problem { color: #b83838; font-size: 12px; }
+  .group-head .rally-tag { font-size: 11px; color: #365f91; background: #e8f0fb; padding: 1px 5px; border-radius: 3px; }
   .spawnNumber { width: 20px; height: 20px; display: grid; place-items: center; border: 1px solid #afc0d4; border-radius: 4px; font-size: 11px; color: #59718e; background: #fff; flex: none; }
   .coord-hint { font-size: 12px; color: #6b7684; font-variant-numeric: tabular-nums; }
   .group-route { display: flex; align-items: center; gap: 7px; padding: 8px 14px 8px 42px; border-bottom: 1px solid #e5ecf4; cursor: pointer; background: #fff; }
@@ -195,13 +196,16 @@
 // 电子=橙、机械=紫、普通箱=绿，是用户指定的语义色，不要随意换。
 // 其余四类按色相环尽量拉开：途径点深蓝、门青蓝、电梯玫红、房卡门黄绿，
 // 任意两类的色相至少差 41 度，肉眼可辨。
-// 普通箱子、机械保险箱的具体容器类别沿用所属类型的颜色：执行上没有区别，只用来标注。
+// 普通箱子、电子保险箱、机械保险箱的具体容器类别沿用所属类型的颜色。
+const ELECTRONIC_COLOR = '#d97400';
 const BOX_COLOR = '#1f8a4c';
 const MECHANICAL_COLOR = '#8b3fc4';
 const KIND_COLORS = {
   beacon: '#2233b4',
-  electronic_safe: '#d97400',
+  electronic_safe: ELECTRONIC_COLOR,
+  electronic_safe_optional: ELECTRONIC_COLOR,
   mechanical_safe: MECHANICAL_COLOR,
+  mechanical_safe_optional: MECHANICAL_COLOR,
   data_chassis: MECHANICAL_COLOR,
   box: BOX_COLOR,
   cardboard_box: BOX_COLOR,
@@ -223,7 +227,9 @@ const KIND_COLORS = {
 const KIND_LABELS = {
   beacon: '途径点',
   electronic_safe: '电子保险箱',
+  electronic_safe_optional: '电子保险箱（概率出现）',
   mechanical_safe: '机械保险箱',
+  mechanical_safe_optional: '机械保险箱（概率出现）',
   data_chassis: '数据机箱',
   box: '普通箱子',
   cardboard_box: '纸箱',
@@ -242,10 +248,11 @@ const KIND_LABELS = {
   elevator: '电梯',
   keycard_door: '房卡门'
 };
-// 路线内容的类型下拉按组排列；具体容器类别归在「普通箱子」或「机械保险箱」下面。
+// 路线内容的类型下拉按组排列；具体容器类别归在所属容器分组下面。
 const KIND_GROUPS = [
-  { label: '', kinds: ['beacon', 'electronic_safe'] },
-  { label: '机械保险箱', kinds: ['mechanical_safe', 'data_chassis'] },
+  { label: '', kinds: ['beacon'] },
+  { label: '电子保险箱', kinds: ['electronic_safe', 'electronic_safe_optional'] },
+  { label: '机械保险箱', kinds: ['mechanical_safe', 'mechanical_safe_optional', 'data_chassis'] },
   { label: '普通箱子', kinds: ['box', 'cardboard_box', 'crate', 'trash_can', 'medical_station', 'suitcase', 'handbag', 'cabinet',
     'briefcase', 'weapon_box', 'toolbox', 'file_cabinet', 'locker'] },
   { label: '', kinds: ['door', 'elevator', 'keycard_door'] }
@@ -1167,6 +1174,7 @@ function renderRouteList() {
     const owned = routesForSpawn(s.spawn_id);
     head.innerHTML = '<span class="spawnNumber' + (s.isRoom ? ' room' : '') + '">' + (s.isRoom ? '卡' : i + 1) + '</span>'
       + '<strong>' + escapeHtml(s.name) + '</strong>'
+      + (s.rally_only ? '<span class="rally-tag" title="仅拉力调查模式出现">拉力</span>' : '')
       + '<span class="coord-hint">(' + s.x + ', ' + s.y + ')</span>'
       + (s.problem ? '<span class="problem" title="' + escapeHtml(s.problem) + '">选择无效</span>' : '')
       + '<span class="count">' + owned.length + (s.isRoom ? ' 条房间段 ' : ' 条路线 ') + (expanded ? '▾' : '▸') + '</span>';

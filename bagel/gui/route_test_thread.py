@@ -19,9 +19,9 @@ from one_dragon.base.operation.application.application_run_context import (
     ApplicationRunContextStateEventEnum,
 )
 from one_dragon.utils.log_utils import log
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, Signal, SignalInstance
 
-from ..operation.operation import register_release_at_exit
+from ..operation.operation import foreground_input_mode, register_release_at_exit
 from ..route.route_model import BagelRouteRef
 from ..route.route_recorder import GAME_FOREGROUND_TIMEOUT, wait_foreground
 from ..route.route_walker import BagelRouteWalker
@@ -202,7 +202,8 @@ class BagelRouteTestThread(QThread):
         )
         reporter.start()
         try:
-            return walker.execute()
+            with foreground_input_mode(self.ctx):
+                return walker.execute()
         finally:
             reporter.request_stop()
             reporter.wait()
@@ -245,7 +246,7 @@ class _StateReporter(QThread):
     """按固定间隔把执行器状态整理成悬浮窗要的字段。"""
 
     def __init__(
-        self, walker: BagelRouteWalker, signal, layer_images: dict[str, Path],
+        self, walker: BagelRouteWalker, signal: SignalInstance, layer_images: dict[str, Path],
         stop: Event,
     ) -> None:
         """
@@ -257,7 +258,7 @@ class _StateReporter(QThread):
         """
         super().__init__()
         self.walker: BagelRouteWalker = walker
-        self.signal = signal
+        self.signal: SignalInstance = signal
         self.layer_images: dict[str, Path] = layer_images
         self.stop_event: Event = stop
         self._stop: Event = Event()

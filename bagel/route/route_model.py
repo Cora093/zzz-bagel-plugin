@@ -76,28 +76,51 @@ BOX_CATEGORIES: dict[str, str] = {
 相同。唯一的例外是低出货跳过：打开开关时，公文包按 `LOW_YIELD_SKIP_MAX` 判断。
 """
 
+ELECTRONIC_SAFE_CATEGORIES: dict[str, str] = {
+    'electronic_safe_optional': '电子保险箱（概率出现）',
+}
+"""电子保险箱的具体容器类别。
+
+与电子保险箱使用相同的提示识别与光圈解锁流程；概率出现的点在未刷出时
+减少位置重试并直接跳过，避免在空位反复尝试导致卡死。
+"""
+
 SAFE_CATEGORIES: dict[str, str] = {
+    'mechanical_safe_optional': '机械保险箱（概率出现）',
     'data_chassis': '数据机箱',
 }
 """机械保险箱的具体容器类别，在路线内容里标注这里是什么容器。
 
 这些容器和机械保险箱一样长按 F 打开，执行时走法相同。打开低出货跳过
-开关时，数据机箱按 `LOW_YIELD_SKIP_MAX` 登记的上限判断，与机械保险箱相同。
+开关时，按 `LOW_YIELD_SKIP_MAX` 登记的上限判断，与机械保险箱相同。
 """
 
+OPTIONAL_CONTAINER_KINDS: frozenset[str] = frozenset(
+    {'electronic_safe_optional', 'mechanical_safe_optional'},
+)
+"""概率出现的容器点类型：本局可能未刷新，靠近时减少位置重试并在未出现时跳过。"""
+
 CONTAINER_KINDS: frozenset[str] = frozenset(
-    {'electronic_safe', 'mechanical_safe', 'box', *BOX_CATEGORIES, *SAFE_CATEGORIES},
+    {
+        'electronic_safe',
+        'mechanical_safe',
+        'box',
+        *ELECTRONIC_SAFE_CATEGORIES,
+        *BOX_CATEGORIES,
+        *SAFE_CATEGORIES,
+    },
 )
 """会打开搜查面板的容器类点类型。"""
 
 KIND_LABELS: dict[str, str] = dict(POINT_KINDS.values())
+KIND_LABELS.update(ELECTRONIC_SAFE_CATEGORIES)
 KIND_LABELS.update(BOX_CATEGORIES)
 KIND_LABELS.update(SAFE_CATEGORIES)
-"""类型标识到中文名，供界面与网页显示；普通箱子和机械保险箱的具体类别也在这里。"""
+"""类型标识到中文名，供界面与网页显示；具体容器类别也在这里。"""
 
 
 def interaction_kind(kind: str) -> str:
-    """路线点类型对应的交互类型：具体容器类别归到所属的普通箱子或机械保险箱。
+    """路线点类型对应的交互类型：具体容器类别归到所属的电子保险箱、机械保险箱或普通箱子。
 
     Args:
         kind: 路线点类型标识。
@@ -105,6 +128,8 @@ def interaction_kind(kind: str) -> str:
     Returns:
         执行时按哪种容器交互；不是具体类别时原样返回。
     """
+    if kind in ELECTRONIC_SAFE_CATEGORIES:
+        return 'electronic_safe'
     if kind in BOX_CATEGORIES:
         return 'box'
     if kind in SAFE_CATEGORIES:
@@ -115,6 +140,7 @@ def interaction_kind(kind: str) -> str:
 KIND_COLORS: dict[str, str] = {
     BEACON: '#2233b4',
     'electronic_safe': '#d97400',
+    **dict.fromkeys(ELECTRONIC_SAFE_CATEGORIES, '#d97400'),
     'mechanical_safe': '#8b3fc4',
     **dict.fromkeys(SAFE_CATEGORIES, '#8b3fc4'),
     'box': '#1f8a4c',
@@ -255,6 +281,8 @@ class BagelSpawnPoint:
     """首次安装时默认开启的默认路线标识；None 表示首次安装时不开启任何路线。"""
     difficulties: tuple[str, ...] = ()
     """会出现该出生点的难度；空表示各难度都会出现。"""
+    rally_only: bool = False
+    """是否只在拉力调查模式出现；普通模式不参与出生点识别与统计。"""
 
     @property
     def map_id(self) -> str:
@@ -265,8 +293,10 @@ class BagelSpawnPoint:
         """与某个全局坐标的距离。"""
         return hypot(self.x - x, self.y - y)
 
-    def appears_in(self, difficulty: str | None) -> bool:
+    def appears_in(self, difficulty: str | None, *, rally: bool = False) -> bool:
         """该难度下是否会出现这个出生点；难度未知时一律算出现。"""
+        if self.rally_only and not rally:
+            return False
         return difficulty is None or not self.difficulties or difficulty in self.difficulties
 
     def to_json(self) -> dict[str, Any]:
@@ -279,6 +309,7 @@ class BagelSpawnPoint:
             'x': round(self.x),
             'y': round(self.y),
             'radius': self.radius,
+            'rally_only': self.rally_only,
         }
 
 

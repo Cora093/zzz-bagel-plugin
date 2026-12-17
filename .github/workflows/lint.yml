@@ -1,6 +1,6 @@
 name: Lint
 
-# PR 和推 main 时跑 ruff。pytest 依赖主仓与 Windows 专属依赖，不在 CI 跑，发版前本机跑。
+# PR 和推 main 时跑 ruff 与仓库规则检查。pytest 依赖主仓与 Windows 专属依赖，不在 CI 跑，发版前本机跑。
 on:
   pull_request:
     branches:
@@ -32,3 +32,7 @@ jobs:
       # 版本与主仓 uv.lock 一致；规则读仓库根 ruff.toml
       - name: Ruff
         run: uvx ruff@0.16.2 check .
+
+      # plugin-tools 与 ruff 管不到的仓库约定（相对导入、DEFAULT_GROUP、CHANGELOG、文档链接），只用标准库
+      - name: Repo rules
+        run: python tests/tools/check_repo_rules.py

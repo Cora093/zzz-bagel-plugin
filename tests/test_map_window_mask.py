@@ -9,6 +9,7 @@ import numpy as np
 import yaml
 from PIL import Image
 
+from bagel.route.route_walker import ELEVATOR_EXIT_RELOCATE_RADIUS
 from bagel.vision.map_locator import (
     ACCEPT_SCORE,
     CENTER_SOLID_MARGIN,
@@ -37,11 +38,12 @@ def _spawns_data() -> list[dict]:
 
 
 def _spawn_anchors(prefix: str, difficulty: str | None = None) -> list[tuple[str, tuple[int, int], int]]:
-    """按出生点清单生成限定搜索的锚点：所选地图、该难度会出现的出生点，半径取各点的识别半径。"""
+    """按出生点清单生成限定搜索的锚点：所选地图、该难度会出现的普通出生点，半径取各点的识别半径。"""
     return [
         (item['layer'], (item['x'], item['y']), item['radius'])
         for item in _spawns_data()
         if item['layer'].startswith(prefix)
+        and not item.get('rally_only', False)
         and (difficulty is None or difficulty in (item.get('difficulties') or [difficulty]))
     ]
 
@@ -94,12 +96,30 @@ def test_blackwater_bright_background_keeps_tracking() -> None:
         assert np.linalg.norm(np.subtract(hit[1], center)) <= 3, (name, hit)
 
 
+def test_blackwater_elevator_exit_relocates_from_wrong_layer() -> None:
+    """D23 出梯后追踪锁在 Layer01_2 时仍能过追踪门槛；在下一点所在层附近限定搜索才能换回 Layer01_3。"""
+    with Image.open(ROOT / 'docs/materials/minimap_locate/blackwater_d23_exit_wrong_layer.webp') as image:
+        minimap = np.asarray(image.convert('RGB'))
+    locator = MultiMapLocator(list(_locators('黑水基地')))
+    wrong = locator.locate_at(minimap, [('黑水基地/Layer01_2', (365, 364), NEAR_RADIUS)])
+    assert wrong is not None and wrong[0].name == '黑水基地/Layer01_2'
+    tracked = locator.locate(minimap)
+    assert tracked is not None and tracked[0].name == '黑水基地/Layer01_2'
+
+    hit = locator.locate_at(minimap, [('黑水基地/Layer01_3', (334, 244), ELEVATOR_EXIT_RELOCATE_RADIUS)])
+    assert hit is not None and hit[0].name == '黑水基地/Layer01_3'
+    assert np.linalg.norm(np.subtract(hit[2], (332, 229))) <= 3, hit
+    tracked = locator.locate(minimap)
+    assert tracked is not None and tracked[0].name == '黑水基地/Layer01_3'
+
+
 def test_spawn_baseline_anchored_search() -> None:
     """三张地图全部登记出生点在锚定搜索下认回自己；异常图全层不误锁；跨地图锚点拒绝误配。"""
     directory = ROOT / 'docs/materials/spawn_points/baseline'
     spawns = {item['id']: item for item in _spawns_data()}
+    regular_spawns = {sid for sid, item in spawns.items() if not item.get('rally_only', False)}
     index = json.loads((directory / 'index.json').read_text(encoding='utf-8'))
-    assert {record['spawn_id'] for record in index} == set(spawns)
+    assert {record['spawn_id'] for record in index} == regular_spawns
     assert len(_spawn_anchors('黑水基地/')) == 5 and len(_spawn_anchors('黑水基地/', '困难')) == 3
 
     for record in index:

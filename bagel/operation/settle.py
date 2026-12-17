@@ -1,18 +1,28 @@
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING
 
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.utils.log_utils import log
 
-from ..defs import DEFAULT_CLEAN_FILTER_GROUPS
+from ..defs import (
+    DEFAULT_CLEAN_FILTER_GROUPS,
+    DEFAULT_SELL_ITEMS,
+    DEFAULT_SELL_MODE,
+    SELL_MODE_WAREHOUSE,
+    SELL_MODES,
+)
 from ..vision import screen
+from ..vision.sale_preview import plan_safe_sale, reward_occupied_indices
 from ..vision.slots import safe_occupied_indices
 from .clean import BagelCleanWarehouse
 from .deposit import BagelDeposit
 from .operation import BagelOperation
+from .sell_safe import BagelSellSafeItems
 from .store_carried import BagelStoreCarried
+from .wait_warehouse import BagelWaitWarehouse
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
@@ -22,42 +32,74 @@ if TYPE_CHECKING:
 
 
 class BagelSettleWarehouse(BagelOperation):
-    """有物入仓后按开关清理；安全箱原本 0 件时跳过出售，所有结算都核对安全箱和容量。"""
+    """结算仓库：支持「仅卖本局（默认）」与「批量出售（旧版）」两种出售模式。
+
+    - ``safe``（默认）：入仓前逐格出售本局安全箱与撤离奖励中的命中物品，仓库旧库存与启动携带物绝不出售。
+    - ``warehouse``（旧版）：先入仓，再按出售间隔或满仓残留执行仓库批量清理（含旧库存），有残留时重试入仓一次。
+    """
 
     STATUS_DONE: str = BagelDeposit.STATUS_DONE
 
     def __init__(
-        self, ctx: ZContext, auto_clean: bool,
-        *, sell_due: bool = True, starting: bool = False,
+        self,
+        ctx: ZContext,
+        auto_clean: bool,
+        *,
+        sell_mode: str = DEFAULT_SELL_MODE,
+        starting: bool = False,
+        starting_settlement: bool = False,
+        sell_items: Mapping[str, Collection[str]] | None = None,
+        sell_due: bool = True,
         filter_groups: tuple[tuple[str, ...], ...] | None = None,
     ) -> None:
-        """应用决定本次是否到期；满仓或残留允许提前出售。未指定范围时使用两步默认方案。"""
+        """
+        Args:
+            ctx: 运行上下文。
+            auto_clean: 是否开启自动出售；``safe`` 模式下启动转存（``starting=True``）始终只入仓不出售。
+            sell_mode: ``safe`` 仅卖本局新物品（默认），``warehouse`` 旧版批量出售。
+            starting: True 表示首次启动转存遗留携带物（走 ``BagelStoreCarried``）。
+            starting_settlement: 启动入口已确认是结算仓库，后续不能因漏识别跳过奖励核验。
+            sell_items: ``safe`` 模式下允许出售的 ``{物品类型: 品质集合}``；None 使用 ``DEFAULT_SELL_ITEMS``。
+            sell_due: ``warehouse`` 模式下是否已到出售间隔或正常结束补卖；满仓残留允许提前出售。
+            filter_groups: ``warehouse`` 模式下每步快速选择筛选区域；None 使用 ``DEFAULT_CLEAN_FILTER_GROUPS``。
+        """
         super().__init__(ctx, op_name='贝果-结算仓库', timeout_seconds=180)
+        if sell_mode not in SELL_MODES:
+            raise ValueError(f'sell_mode 只能是 {" 或 ".join(SELL_MODES)}')
+        self.sell_mode: str = sell_mode
         self.starting: bool = starting
-        self.auto_clean: bool = auto_clean
+        self.starting_settlement = starting_settlement
+        self.auto_clean: bool = auto_clean if sell_mode == SELL_MODE_WAREHOUSE else (auto_clean and not starting)
+        self.sell_items: dict[str, tuple[str, ...]] = (
+            {name: tuple(qualities) for name, qualities in sell_items.items() if qualities}
+            if sell_items is not None
+            else dict(DEFAULT_SELL_ITEMS)
+        )
         self.filter_groups: tuple[tuple[str, ...], ...] = (
             filter_groups if filter_groups is not None else DEFAULT_CLEAN_FILTER_GROUPS
         )
         self.sell_due: bool = sell_due
         self.deposit_status: str = BagelDeposit.STATUS_EMPTY
         self.sale_completed: bool = False
+        self.sale_confirmed: bool = False  # 至少有一笔已核验成交，后续入仓失败也要统计。
         self.retry_deposit: bool = False
         self.sale_coins: int | None = None
-        """本次各步出售获得的齿轮硬币合计；任一步读不到即为 None，只用于统计日志。"""
+        """本局出售获得的齿轮硬币；未出售或读不到即为 None，只用于统计日志。"""
         self.pre_deposit_screenshot: MatLike | None = None
-        """首次入仓点放入仓库前的结算仓库整屏截图，只用于每局通知；启动转存不记。"""
+        """结算仓库刚就绪、出售和入仓前的整屏截图，只用于每局通知；启动转存不记。"""
 
     def handle_init(self) -> None:
         """同一操作再次运行也不能沿用上次出售结果。"""
         super().handle_init()
         self.deposit_status = BagelDeposit.STATUS_EMPTY
         self.sale_completed = False
+        self.sale_confirmed = False
         self.retry_deposit = False
         self.sale_coins = None
         self.pre_deposit_screenshot = None
 
     def _deposit(self, retry: bool = False) -> OperationResult:
-        """启动核对全部携带物，正常结算核对安全箱；共用出售和重试次数限制。"""
+        """启动转存核对全部携带物，正式结算核对安全箱剩余物品。"""
         if self.starting:
             result = BagelStoreCarried(self.ctx, return_on_remaining=True, click_when_empty=retry).execute()
             if result.success and result.status != BagelDeposit.STATUS_FULL:
@@ -74,28 +116,90 @@ class BagelSettleWarehouse(BagelOperation):
         names = ('放入仓库', '批量出售' if self.starting else '返回研究站')
         return all(self.round_by_find_area(self.last_screenshot, '贝果-仓库', name).is_success for name in names)
 
-    @operation_node(name='首次入仓', is_start_node=True, screenshot_before_round=False)
-    def deposit_first(self) -> OperationRoundResult:
-        """先尝试一次入仓；明确的残留交给出售后一次重试。"""
+    def _close_settle_notice(self) -> OperationRoundResult | None:
+        """进入结算仓库时若出现迟到的结算提示，先复用仓库等待关闭提示。"""
+        if self._settle_notice() is None:
+            return None
+        operation = BagelWaitWarehouse(self.ctx)
+        result = operation.execute()
+        self.last_screenshot = operation.last_screenshot
+        self.last_screenshot_time = operation.last_screenshot_time
+        if not result.success:
+            return self.round_by_op_result(result)
+        return self.round_wait('结算提示已关闭，重新核对仓库', wait=0.5)
+
+    @operation_node(name='出售本局物品', is_start_node=True, timeout_seconds=110)
+    def sell_new_items(self) -> OperationRoundResult:
+        """仅卖本局模式下，在入仓前先逐格出售两栏命中范围的本局物品。"""
+        if self.sell_mode == SELL_MODE_WAREHOUSE or self.starting:
+            return self.round_success('跳过出售')
+        notice = self._close_settle_notice()
+        if notice is not None:
+            return notice
+        if not self._warehouse_ready():
+            return self.round_wait('等待结算仓库画面', wait=0.5)
+        if self.pre_deposit_screenshot is None:
+            self.pre_deposit_screenshot = self.last_screenshot
+        if not self.auto_clean:
+            return self.round_success('跳过出售')
+        if not self.sell_items:
+            log.info('贝果结算：当前模式没有可出售的物品范围，跳过出售，全部入仓')
+            return self.round_success('跳过出售')
+        plan = plan_safe_sale(self.ctx, self.last_screenshot, self.sell_items)
+        if plan is None:
+            return self.round_retry('出售前无法核对本局物品，等待仓库刷新', wait=0.5)
+        occupied, planned = plan
+        if not planned:
+            log.info('贝果结算：本局没有符合出售范围的物品，跳过出售')
+            return self.round_success('跳过出售')
+        summary = '、'.join(f'{slot.label} {slot.quality}{slot.item_type}' for slot in planned)
+        log.info('贝果结算：本局待售 %s/%s 格（%s），仓库旧库存不参与出售',
+                 len(planned), len(occupied), summary)
+        result = BagelSellSafeItems(self.ctx, planned, occupied).execute()
+        if not result.success:
+            return self.round_by_op_result(result)
+        if result.status != BagelSellSafeItems.STATUS_DONE:
+            return self.round_fail(f'本局出售未完成确认（{result.status}），停止并保留现场')
+        self.sale_completed = True
+        self.sale_confirmed = True
+        self.sale_coins = result.data.get('sale_coins') if isinstance(result.data, dict) else None
+        return self.round_success('已出售本局物品')
+
+    @node_from(from_name='出售本局物品')
+    @operation_node(name='剩余物品入仓', screenshot_before_round=False)
+    def deposit_remaining(self) -> OperationRoundResult:
+        """将未出售的本局物品（或启动携带物）入仓。
+
+        ``safe`` 模式下仓满直接停止，绝不卖旧库存；``warehouse`` 模式开启自动出售时标记清理后重试入仓。
+        """
         result = self._deposit()
         if not result.success:
             return self.round_by_op_result(result)
         if result.status == BagelDeposit.STATUS_FULL:
-            if not self.auto_clean:
-                return self.round_fail('安全箱里仍有物品且自动出售关闭，停止并保留现场')
-            self.retry_deposit = True
-        self.deposit_status = result.status
+            if self.sell_mode == SELL_MODE_WAREHOUSE:
+                if not self.auto_clean:
+                    return self.round_fail('安全箱里仍有物品且自动出售关闭，停止并保留现场')
+                self.retry_deposit = True
+                self.deposit_status = result.status
+                return self.round_success('已入仓')
+            if self.starting:
+                return self.round_fail('仓库已满，启动携带物无法全部入仓，停止并保留现场')
+            return self.round_fail('仓库已满，本局保留物品无法入仓，停止并保留现场')
+        self.deposit_status = BagelDeposit.STATUS_DONE if self.sale_completed else result.status
         return self.round_success('已入仓')
 
-    @node_from(from_name='首次入仓', status='已入仓')
-    @operation_node(name='入仓后清理', timeout_seconds=100)
+    @node_from(from_name='剩余物品入仓', status='已入仓')
+    @operation_node(name='入仓后清理', timeout_seconds=100, screenshot_before_round=False)
     def clean_after_deposit(self) -> OperationRoundResult:
-        """安全箱原本 0 件或清理关闭时只跳过出售，继续执行末尾核验。"""
+        """批量出售模式下，安全箱原本为空或未到出售时机时跳过，其余按步骤出售。"""
+        if self.sell_mode != SELL_MODE_WAREHOUSE:
+            return self.round_success(self.deposit_status)
         if self.deposit_status == BagelDeposit.STATUS_EMPTY:
             log.info('贝果结算：安全箱原本 0 件，跳过出售，继续核对安全箱和仓库容量')
             return self.round_success(self.deposit_status)
         if not self.auto_clean:
             return self.round_success(self.deposit_status)
+        self.screenshot()
         if not self._warehouse_ready():
             return self.round_retry('等待入仓后的仓库画面', wait=0.5)
         occupied = safe_occupied_indices(self.last_screenshot)
@@ -130,6 +234,7 @@ class BagelSettleWarehouse(BagelOperation):
                 return self.round_fail(f'第 {index} 步出售未完成确认（{result.status}），停止并保留现场')
             log.info('贝果出售第 %s 步完成：%s', index, result.status)
             if result.status == BagelCleanWarehouse.STATUS_DONE:
+                self.sale_confirmed = True
                 coins = result.data.get('sale_coins') if isinstance(result.data, dict) else None
                 self.sale_coins = None if coins is None or self.sale_coins is None else self.sale_coins + coins
         self.sale_completed = True
@@ -138,7 +243,7 @@ class BagelSettleWarehouse(BagelOperation):
     @node_from(from_name='入仓后清理')
     @operation_node(name='出售后重试入仓', screenshot_before_round=False)
     def deposit_after_sale(self) -> OperationRoundResult:
-        """只给有残留的结算一次再入仓机会，不能再次出售。"""
+        """批量出售模式有残留时给一次再入仓机会，不能再次出售；其他情况直接通过。"""
         if not self.retry_deposit:
             return self.round_success(self.deposit_status)
         log.info('贝果结算：首次入仓有残留，重试一次入仓')
@@ -153,7 +258,7 @@ class BagelSettleWarehouse(BagelOperation):
     @node_from(from_name='出售后重试入仓')
     @operation_node(name='核对结算后仓库', timeout_seconds=10)
     def verify_warehouse_capacity(self) -> OperationRoundResult:
-        """用新画面确认安全箱为空且容量可读；仓库已满不阻止返回和开新局。"""
+        """核对安全箱与仓库容量，仅卖本局还要为返回时自动转移的撤离奖励留出空位。"""
         if not self._warehouse_ready():
             return self.round_retry('等待结算后仓库画面', wait=0.5)
         occupied = safe_occupied_indices(self.last_screenshot)
@@ -165,9 +270,25 @@ class BagelSettleWarehouse(BagelOperation):
         pair = screen.parse_capacity_pair(header)
         if pair is None:
             return self.round_retry('结算后无法核对仓库容量，停止前再看一帧', wait=0.5)
-        full_capacity = pair if '全部' in header else None
+        full_capacity = screen.parse_warehouse_capacity(header)
+        reward_reserve = 0
+        if self.sell_mode != SELL_MODE_WAREHOUSE and (
+            not self.starting or self.starting_settlement or self._has('返回研究站', '贝果-仓库')
+        ):
+            rewards = reward_occupied_indices(self.ctx, self.last_screenshot)
+            if rewards is None or (rewards and full_capacity is None):
+                return self.round_retry('无法核对撤离奖励与仓库空位，等待仓库刷新', wait=0.5)
+            if rewards:
+                # 安全箱已空时不会再点入仓。返回时才自动转移，买卡也不能预支这几格。
+                if len(rewards) > pair[1] - pair[0]:
+                    return self.round_fail('仓库空位不足，撤离奖励无法全部转存，停止并保留现场')
+                reward_reserve = len(rewards)
+                full_capacity = (pair[0] + reward_reserve, pair[1])
+                log.info('贝果结算：已为撤离奖励预留 %s 格仓库空位', len(rewards))
         log.info('贝果结算核验：安全箱已空，仓库 %s/%s，允许结束结算', pair[0], pair[1])
         return self.round_success(self.deposit_status, data={
-            'sale_completed': self.sale_completed, 'sale_coins': self.sale_coins,
+            'sale_completed': self.sale_completed,
+            'sale_coins': self.sale_coins,
             'warehouse_capacity': full_capacity,
+            'reward_reserve': reward_reserve,
         })

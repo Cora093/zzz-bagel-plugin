@@ -39,6 +39,7 @@ def test_archived_highlight_and_uniqueness() -> None:
     """归档帧高亮中心定位准确；双高亮或单侧缺边时返回 None。"""
     for name, expected_y in (
         ('prompt_aligned', 595),
+        ('prompt_holding', 595),
         ('prompt_pickup_over_safe', 555),
         ('prompt_pickup_over_box', 515),
         ('prompt_searched', 675),

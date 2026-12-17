@@ -203,12 +203,6 @@ area_list:
   - 195
   text: 精确点按
   lcs_percent: 0.7
-- area_name: 交互F键
-  pc_rect:
-  - 1267
-  - 430
-  - 1323
-  - 750
 - area_name: 搜查携带货币
   pc_rect:
   - 629
