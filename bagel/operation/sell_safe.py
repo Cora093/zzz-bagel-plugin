@@ -34,7 +34,6 @@ class BagelSellSafeItems(BagelOperation):
     _CLICK_CONFIRM_SECONDS: float = 1.5
     _MAX_SLOT_RETRIES: int = 2
     _PREVIEW_CONTENT_FAIL_FRAMES: int = 2
-    _PREVIEW_MAX_FRAMES: int = 6  # 仅图标不符时最多再等 5 次，每次 0.4 秒，覆盖完整动画周期。
 
     def __init__(
         self,
@@ -74,7 +73,6 @@ class BagelSellSafeItems(BagelOperation):
         self._pending_retries: int = 0
         self._preview_frame: MatLike | None = None
         self._preview_mismatch_frames: int = 0
-        self._preview_content_mismatch_frames: int = 0
         self._waiting_since: float = 0.0
         self._last_frame: float = 0.0
         self._state: str = '未知画面'
@@ -97,7 +95,6 @@ class BagelSellSafeItems(BagelOperation):
         self._pending_retries = 0
         self._preview_frame = None
         self._preview_mismatch_frames = 0
-        self._preview_content_mismatch_frames = 0
         self._waiting_since = 0.0
         self._last_frame = 0.0
         self._state = '未知画面'
@@ -250,30 +247,22 @@ class BagelSellSafeItems(BagelOperation):
     @node_from(from_name='点击确认出售', status='确认出售')
     @operation_node(name='核对并确认出售弹窗', timeout_seconds=15)
     def confirm_sale_dialog(self) -> OperationRoundResult:
-        """仅在同一帧中所有物品都与本局待售清单一一匹配时确认。"""
+        """只在新的弹窗截图中核对各品质格数，避免同一帧重复计错。"""
+        if self.last_screenshot_time <= self._last_frame:
+            return self.round_wait('等待出售弹窗的新截图', wait=0.5)
+        self._last_frame = self.last_screenshot_time
         if not self._has_area('出售确认标题'):
             return self.round_wait('等待出售确认弹窗', wait=0.5)
         self._preview_frame = self.last_screenshot.copy()
         verify = verify_sale_preview(self.last_screenshot, self.planned)
         if not verify.ok:
             self._preview_mismatch_frames += 1
-            if verify.icon_mismatch:
-                self._preview_content_mismatch_frames = 0
-                wait = 0.4
-            else:
-                self._preview_content_mismatch_frames += 1
-                wait = 0.5
-            if (
-                self._preview_content_mismatch_frames < self._PREVIEW_CONTENT_FAIL_FRAMES
-                and self._preview_mismatch_frames < self._PREVIEW_MAX_FRAMES
-            ):
-                return self.round_wait(f'{verify.reason}，等待确认弹窗稳定后复核', wait=wait)
+            if self._preview_mismatch_frames < self._PREVIEW_CONTENT_FAIL_FRAMES:
+                return self.round_wait(f'{verify.reason}，等待确认弹窗稳定后复核', wait=0.5)
             self._save_preview('BagelSalePreviewMismatch')
             return self.round_fail(f'{verify.reason}，拒绝确认出售并保留现场')
         self._preview_mismatch_frames = 0
-        self._preview_content_mismatch_frames = 0
         log.info('贝果本局出售核对通过：%s 格', verify.preview_count)
-        self._last_frame = self.last_screenshot_time
         result = self.round_by_find_and_click_area(
             self.last_screenshot, '贝果-仓库', '出售弹窗确认',
             success_wait=1.0, retry_wait=0.5,

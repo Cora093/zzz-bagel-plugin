@@ -199,7 +199,7 @@ def test_sell_new_items_before_deposit_and_starting_never_sells(monkeypatch: pyt
 
     from bagel.vision.sale_preview import PlannedSaleSlot
 
-    planned = (PlannedSaleSlot(1, Point(371, 897), 'S', '贵重物品', None),)
+    planned = (PlannedSaleSlot(1, Point(371, 897), 'S', '贵重物品'),)
     op = settle.BagelSettleWarehouse(Mock(), True, sell_items={'贵重物品': ('S',)})
     op.last_screenshot = Mock()
     monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
