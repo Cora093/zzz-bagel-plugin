@@ -398,3 +398,35 @@ def test_keycard_missing_refreshes_warehouse_capacity_and_fallback_pack_read(mon
     assert app3._warehouse_capacity == (279, 280)
     assert app3._card_stocks['a'] == 0 and 'a' in app3._swipe_disabled
     assert app3._purchase_orders() == [('a', 1)]
+
+
+@pytest.mark.parametrize('failed', [True, False])
+@pytest.mark.parametrize(('reserved', 'used', 'capacity', 'orders'), [
+    (1, 279, (279, 280), []),
+    (5, 275, None, []),
+    (5, 274, (274, 280), [('a', 1)]),
+    (1, 278, (279, 280), []),
+])
+def test_card_refresh_respects_pending_rewards(
+    monkeypatch: pytest.MonkeyPatch, failed: bool, reserved: int, used: int, capacity, orders,
+) -> None:
+    app = _app()
+    app.config.sell_mode = 'safe'
+    app.config.max_success_rounds = 0
+    app._round_room = 'a'
+    app._stats.start_round(1)
+    monkeypatch.setattr(app, 'screenshot', Mock())
+    op = Mock()
+    op.return_value.execute.return_value = OperationResult(True, '已入仓', data={
+        'warehouse_capacity': (used + reserved, 280), 'reward_reserve': reserved,
+    })
+    monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', op)
+    check = Mock()
+    counts = {'a': 0, 'b': 0, 'c': 3}
+    check.return_value.execute.return_value = OperationResult(True, '已核对', data=KeycardStock(counts, capacity))
+    monkeypatch.setattr(bagel_app, 'BagelCheckKeycard', check)
+    result = app.settle_after_defeat() if failed else app.settle()
+    assert result.is_success and app._card_stocks == counts
+    assert app._purchase_orders() == orders
+    app._apply_stock(KeycardStock(counts, (279, 280)))
+    assert app._purchase_orders() == [('a', 1)]

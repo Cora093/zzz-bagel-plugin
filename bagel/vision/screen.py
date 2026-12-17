@@ -113,6 +113,14 @@ def parse_capacity_pair(text: str) -> tuple[int, int] | None:
     return used, total
 
 
+def parse_warehouse_capacity(text: str) -> tuple[int, int] | None:
+    """只有「全部」筛选显示的数字能代表全仓占用。"""
+    header = ''.join(text.split()).casefold()
+    if not re.fullmatch(r'(?:全部|all)[(（]?\d+/\d+[)）]?', header):
+        return None
+    return parse_capacity_pair(header)
+
+
 def parse_filter_count(text: str) -> int | None:
     """读取快速选择「符合以上条件的道具数量」。"""
     compact = text.replace(' ', '')

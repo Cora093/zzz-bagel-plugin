@@ -20,6 +20,8 @@ area_list:
   - 1060
   text: 返回研究站
   lcs_percent: 0.7
+- area_name: 左栏首行标题
+  pc_rect: [238, 121, 530, 162]
 - area_name: 背包数量
   pc_rect:
   - 238

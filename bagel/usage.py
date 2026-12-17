@@ -8,15 +8,21 @@ from typing import TYPE_CHECKING
 
 from one_dragon.utils.log_utils import log
 
+from .config import sell_items_from_steps
 from .defs import (
     CLEAN_MODE_CUSTOM,
     CLEAN_QUALITIES,
     CLEAN_TYPES,
+    DEFAULT_SELL_MODE,
+    KEYCARD_KEEP_TYPES,
     KEYCARD_TOPUP,
     LOW_PRIORITY_TYPES,
     MAPS,
     RALLY_ACTION_KEYCARD,
     RALLY_ACTION_RUN,
+    SELL_DISK,
+    SELL_MODE_WAREHOUSE,
+    SELL_TYPES,
     STOP_MODE_CLOCK,
 )
 from .time_limit import format_span
@@ -38,6 +44,7 @@ INCOMPLETE_SALE_HINT: str = '自定义出售范围没选全，任务无法启动
 ISSUES_URL: str = 'https://github.com/Cora093/zzz-bagel-plugin/issues'
 """反馈问题和功能建议的入口。"""
 FEEDBACK_HINT: str = f'反馈问题或提功能建议，请到 GitHub 提 issue：{ISSUES_URL}'
+FEEDBACK_CONFIRM_HINT: str = '问题反馈请带上**问题日志**和**对应截图**！'
 FEEDBACK_ATTACH_HINT: str = '反馈问题时，请附上日志、现场截图、所用角色和设置页截图。'
 
 # 每节由标题和若干「短标题，正文」组成，正文里的 **…** 在弹窗中显示为粗体；会写进日志的常量不要用 **。第一节「开始前」用有序列表并默认展开，其余按需展开。
@@ -67,7 +74,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         '开房卡',
         (
-            ('用途', '用门禁卡（房卡）开城郊幻境的房间，适合补图鉴。**总体不赚钱。**'),
+            ('用途', '切到城郊幻境时默认选「开房卡」，消耗门禁卡，适合补图鉴。**总体不赚钱。**'),
             ('门禁卡', '留在仓库即可，不用放进安全箱。'),
             ('选房间', '每局开 1 个房间，优先去剩卡多的。出生点去不了已选房间时，程序退出重开。'),
             (
@@ -93,7 +100,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         '路线',
         (
-            ('打开编辑器', '点设置页右上角的「打开路线编辑器」。集成启动器暂不支持。'),
+            ('打开编辑器', '点击设置页右上角的「打开路线编辑器」。集成启动器暂不支持。'),
             ('改默认路线', '默认路线只读。先点「复制」，再改副本。'),
             (
                 '录路线',
@@ -105,7 +112,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         '带什么',
         (
-            ('只带出安全箱', '插件不走撤离点，从暂停菜单退出。**只有安全箱里的物品能带出来。**'),
+            ('只带出安全箱', '插件不走撤离点，从暂停菜单退出。**搜到的物品只有放进安全箱才能带出。**'),
             ('蓝图优先', '默认开启，安全箱优先放蓝图。'),
             (
                 '低优先级物品',
@@ -122,18 +129,22 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         '卖什么',
         (
-            ('已有库存也会卖', '开启自动出售时，**仓库和安全箱里符合范围的物品都会卖。**'),
             (
-                '默认范围',
-                '贵重物品和战术棱镜卖 C、B、A、S，其他卖 C、B、A。'
-                'Z（红色）品质、金色蓝图、S 品质材料、装备、战术道具和门禁卡不卖。',
+                '仅卖本局（默认）',
+                '每局入仓前，**只卖安全箱和本局撤离奖励中符合范围的物品。**'
+                '安全箱为空时也会处理撤离奖励。仓库旧库存和启动时已有的物品不卖。'
+                '默认只卖 C 至 S 级贵重物品、战术棱镜和材料。自定义范围中的数据存盘和门禁卡只可选 S、Z 品质。'
+                '撤离奖励中的 Z 级物品、菲林和零号业绩始终保留。仓库空位不足时停止。',
             ),
             (
-                '自定义范围',
-                '每种类型点选要卖的品质。勾选「其他」的 S（金色）时，**金色蓝图和 S 品质材料也会卖。**'
-                '一个都没选时无法启动。开房卡模式不卖门禁卡。',
+                '批量出售',
+                '保留原有方式：先入仓，按出售间隔用仓库「快速选择」批量清理整个仓库，**已有库存也会出售。**'
+                '带回物品的入仓每满间隔局数、仓库满了或达到成功上限时自动清理。勾选「其他」的 S 品质时，**S 级数据存盘、材料和蓝图都会出售。**',
             ),
-            ('出售间隔', '带回物品的入仓每满几次卖一次，失败局也算。仓库满了或达到成功局数上限时也会卖。'),
+            (
+                '开房卡保护',
+                '开房卡或拉力开房卡模式不卖门禁卡；两种模式下自定义范围为空时均无法启动。',
+            ),
         ),
     ),
     (
@@ -141,9 +152,9 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         (
             (
                 '结束条件（三选一）',
-                '设置页「运行」里按局数、指定时刻、运行时长三选一；切换时各自填过的值会保留。',
+                '设置页「运行设置」里按局数、指定时刻、运行时长三选一；切换时各自填过的值会保留。',
             ),
-            ('按局数', '走完路线并入仓计成功 1 局，带回 0 件也算。填 0 表示不限。'),
+            ('按局数', '成功局数达到目标后停止，也可选择「不限局数」。走完路线并完成结算就算成功 1 局，带回 0 件也算。'),
             (
                 '指定时刻',
                 '填 HH:mm，程序按启动时刻找下一个该时刻（1 分钟～24 小时内）；超过 12 小时或不足 5 分钟会在设置页与日志提醒，不拒绝启动。'
@@ -170,6 +181,32 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ),
     ),
 )
+
+
+WARN_FROM_S: tuple[str, ...] = ('蓝图', SELL_DISK, '门禁卡')
+"""这些物品从 S 级起提醒，其余物品只提醒 Z 级。"""
+
+
+def sale_warnings(
+    items: dict[str, tuple[str, ...]], *, warehouse: bool, uses_keycard: bool,
+) -> list[str]:
+    """启动检查、出售设置和启动日志共用的出售提醒，同一物品只列一次。"""
+    prefix = '将出售' if warehouse else '本局将出售'
+    suffix = '，含仓库旧库存' if warehouse else ''
+    warnings: list[str] = []
+    selected = []
+    for name in WARN_FROM_S:
+        if uses_keycard and name in KEYCARD_KEEP_TYPES:
+            continue
+        qualities = '、'.join(q for q in ('S', 'Z') if q in items.get(name, ()))
+        if qualities:
+            selected.append(f'{name}（{qualities}）')
+    if selected:
+        warnings.append(f'{prefix}{"、".join(selected)}{suffix}，请注意确认。')
+    z_types = '、'.join(name for name in SELL_TYPES if name not in WARN_FROM_S and 'Z' in items.get(name, ()))
+    if z_types:
+        warnings.append(f'{prefix}红色（Z）「{z_types}」{suffix}，请注意确认。')
+    return warnings
 
 
 def log_start(
@@ -248,23 +285,39 @@ def log_start(
         low_priority_text,
     )
     if config.auto_clean_warehouse:
-        groups = config.clean_filter_groups()
+        sell_mode = getattr(config, 'sell_mode', DEFAULT_SELL_MODE)
         custom = config.clean_mode == CLEAN_MODE_CUSTOM
-        log.info(
-            '自动出售：每入仓 %s 次出售一次，%s范围，共 %s 步。已有库存也会出售。',
-            config.sell_interval, '自定义' if custom else '默认', len(groups),
-        )
-        for index, areas in enumerate(groups, start=1):
-            types = '、'.join(name for name in CLEAN_TYPES if f'筛选-{name}' in areas)
-            qualities = '/'.join(name for name in CLEAN_QUALITIES if f'筛选-{name}' in areas)
-            log.info('第 %s 步：%s %s', index, types, qualities)
-        skipped = config.keycard_skipped_steps()
-        if skipped:
-            log.info('已启用开房卡，不卖门禁卡：第 %s 步只含门禁卡，整步跳过。', '、'.join(map(str, skipped)))
-        elif uses_keycard and custom:
-            log.info('已启用开房卡，不卖门禁卡：已从出售范围中去掉门禁卡。')
-        if custom and any('筛选-其他' in areas and '筛选-S' in areas for areas in groups):
-            log.warning('出售范围包含「其他」的 S 品质：金色蓝图和 S 品质材料也会卖掉。')
+        if sell_mode == SELL_MODE_WAREHOUSE:
+            groups = config.clean_filter_groups()
+            log.info(
+                '自动出售：批量出售，每入仓 %s 次出售一次，%s范围，共 %s 步。已有库存也会出售。',
+                config.sell_interval, '自定义' if custom else '默认', len(groups),
+            )
+            for index, areas in enumerate(groups, start=1):
+                types = '、'.join(name for name in CLEAN_TYPES if f'筛选-{name}' in areas)
+                qualities = '/'.join(name for name in CLEAN_QUALITIES if f'筛选-{name}' in areas)
+                log.info('第 %s 步：%s %s', index, types, qualities)
+            skipped = config.keycard_skipped_steps()
+            if skipped:
+                log.info('已启用开房卡，不卖门禁卡：第 %s 步只含门禁卡，整步跳过。', '、'.join(map(str, skipped)))
+            elif uses_keycard and custom:
+                log.info('已启用开房卡，不卖门禁卡：已从出售范围中去掉门禁卡。')
+        else:
+            sell_items = config.active_sell_items
+            sell_text = '；'.join(
+                f'{name} {"/".join(sell_items[name])}' for name in SELL_TYPES if sell_items.get(name)
+            ) or '无'
+            log.info(
+                '自动出售：仅卖本局安全箱物品和撤离奖励，仓库旧库存不卖 · %s范围（%s）。',
+                '自定义' if custom else '默认', sell_text,
+            )
+            if uses_keycard and custom and any(config.sell_items.get(name) for name in KEYCARD_KEEP_TYPES):
+                log.info('已启用开房卡，不卖门禁卡：已从本局出售范围中去掉门禁卡。')
+        if custom:
+            warehouse = sell_mode == SELL_MODE_WAREHOUSE
+            items = sell_items_from_steps(config.clean_steps) if warehouse else config.active_sell_items
+            for warning in sale_warnings(items, warehouse=warehouse, uses_keycard=uses_keycard):
+                log.warning(warning)
     else:
         log.info('自动出售：关闭，只入仓。')
     log.info('首次入场会清空携带物：背包和安全箱里的物品转存到仓库，再卸下装备。')
@@ -301,7 +354,9 @@ def log_time_limit(plan: TimeLimitPlan | None) -> None:
 def stop_guidance(status: str | None) -> str:
     """按停止原因给出处理建议，不改变成功与失败判定。"""
     reason = status or ''
-    if '视为爆仓' in reason or '自动出售关闭' in reason:
+    if '撤离奖励无法全部转存' in reason:
+        return '仓库空位不足。请先腾出空位，确认撤离奖励已转存后再启动。'
+    if '视为爆仓' in reason or '自动出售关闭' in reason or '仓库已满' in reason:
         return '安全箱里还有物品没存进仓库。请腾出仓库空位，再重新启动。'
     if '仅部分入仓' in reason and '安全箱' in reason:
         return '只存进了部分物品，安全箱里还有剩余。请核对安全箱和仓库，腾出空位后再重新启动。'

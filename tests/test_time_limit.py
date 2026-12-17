@@ -132,6 +132,7 @@ def test_app_time_limit_edges_conclusions_and_end_sale(monkeypatch: pytest.Monke
     app.config = Mock(
         max_success_rounds=1,
         auto_clean_warehouse=True,
+        sell_mode='warehouse',
         sell_interval=5,
         clean_filter_groups=Mock(return_value=(('筛选-贵重物品', '筛选-S'),)),
     )
@@ -181,6 +182,13 @@ def test_app_time_limit_edges_conclusions_and_end_sale(monkeypatch: pytest.Monke
     monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', _StubSettle)
     app._settle_warehouse(finishing=True)
     assert captured['sell_due'] is True
+
+    # 仅卖本局到点时仍按本局范围结算，禁止借用仓库结束补卖。
+    captured.clear()
+    app.config.sell_mode = 'safe'
+    app.config.active_sell_items = {'材料': ('C',)}
+    app._settle_warehouse(finishing=True)
+    assert captured == {'sell_mode': 'safe', 'sell_items': {'材料': ('C',)}}
 
     # 到点后：门禁卡用完结束准备买卡时也不再买卡，直接走 STATUS_TIME_LIMIT
     monkeypatch.setattr(app, '_card_decision', Mock(return_value=(True, app.STATUS_BUY_CARDS)))
@@ -236,11 +244,41 @@ def test_settings_three_way_stop_condition_ui_and_timer(
     assert page.stop_clock_pane.isHidden() and page.stop_duration_pane.isHidden()
     assert not page._time_hint_timer.isActive()
 
+    # 不限局数仍用 0 保存，切换结束条件后可以恢复刚才的目标。
+    assert page.limit_rounds.isChecked() and page.success_count.minimum() == 1
+    page.success_count.setValue(8)
+    assert config.max_success_rounds == 8
+    page.unlimited_rounds.click()
+    assert config.max_success_rounds == 0 and not page.success_count.isEnabled()
+    page.stop_mode_segment.setCurrentItem(STOP_MODE_DURATION)
+    page.stop_mode_segment.setCurrentItem(STOP_MODE_OFF)
+    assert page.unlimited_rounds.isChecked() and config.max_success_rounds == 0
+    page.limit_rounds.click()
+    assert page.success_count.isEnabled() and config.max_success_rounds == 8
+
+    # 其他账号已保存的 0 应直接选中「不限局数」，不能写回上一账号的目标。
+    other = BagelConfig(1, 'test_stop_ui')
+    other.max_success_rounds = 0
+    ctx.run_context.get_config.return_value = other
+    page.init_config()
+    assert page.unlimited_rounds.isChecked() and not page.success_count.isEnabled()
+    assert other.max_success_rounds == 0
+    page.limit_rounds.click()
+    assert other.max_success_rounds == 1
+    ctx.run_context.get_config.return_value = config
+    page.init_config()
+    assert page.limit_rounds.isChecked() and page.success_count.value() == 8
+
     # 切到指定时刻：自动填默认整点 21:00，再改为次日 09:00（13 小时）触发警告并同步顶部启动检查
     page.stop_mode_segment.setCurrentItem(STOP_MODE_CLOCK)
     app.processEvents()
     assert config.stop_mode == STOP_MODE_CLOCK
     assert config.stop_at_time == '21:00'
+    assert page.clock_minute.text() == '00'
+    for minute in ('15', '30', '45', '00'):
+        page.clock_minute.stepUp()
+        assert page.clock_minute.text() == minute
+    assert config.stop_at_time == '22:00'
     assert page.stop_rounds_pane.isHidden() and not page.stop_clock_pane.isHidden()
     assert page.clock_warn.isHidden()
 

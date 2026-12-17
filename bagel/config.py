@@ -10,6 +10,7 @@ from .const import APP_ID
 from .defs import (
     CLEAN_MODE_CUSTOM,
     CLEAN_MODE_DEFAULT,
+    CLEAN_OTHER_TYPES,
     CLEAN_QUALITIES,
     CLEAN_TYPES,
     DEFAULT_CLEAN_FILTER_GROUPS,
@@ -17,10 +18,13 @@ from .defs import (
     DEFAULT_LOW_PRIORITY_ITEMS,
     DEFAULT_MODE,
     DEFAULT_RALLY_MAP_MODES,
+    DEFAULT_SELL_ITEMS,
+    DEFAULT_SELL_MODE,
     DIFFICULTIES,
     DIFFICULTY_HARD,
     DIFFICULTY_HAZARD,
     DIFFICULTY_NORMAL,
+    ITEM_QUALITIES,
     KEYCARD_BUY_LIMIT_DEFAULT,
     KEYCARD_BUY_LIMIT_MAX,
     KEYCARD_DIFFICULTY,
@@ -44,6 +48,10 @@ from .defs import (
     RALLY_ACTION_RUN,
     RALLY_ACTIONS,
     RALLY_DIFFICULTY,
+    SELL_MODE_SAFE,
+    SELL_MODE_WAREHOUSE,
+    SELL_MODES,
+    SELL_TYPES,
     STOP_MODE_CLOCK,
     STOP_MODE_DURATION,
     STOP_MODE_OFF,
@@ -58,6 +66,7 @@ STRATEGY_DEFAULTS: dict[str, object] = {
     'low_priority_mode': CLEAN_MODE_DEFAULT,
     'skip_low_yield': False,
     'auto_clean_warehouse': True,
+    'sell_mode': DEFAULT_SELL_MODE,
     'sell_interval': 5,
     'clean_mode': CLEAN_MODE_DEFAULT,
 }
@@ -73,6 +82,43 @@ class BagelCleanStep:
 
     types: tuple[str, ...]
     qualities: tuple[str, ...]
+
+
+def scope_groups(steps: list[BagelCleanStep]) -> list[BagelCleanStep]:
+    """合并已填完整步骤的范围，不产生跨步骤的额外类型与品质组合。"""
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for item_type in CLEAN_TYPES:
+        qualities = tuple(
+            quality
+            for quality in ITEM_QUALITIES.get(item_type, CLEAN_QUALITIES)
+            if any(
+                item_type in step.types and quality in step.qualities for step in steps
+            )
+        )
+        if qualities:
+            groups.setdefault(qualities, []).append(item_type)
+    return [
+        BagelCleanStep(tuple(types), qualities) for qualities, types in groups.items()
+    ]
+
+
+def sell_items_from_steps(steps: list[BagelCleanStep]) -> dict[str, tuple[str, ...]]:
+    """把仓库「其他」拆成独立类型，每种物品只保留支持的品质。"""
+    result: dict[str, tuple[str, ...]] = {}
+    for item_type in SELL_TYPES:
+        warehouse_type = '其他' if item_type in CLEAN_OTHER_TYPES else item_type
+        qualities = tuple(
+            quality
+            for quality in ITEM_QUALITIES[item_type]
+            if any(warehouse_type in step.types and quality in step.qualities for step in steps)
+        )
+        if qualities:
+            result[item_type] = qualities
+    return result
+
+
+class EmptySaleScopeError(ValueError):
+    """自定义出售范围内没有可选品质。"""
 
 
 class BagelConfig(ApplicationConfig):
@@ -294,9 +340,14 @@ class BagelConfig(ApplicationConfig):
     @max_success_rounds.setter
     def max_success_rounds(self, value: int) -> None:
         """保存成功局数上限。"""
+        self.check_success_rounds(value)
+        self.update('max_success_rounds', value)
+
+    @staticmethod
+    def check_success_rounds(value: object) -> None:
+        """设置页加载、保存和正式启动使用同一局数范围。"""
         if type(value) is not int or not 0 <= value <= 1000:
             raise ValueError('max_success_rounds 必须是 0 至 1000 的整数')
-        self.update('max_success_rounds', value)
 
     @property
     def stop_mode(self) -> str:
@@ -375,16 +426,18 @@ class BagelConfig(ApplicationConfig):
         value = self.get('low_priority_items', {})
         if type(value) is not dict:
             return value
-        return {name: _low_priority_qualities(raw) for name, raw in value.items()}
+        return {name: _low_priority_qualities(name, raw) for name, raw in value.items()}
 
     @low_priority_items.setter
     def low_priority_items(self, value: dict[str, tuple[str, ...]]) -> None:
         """保存低优先级物品；只接受已知类型和品质，品质为空的类型不保存。"""
         _check_low_priority_items(value)
-        self.update('low_priority_items', {
-            name: [quality for quality in LOW_PRIORITY_QUALITIES if quality in qualities]
-            for name, qualities in value.items() if qualities
-        })
+        items = {}
+        for name, qualities in value.items():
+            valid = [quality for quality in ITEM_QUALITIES[name] if quality in qualities]
+            if valid:
+                items[name] = valid
+        self.update('low_priority_items', items)
 
     @property
     def low_priority_mode(self) -> str:
@@ -445,8 +498,25 @@ class BagelConfig(ApplicationConfig):
         self.update('auto_clean_warehouse', value)
 
     @property
+    def sell_mode(self) -> str:
+        """出售模式：safe 仅卖本局安全箱物品和撤离奖励，warehouse 保留旧版批量出售。"""
+        return self._text_mode('sell_mode', str(STRATEGY_DEFAULTS['sell_mode']))
+
+    @sell_mode.setter
+    def sell_mode(self, value: str) -> None:
+        """保存出售模式。"""
+        if value not in SELL_MODES:
+            raise ValueError(f'sell_mode 只能是 {" 或 ".join(SELL_MODES)}')
+        self.update('sell_mode', value)
+
+    @property
+    def is_warehouse_sell(self) -> bool:
+        """当前是否使用「批量出售」。"""
+        return self.sell_mode == SELL_MODE_WAREHOUSE
+
+    @property
     def sell_interval(self) -> int:
-        """本任务多少次非空入仓后出售；失败局带回物资也计入。"""
+        """批量出售模式：每入仓多少次批量出售一次；仅 sell_mode == warehouse 时生效。"""
         return self.get('sell_interval', STRATEGY_DEFAULTS['sell_interval'])
 
     @sell_interval.setter
@@ -458,7 +528,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def clean_mode(self) -> str:
-        """default 用两步默认方案；custom 按 clean_steps 顺序多次出售。"""
+        """default 用当前出售模式的默认范围；custom 按当前模式的自定义范围出售。"""
         return self._text_mode('clean_mode', str(STRATEGY_DEFAULTS['clean_mode']))
 
     @clean_mode.setter
@@ -467,6 +537,48 @@ class BagelConfig(ApplicationConfig):
         if value not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
             raise ValueError('clean_mode 只能是 default 或 custom')
         self.update('clean_mode', value)
+
+    @property
+    def sell_items(self) -> dict[str, tuple[str, ...]]:
+        """自定义出售范围：类型 -> 选中的品质，按 C B A S Z 排序；只卖本局带出物品。
+
+        未保存 ``sell_items`` 时沿用旧 ``clean_steps`` 中各类型已选的品质。
+        手改成非对象时原样返回，启动校验会拦下。
+        """
+        raw = self.get('sell_items', None)
+        if raw is None:
+            try:
+                return sell_items_from_steps(self.clean_steps)
+            except ValueError:
+                return {}
+        if type(raw) is not dict:
+            return raw
+        return {name: _item_qualities(name, raw_q) for name, raw_q in raw.items()}
+
+    @sell_items.setter
+    def sell_items(self, value: dict[str, tuple[str, ...]]) -> None:
+        """按类型校验并保存本局出售范围，品质为空的类型不保存。"""
+        _check_sell_items(value)
+        self.update('sell_items', {
+            name: [quality for quality in ITEM_QUALITIES[name] if quality in qualities]
+            for name, qualities in value.items() if qualities
+        })
+
+    @property
+    def active_sell_items(self) -> dict[str, tuple[str, ...]]:
+        """运行时实际使用的本局出售范围：默认方案为 ``DEFAULT_SELL_ITEMS``，自定义方案为 ``sell_items``。
+
+        用到开房卡的模式去掉 ``KEYCARD_KEEP_TYPES``（门禁卡），防止卖掉要用的卡。
+        """
+        if self.clean_mode == CLEAN_MODE_CUSTOM:
+            raw = self.sell_items
+            items = dict(raw) if type(raw) is dict else {}
+        else:
+            items = dict(DEFAULT_SELL_ITEMS)
+        if self.uses_keycard:
+            for name in KEYCARD_KEEP_TYPES:
+                items.pop(name, None)
+        return items
 
     @property
     def clean_steps(self) -> list[BagelCleanStep]:
@@ -491,12 +603,13 @@ class BagelConfig(ApplicationConfig):
         """
         if self.clean_mode != CLEAN_MODE_CUSTOM:
             return DEFAULT_CLEAN_FILTER_GROUPS
-        steps = self.clean_steps
+        # 按原顺序逐步过滤，混合步骤中的门禁卡只保留实际存在的品质。
+        steps = [group for step in self.clean_steps for group in scope_groups([step])]
         if self.uses_keycard:
             steps = [
                 BagelCleanStep(tuple(name for name in step.types if name not in KEYCARD_KEEP_TYPES), step.qualities)
                 for step in steps
-                if not step.types or any(name not in KEYCARD_KEEP_TYPES for name in step.types)
+                if any(name not in KEYCARD_KEEP_TYPES for name in step.types)
             ]
         return tuple(
             tuple(f'筛选-{name}' for name in (*step.types, *step.qualities))
@@ -509,7 +622,7 @@ class BagelConfig(ApplicationConfig):
             return []
         return [
             index for index, step in enumerate(self.clean_steps, start=1)
-            if step.types and all(name in KEYCARD_KEEP_TYPES for name in step.types)
+            if all(name in KEYCARD_KEEP_TYPES for name in step.types) and scope_groups([step])
         ]
 
     def _parse_step(self, value: object) -> BagelCleanStep:
@@ -577,12 +690,7 @@ class BagelConfig(ApplicationConfig):
             raise ValueError(f'buy_keycard_limit 必须是 1 至 {KEYCARD_BUY_LIMIT_MAX} 的整数')
         if self.difficulty not in DIFFICULTIES:
             raise ValueError(f'difficulty 只能是 {"、".join(DIFFICULTIES)}')
-        interval = self.sell_interval
-        if type(interval) is not int or not 1 <= interval <= 999:
-            raise ValueError('sell_interval 必须是 1 至 999 的整数')
-        value = self.max_success_rounds
-        if type(value) is not int or not 0 <= value <= 1000:
-            raise ValueError('max_success_rounds 必须是 0 至 1000 的整数')
+        self.check_success_rounds(self.max_success_rounds)
         failures = self.max_consecutive_failures
         if type(failures) is not int or not 1 <= failures <= 10:
             raise ValueError('max_consecutive_failures 必须是 1 至 10 的整数')
@@ -595,23 +703,31 @@ class BagelConfig(ApplicationConfig):
             raise ValueError('skip_low_yield 必须是布尔值')
         if type(self.auto_clean_warehouse) is not bool:
             raise ValueError('auto_clean_warehouse 必须是布尔值')
+        if self.sell_mode not in SELL_MODES:
+            raise ValueError(f'sell_mode 只能是 {" 或 ".join(SELL_MODES)}')
         if self.clean_mode not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
             raise ValueError('clean_mode 只能是 default 或 custom')
-        steps = self.clean_steps
-        for step in steps:
-            if any(name not in CLEAN_TYPES for name in step.types):
-                raise ValueError('清理类型不在快速选择里')
-            if any(name not in CLEAN_QUALITIES for name in step.qualities):
-                raise ValueError('清理品质不在快速选择里')
-            if len(set(step.types)) != len(step.types) or len(set(step.qualities)) != len(step.qualities):
-                raise ValueError('清理筛选不能重复')
-        if (
-            self.auto_clean_warehouse
-            and self.clean_mode == CLEAN_MODE_CUSTOM
-            and (not steps or any(not step.types or not step.qualities for step in steps))
-        ):
-            raise ValueError('自定义出售每一步都要同时选择类型和品质')
+        if self.is_warehouse_sell and (type(self.sell_interval) is not int or not 1 <= self.sell_interval <= 999):
+            raise ValueError('sell_interval 必须是 1 至 999 的整数')
         self._validate_stop_condition()
+        if self.auto_clean_warehouse and self.clean_mode == CLEAN_MODE_CUSTOM:
+            self.validate_sale_scope(warehouse=self.is_warehouse_sell)
+
+    def validate_sale_scope(self, *, warehouse: bool) -> None:
+        """仅在从旧步骤推导本局范围时校验旧格式，独立保存后两个范围互不影响。"""
+        if warehouse or (self.get('sell_items', None) is None and self.get('clean_steps', None) is not None):
+            steps = self.clean_steps
+            if not steps or any(not step.types or not step.qualities for step in steps):
+                raise ValueError('自定义出售每一步都要同时选择类型和品质')
+            for step in steps:
+                self._step_dict(step)
+            scope = scope_groups(steps) if warehouse else self.sell_items
+            if not scope:
+                raise EmptySaleScopeError('自定义出售还没选要卖的品质')
+        else:
+            _check_sell_items(self.get('sell_items', {}), allow_legacy_keycard=True)
+            if not any(self.sell_items.values()):
+                raise EmptySaleScopeError('自定义出售还没选要卖的品质')
 
     def _validate_stop_condition(self) -> None:
         """结束条件只校验当前选中的那一种；未选中模式下保留的输入不参与校验。"""
@@ -655,10 +771,17 @@ class BagelDifficulty(Enum):
     NORMAL = ConfigItem('常规', DIFFICULTY_NORMAL)
 
 
-class BagelCleanMode(Enum):
-    """清理方案。默认分两步保留金色蓝图，自定义按已保存的步骤出售。"""
+class BagelSellMode(Enum):
+    """自动出售方式：默认仅卖本局，同时保留旧版批量出售模式。"""
 
-    DEFAULT = ConfigItem('默认', CLEAN_MODE_DEFAULT, '贵重物品、战术棱镜卖 C/B/A/S；其他只卖 C/B/A')
+    SAFE = ConfigItem('仅卖本局', SELL_MODE_SAFE, '入仓前只卖本局安全箱物品和撤离奖励')
+    WAREHOUSE = ConfigItem('批量出售', SELL_MODE_WAREHOUSE, '入仓后按间隔出售仓库中符合条件的物品')
+
+
+class BagelCleanMode(Enum):
+    """出售范围方案。"""
+
+    DEFAULT = ConfigItem('默认', CLEAN_MODE_DEFAULT, '按当前出售方式的默认范围出售')
     CUSTOM = ConfigItem('自定义', CLEAN_MODE_CUSTOM, '按每种类型点选的品质出售')
 
 
@@ -688,7 +811,7 @@ def _check_low_priority_items(value: object) -> None:
             raise ValueError(f'低优先级物品品质不在可选范围：{qualities}')
 
 
-def _low_priority_qualities(raw: object) -> tuple[str, ...]:
+def _low_priority_qualities(item_type: str, raw: object) -> tuple[str, ...]:
     """把一种类型存下的品质读成有序元组：旧配置的单个上限展开成该档及以下，列表按 C B A S Z 排序。
 
     不认识的值读成空，启动校验看原值会拦下。
@@ -696,7 +819,25 @@ def _low_priority_qualities(raw: object) -> tuple[str, ...]:
     if type(raw) is str:
         if raw not in LOW_PRIORITY_QUALITIES:
             return ()
-        return LOW_PRIORITY_QUALITIES[:LOW_PRIORITY_QUALITIES.index(raw) + 1]
+        raw = LOW_PRIORITY_QUALITIES[:LOW_PRIORITY_QUALITIES.index(raw) + 1]
+    return _item_qualities(item_type, raw)
+
+
+def _check_sell_items(value: object, *, allow_legacy_keycard: bool = False) -> None:
+    """出售范围配置必须是「已知类型 -> 已知品质列表」的对象。"""
+    if type(value) is not dict:
+        raise ValueError('sell_items 必须是对象')
+    for item_type, qualities in value.items():
+        if item_type not in SELL_TYPES:
+            raise ValueError(f'出售物品类型不在可选范围：{item_type}')
+        # 旧设置可能保存门禁卡 C/B/A。读取时只取有效交集，不因过时选项阻断其他有效类型。
+        allowed = CLEAN_QUALITIES if allow_legacy_keycard and item_type == '门禁卡' else ITEM_QUALITIES[item_type]
+        if type(qualities) not in (list, tuple) or any(quality not in allowed for quality in qualities):
+            raise ValueError(f'{item_type}出售品质不在可选范围：{qualities}')
+
+
+def _item_qualities(item_type: str, raw: object) -> tuple[str, ...]:
+    """低优先级与本局出售都只读取该物品实际存在的品质，不把旧配置的低品质升档。"""
     if type(raw) in (list, tuple):
-        return tuple(quality for quality in LOW_PRIORITY_QUALITIES if quality in raw)
+        return tuple(quality for quality in ITEM_QUALITIES.get(item_type, ()) if quality in raw)
     return ()

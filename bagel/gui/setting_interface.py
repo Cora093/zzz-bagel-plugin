@@ -12,9 +12,10 @@ from one_dragon_qt.utils.config_utils import get_prop_adapter
 from one_dragon_qt.widgets.base_interface import BaseInterface
 from one_dragon_qt.widgets.fast_scroll_area import FastScrollArea
 from one_dragon_qt.widgets.setting_card.setting_card_base import SettingCardBase
-from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QCloseEvent,
+    QDesktopServices,
     QHideEvent,
     QKeyEvent,
     QResizeEvent,
@@ -40,6 +41,7 @@ from qfluentwidgets import (
     MessageBoxBase,
     PopUpAniStackedWidget,
     PushButton,
+    RadioButton,
     ScrollArea,
     SimpleCardWidget,
     StrongBodyLabel,
@@ -51,11 +53,13 @@ from qfluentwidgets.components.settings.expand_setting_card import GroupSeparato
 from .. import time_limit, usage
 from ..config import (
     STRATEGY_DEFAULTS,
-    BagelCleanMode,
     BagelCleanStep,
     BagelDifficulty,
-    BagelMap,
     BagelMode,
+    BagelSellMode,
+    EmptySaleScopeError,
+    scope_groups,
+    sell_items_from_steps,
 )
 from ..const import APP_ID
 from ..defs import (
@@ -66,6 +70,8 @@ from ..defs import (
     DEFAULT_CLEAN_STEPS,
     DEFAULT_LOW_PRIORITY_ITEMS,
     DEFAULT_MAX_RUN_HOURS,
+    DEFAULT_SELL_ITEMS,
+    DEFAULT_SELL_MODE,
     DIFFICULTY_HARD,
     DIFFICULTY_HAZARD,
     DIFFICULTY_NORMAL,
@@ -76,11 +82,13 @@ from ..defs import (
     KEYCARD_TOPUP,
     LOW_PRIORITY_BLUEPRINT,
     LOW_PRIORITY_TYPES,
+    MAP_BLACKWATER,
     MAP_JANUS,
+    MAP_OUTSKIRTS,
+    MAP_RALLY,
     MAPS,
     MAX_RUN_HOURS,
     MIN_RUN_HOURS,
-    MODE_DEFAULT_MAPS,
     MODE_DIFFICULTIES,
     MODE_KEYCARD,
     MODE_RALLY,
@@ -89,6 +97,11 @@ from ..defs import (
     RALLY_ACTION_KEYCARD,
     RALLY_ACTION_RUN,
     RALLY_DIFFICULTY,
+    SELECT_PAGE_MAPS,
+    SELL_MODE_SAFE,
+    SELL_MODE_WAREHOUSE,
+    SELL_MODES,
+    SELL_TYPES,
     STOP_MODE_CLOCK,
     STOP_MODE_DURATION,
     STOP_MODE_OFF,
@@ -96,6 +109,7 @@ from ..defs import (
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
 from .setting_widgets import (
     WARN_TEXT_COLORS,
+    AdvancedBackButton,
     AdvancedSection,
     AutoSaleSwitch,
     CardsOutSelector,
@@ -113,7 +127,6 @@ from .setting_widgets import (
     SettingSwitch,
     StatePill,
     ladder_flow,
-    scope_groups,
     tag_row,
 )
 
@@ -154,10 +167,21 @@ _BOLD_PATTERN = re.compile(r'\*\*(.+?)\*\*')
 
 
 def _linked(body: str) -> str:
-    """转义使用说明正文，把 `**…**` 渲染为粗体，并把反馈入口网址做成可点击的链接。"""
+    """转义弹窗正文，把 `**…**` 渲染为粗体，并把反馈入口网址做成可点击的链接。"""
     url = usage.ISSUES_URL
     html = _BOLD_PATTERN.sub(r'<b>\1</b>', escape(body))
     return html.replace(url, f'<a href="{url}">{url}</a>')
+
+
+def _confirm_feedback(parent: QWidget) -> None:
+    """设置页和使用说明共用确认弹窗，确认后才交给系统浏览器。"""
+    dialog = MessageBox('反馈与建议', _linked(usage.FEEDBACK_CONFIRM_HINT), parent)
+    dialog.yesButton.setText('前往 GitHub')
+    dialog.cancelButton.setText('取消')
+    accepted = dialog.exec()
+    dialog.deleteLater()
+    if accepted:
+        QDesktopServices.openUrl(QUrl(usage.ISSUES_URL))
 
 
 class _UsageDialog(MessageBoxBase):
@@ -202,7 +226,7 @@ class _UsageDialog(MessageBoxBase):
                 card,
             )
             text.setTextFormat(Qt.TextFormat.RichText)
-            text.setOpenExternalLinks(True)
+            text.linkActivated.connect(lambda _url: _confirm_feedback(self))
             text.setWordWrap(True)
             text.setVisible(index == 0)
             heading.toggled.connect(text.setVisible)
@@ -219,7 +243,7 @@ class _UsageDialog(MessageBoxBase):
 
 
 class NonHazardNoticeDialog(MessageBoxBase):
-    """非高危难度路线切换提示弹窗，带 10 秒强制阅读倒计时。"""
+    """非高危难度路线切换提示弹窗，倒计时结束后才能确认。"""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
@@ -233,11 +257,12 @@ class NonHazardNoticeDialog(MessageBoxBase):
         self.viewLayout.addWidget(content)
         self.hideCancelButton()
         self.setClosableOnMaskClicked(False)
-        self.remaining_seconds: int = 10
+        self.remaining_seconds: int = 3
         self.yesButton.setEnabled(False)
         self.yesButton.setText(f'确定 ({self.remaining_seconds}s)')
 
         self.timer: QTimer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self._on_tick)
         self.timer.start()
@@ -273,7 +298,7 @@ _CHECK_STYLES: dict[str, tuple[InfoBarIcon, str, str]] = {
 """启动检查各级别的图标与文字颜色（亮色、暗色）。"""
 
 _PICKUP_KEYS: tuple[str, ...] = ('blueprint_priority', 'low_priority_mode', 'skip_low_yield')
-_SALE_KEYS: tuple[str, ...] = ('sell_interval', 'clean_mode')
+_SALE_KEYS: tuple[str, ...] = ('sell_mode', 'sell_interval', 'clean_mode')
 _STOP_KEYS: tuple[str, ...] = ('max_consecutive_failures',)
 """高级设置里各分组对照 ``STRATEGY_DEFAULTS`` 判断「已修改」的配置键。"""
 _ADVANCED_KEYS: tuple[str, ...] = (*_PICKUP_KEYS, *_SALE_KEYS, *_STOP_KEYS)
@@ -285,6 +310,7 @@ _KEY_NAMES: dict[str, str] = {
     'blueprint_priority': '蓝图优先',
     'low_priority_mode': '低优先级物品',
     'skip_low_yield': '低出货跳过',
+    'sell_mode': '出售方式',
     'sell_interval': '出售间隔',
     'clean_mode': '出售范围',
     'max_consecutive_failures': '连续失败上限',
@@ -418,6 +444,28 @@ def _group_body(parent: QWidget, left: int = _ROW_TEXT_LEFT) -> tuple[QWidget, Q
     return body, layout
 
 
+def _default_item_scope(
+    parent: QWidget, items: dict[str, tuple[str, ...]],
+) -> tuple[QWidget, QVBoxLayout]:
+    """低优先级和仅卖本局共用两行标签。仅合并品质相同的物品，避免显示未选中的组合。"""
+    body, column = _group_body(parent)
+    column.setSpacing(10)
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for name, qualities in items.items():
+        groups.setdefault(qualities, []).append(name)
+    for qualities, names in groups.items():
+        for title, values in (('物品', tuple(names)), ('品质', qualities)):
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            label = CaptionLabel(title, body)
+            label.setTextColor('#616161', '#dddddd')
+            label.setFixedWidth(36)
+            row.addWidget(label)
+            row.addWidget(tag_row(values, body), 1)
+            column.addLayout(row)
+    return body, column
+
+
 def _scroll_page(
     content: QWidget, parent: QWidget, top_widget: QWidget | None = None,
 ) -> tuple[QWidget, FastScrollArea]:
@@ -473,6 +521,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self._config_loaded: bool = False
         self._sale_error: bool = False
         self._rally_read_error: str | None = None
+        self._last_single_mode: str = MODE_RUN
         self._rooms: list[BagelKeycardRoom] = []
         """开房卡房间清单；房间清单随插件发布，打开设置页时读一次。"""
         self._reset_buttons: list[tuple[HyperlinkButton, tuple[str, ...]]] = []
@@ -501,12 +550,16 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         )
         self._page_stack.addWidget(self.main_page, deltaX=-40, deltaY=0)
         self._page_stack.addWidget(self.advanced_page, deltaX=80, deltaY=0)
+        self._config_error = BodyLabel('当前账号的目标成功局数无效。请在配置中填写 0 至 1000 的整数，修正后重新打开设置。', self)
+        self._config_error.setWordWrap(True)
+        self._config_error.hide()
+        layout.addWidget(self._config_error)
         layout.addWidget(self._page_stack)
         self._refresh_clean_options()
         self._init = True
 
     def _make_main_content(self) -> QWidget:
-        """主设置页：页头卡、启动检查、目标、开房卡、运行、高级设置入口。"""
+        """主设置页依次显示页头、启动检查、调查入口与设置、运行设置和高级设置入口。"""
         widget = QWidget()
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -515,17 +568,17 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         layout.addSpacing(6)
         self.start_check: _StartCheckCard = _StartCheckCard(widget)
         layout.addWidget(self.start_check)
-        layout.addWidget(_group_title('目标', None, widget))
+        layout.addWidget(_group_title('调查入口', None, widget))
         for card in self._make_target_cards(widget):
             layout.addWidget(card)
         self.keycard_title: QWidget = _group_title('开房卡', None, widget)
         layout.addWidget(self.keycard_title)
         for card in self._make_keycard_cards(widget):
             layout.addWidget(card)
-        layout.addWidget(_group_title('运行', None, widget))
+        layout.addWidget(_group_title('运行设置', None, widget))
         for card in self._make_run_cards(widget):
             layout.addWidget(card)
-        layout.addWidget(_group_title('高级', None, widget))
+        layout.addSpacing(12)
         self.advanced_entry: NavigationEntryCard = NavigationEntryCard(FluentIcon.SETTING, '高级设置', widget)
         self.advanced_entry.clicked.connect(self._open_advanced_page)
         self.advanced_entry.add_action(self._make_reset_button(self.advanced_entry, _ADVANCED_KEYS, '全部恢复默认'))
@@ -540,9 +593,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         row = QHBoxLayout(card)
         row.setContentsMargins(16, 12, 20, 12)
         row.setSpacing(14)
-        self.advanced_back_button: PushButton = PushButton(FluentIcon.RETURN, '返回', card)
-        self.advanced_back_button.setToolTip('返回贝果计划设置')
-        self.advanced_back_button.setAccessibleName('返回贝果计划设置')
+        self.advanced_back_button = AdvancedBackButton(card)
         self.advanced_back_button.clicked.connect(self._close_advanced_page)
         row.addWidget(self.advanced_back_button, 0, Qt.AlignmentFlag.AlignVCenter)
         text = QVBoxLayout()
@@ -555,7 +606,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         title.addWidget(self._make_reset_button(card, _ADVANCED_KEYS, '全部恢复默认'), 0, Qt.AlignmentFlag.AlignVCenter)
         title.addStretch(1)
         text.addLayout(title)
-        self.advanced_page_hint: CaptionLabel = CaptionLabel('贝果计划 / 高级设置 · 带什么、卖什么、失败保护', card)
+        self.advanced_page_hint: CaptionLabel = CaptionLabel(card)
         self.advanced_page_hint.setWordWrap(True)
         text.addWidget(self.advanced_page_hint)
         row.addLayout(text, 1)
@@ -603,19 +654,23 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         title.addWidget(SubtitleLabel('贝果计划', card))
         self.page_pill: StatePill = StatePill(card)
         title.addWidget(self.page_pill, 0, Qt.AlignmentFlag.AlignVCenter)
-        title.addWidget(self._make_reset_button(card, _TRACKED_KEYS, '全部恢复默认'), 0, Qt.AlignmentFlag.AlignVCenter)
         title.addStretch(1)
         text.addLayout(title)
-        self.page_hint: CaptionLabel = CaptionLabel(card)
-        self.page_hint.setWordWrap(True)
-        text.addWidget(self.page_hint)
+        # 恢复按钮只在配置变动后出现，放在说明行以免在窄窗口挤出右侧编辑器入口。
+        details = QHBoxLayout()
+        details.addWidget(CaptionLabel('设置按账号和应用组分别保存。', card), 1)
+        details.addWidget(self._make_reset_button(card, _TRACKED_KEYS, '全部恢复默认'))
+        text.addLayout(details)
         row.addLayout(text, 1)
         help_button = TransparentPushButton('使用说明', card)
         help_button.clicked.connect(self._show_usage)
-        row.addWidget(help_button, 0, Qt.AlignmentFlag.AlignTop)
-        feedback_button = HyperlinkButton(usage.ISSUES_URL, '反馈与建议', card)
+        title.addWidget(help_button)
+        # HyperlinkButton 绑定网址后会自动跳转，必须留空以免绕过确认。
+        feedback_button = HyperlinkButton(card)
+        feedback_button.setText('反馈与建议')
+        feedback_button.clicked.connect(lambda: _confirm_feedback(self.window()))
         feedback_button.setToolTip('到 GitHub 提 issue，反馈问题或提功能建议')
-        row.addWidget(feedback_button, 0, Qt.AlignmentFlag.AlignTop)
+        title.addWidget(feedback_button)
         # 路线编辑器依赖源码目录与网页资源，打包运行时没有这些文件，只在源码模式提供入口。
         if os_utils.run_in_exe():
             hint_row = QHBoxLayout()
@@ -624,15 +679,17 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             icon = IconWidget(InfoBarIcon.INFORMATION, card)
             icon.setFixedSize(16, 16)
             hint_row.addWidget(icon)
-            hint_row.addWidget(CaptionLabel('集成启动器暂不支持路线编辑器。', card))
+            hint = CaptionLabel('集成启动器暂不支持路线编辑器。', card)
+            hint.setWordWrap(True)
+            hint_row.addWidget(hint)
             hint_widget = QWidget(card)
             hint_widget.setLayout(hint_row)
-            hint_widget.setFixedHeight(help_button.sizeHint().height())
-            row.addWidget(hint_widget, 0, Qt.AlignmentFlag.AlignTop)
+            hint_widget.setMinimumHeight(help_button.sizeHint().height())
+            title.addWidget(hint_widget)
         else:
             editor_button = PushButton('打开路线编辑器', card)
             editor_button.clicked.connect(self._open_route_editor)
-            row.addWidget(editor_button, 0, Qt.AlignmentFlag.AlignTop)
+            title.addWidget(editor_button)
         return card
 
     def is_advanced_page(self) -> bool:
@@ -669,11 +726,19 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         content = self.advanced_scroll.widget()
         if content is not None:
             content.adjustSize()
-        self.advanced_scroll.ensureWidgetVisible(self.sale_validation, 0, 24)
+        message = self.warehouse_sale_validation if self._is_warehouse_sell() else self.sale_validation
+        self.advanced_scroll.ensureWidgetVisible(message, 0, 24)
 
     def _close_advanced_page(self) -> None:
         """从高级设置二级页面返回主设置页。"""
         self._show_page(self.main_page, animate=True)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape and self.is_advanced_page():
+            self._close_advanced_page()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def changeEvent(self, event: QEvent) -> None:
         """从宿主页面栈弹出时重置回主设置页，下次打开从一级页开始。"""
@@ -686,35 +751,49 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             self.advanced_scroll.verticalScrollBar().setValue(0)
 
     def _make_target_cards(self, parent: QWidget) -> list[QWidget]:
-        """目标：三张模式选择卡，拉力分图策略表，以及单图模式用的地图与难度行。"""
-        modes = QWidget(parent)
-        row = QHBoxLayout(modes)
+        """调查入口：与游戏选图页同序的四张入口卡（城郊、雅努斯、黑水、拉力调查模式）及下方策略配置。"""
+        entries = QWidget(parent)
+        row = QHBoxLayout(entries)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
-        self.mode_cards: dict[str, ModeChoiceCard] = {
-            MODE_RUN: ModeChoiceCard(MODE_RUN, FluentIcon.GAME, BagelMode.RUN.value.ui_text, modes),
-            MODE_KEYCARD: ModeChoiceCard(MODE_KEYCARD, FluentIcon.HOME, BagelMode.KEYCARD.value.ui_text, modes),
-            MODE_RALLY: ModeChoiceCard(MODE_RALLY, FluentIcon.FLAG, BagelMode.RALLY.value.ui_text, modes),
-        }
-        for key, card in self.mode_cards.items():
-            card.clicked.connect(lambda value=key: self._on_mode_changed(value))
+        self.entry_cards: dict[str, ModeChoiceCard] = {}
+        for entry_name in SELECT_PAGE_MAPS:
+            title = '拉力调查' if entry_name == MAP_RALLY else entry_name
+            card = ModeChoiceCard(title, entries)
+            card.setAccessibleName(f'调查入口-{entry_name}')
+            card.clicked.connect(lambda value=entry_name: self._on_entry_changed(value))
             row.addWidget(card, 1)
+            self.entry_cards[entry_name] = card
+
+        self.single_header: QWidget = _group_title('调查设置', None, parent)
+        self.rally_header: QWidget = _group_title(
+            '首图策略', '搜完首图即退出，只保留安全箱物品', parent,
+        )
         self.rally_matrix: RallyMapMatrix = RallyMapMatrix(parent)
         self.rally_matrix.changed.connect(self._on_rally_modes_changed)
-        self.map_segment: ChoiceSegment = ChoiceSegment(
-            [(item.value.value, item.value.ui_text) for item in BagelMap], '地图', parent,
+
+        self.strategy_segment: ChoiceSegment = ChoiceSegment(
+            [(MODE_RUN, BagelMode.RUN.value.ui_text), (MODE_KEYCARD, BagelMode.KEYCARD.value.ui_text)],
+            '搜刮方式',
+            parent,
         )
+        self.strategy_segment.currentItemChanged.connect(self._on_strategy_changed)
+        self.strategy_card: SettingCardBase = _row_card(
+            FluentIcon.GAME, '搜刮方式', '', parent, [self.strategy_segment],
+        )
+
         self.difficulty_segment: ChoiceSegment = ChoiceSegment(
             [(item.value.value, item.value.ui_text) for item in BagelDifficulty], '挑战难度', parent,
         )
-        self.difficulty_fixed: BodyLabel = BodyLabel(KEYCARD_DIFFICULTY, parent)
-        self.map_card: SettingCardBase = _row_card(FluentIcon.GLOBE, '地图', '', parent, [self.map_segment])
+        self.difficulty_fixed: BodyLabel = BodyLabel(f'固定{KEYCARD_DIFFICULTY}', parent)
         self.difficulty_card: SettingCardBase = _row_card(
             FluentIcon.SPEED_HIGH, '挑战难度', '', parent, [self.difficulty_fixed, self.difficulty_segment],
         )
-        self.map_segment.currentItemChanged.connect(self._on_map_changed)
         self.difficulty_segment.currentItemChanged.connect(self._on_difficulty_changed)
-        return [modes, self.rally_matrix, self.map_card, self.difficulty_card]
+        return [
+            entries, self.single_header, self.rally_header,
+            self.rally_matrix, self.strategy_card, self.difficulty_card,
+        ]
 
     def _make_run_cards(self, parent: QWidget) -> list[QWidget]:
         """运行：结束条件三选一组合卡（按局数 / 指定时刻 / 运行时长）与自动出售开关。"""
@@ -734,12 +813,19 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         rounds_col.setSpacing(6)
         rounds_row = QHBoxLayout()
         rounds_row.setSpacing(8)
-        self.success_count: CountSpinBox = CountSpinBox(0, 1000, self.stop_rounds_pane)
-        self.success_count.setAccessibleName('成功局数上限')
-        rounds_row.addWidget(BodyLabel('成功局数上限', self.stop_rounds_pane))
+        self.limit_rounds: RadioButton = RadioButton('成功完成', self.stop_rounds_pane)
+        self.limit_rounds.setAccessibleName('达到目标局数后停止')
+        self.success_count: CountSpinBox = CountSpinBox(1, 1000, self.stop_rounds_pane)
+        self.success_count.setAccessibleName('目标成功局数')
+        self.unlimited_rounds: RadioButton = RadioButton('不限局数', self.stop_rounds_pane)
+        self.limit_rounds.toggled.connect(self.success_count.setEnabled)
+        self.limit_rounds.toggled.connect(self._save_round_limit)
+        self.success_count.valueChanged.connect(self._save_round_limit)
+        rounds_row.addWidget(self.limit_rounds)
         rounds_row.addWidget(self.success_count)
-        rounds_row.addWidget(BodyLabel('局', self.stop_rounds_pane))
-        rounds_row.addWidget(CaptionLabel('（0 为不限）', self.stop_rounds_pane))
+        rounds_row.addWidget(BodyLabel('局后停止', self.stop_rounds_pane))
+        rounds_row.addSpacing(24)
+        rounds_row.addWidget(self.unlimited_rounds)
         rounds_row.addStretch(1)
         rounds_col.addLayout(rounds_row)
 
@@ -797,7 +883,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.stop_condition_card, self.stop_condition_header = _panel_card(
             FluentIcon.STOP_WATCH,
             '结束条件',
-            '成功局数达到上限后结束',
+            '',
             parent,
             [self.stop_mode_segment],
             [self.stop_rounds_pane, self.stop_duration_pane, self.stop_clock_pane],
@@ -857,8 +943,25 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             self._time_setting = False
         self._sync_time_cards()
 
+    def _save_round_limit(self) -> None:
+        """不限局数仍保存为 0，输入框保留本次设置的正数，切回时可直接恢复。"""
+        if not self._config_loaded or self.config is None:
+            return
+        self.config.max_success_rounds = self.success_count.value() if self.limit_rounds.isChecked() else 0
+        self._refresh_stop_header()
+
+    def _refresh_stop_header(self) -> None:
+        """只解释当前选项的计数方式或停止时机。"""
+        if self.stop_mode_segment.currentRouteKey() != STOP_MODE_OFF:
+            hint = '到点后完成当前局再结束'
+        elif self.limit_rounds.isChecked():
+            hint = '走完路线并完成结算才算成功 1 局'
+        else:
+            hint = '连续失败达到上限时仍会停止'
+        self.stop_condition_header.setContent(hint)
+
     def _save_stop_clock(self) -> None:
-        """时刻输入变化即时保存，并刷新提示行与顶部启动检查。"""
+        """时刻输入变化即时保存，并刷新提示行与启动检查。"""
         if not self._config_loaded or self.config is None or self._time_setting:
             return
         self.config.stop_at_time = time_limit.format_clock(
@@ -867,7 +970,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self._refresh_time_hints()
 
     def _save_run_hours(self) -> None:
-        """运行时长输入变化即时保存，并刷新提示行与顶部启动检查。"""
+        """运行时长输入变化即时保存，并刷新提示行与启动检查。"""
         if not self._config_loaded or self.config is None or self._time_setting:
             return
         self.config.max_run_hours = self.max_run_hours.value()
@@ -892,12 +995,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
                 self.max_run_hours.setValue(hours)
         finally:
             self._time_setting = False
-        desc_map = {
-            STOP_MODE_OFF: '成功局数达到上限后结束',
-            STOP_MODE_DURATION: '从启动起算，到点跑完当前这局结束',
-            STOP_MODE_CLOCK: '到点跑完当前这局回入口结束',
-        }
-        self.stop_condition_header.setContent(desc_map.get(mode, desc_map[STOP_MODE_OFF]))
+        self._refresh_stop_header()
         self.stop_rounds_pane.setVisible(mode == STOP_MODE_OFF)
         self.stop_clock_pane.setVisible(mode == STOP_MODE_CLOCK)
         self.stop_duration_pane.setVisible(mode == STOP_MODE_DURATION)
@@ -905,7 +1003,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self._refresh_time_hints()
 
     def _time_limit_check_item(self, now: datetime | None = None) -> tuple[str, str] | None:
-        """为顶部启动检查生成结束条件提示：配置非法报 error，超过 12 小时或不足 5 分钟报 warn。"""
+        """为启动检查生成结束条件提示：配置非法报 error，超过 12 小时或不足 5 分钟报 warn。"""
         config = self.config
         if config is None or config.stop_mode == STOP_MODE_OFF:
             return None
@@ -922,7 +1020,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         return None
 
     def _refresh_time_hints(self) -> None:
-        """刷新指定时刻与运行时长的预计停止提示，并同步更新顶部启动检查。"""
+        """刷新指定时刻与运行时长的预计停止提示，并同步更新启动检查。"""
         config = self.config
         if config is None:
             return
@@ -990,7 +1088,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.keycard_reserve.setAccessibleName('每个房间保留')
         self.keycard_reserve.valueChanged.connect(lambda _value: self._refresh_status())
         reserve_card = _row_card(
-            FluentIcon.LIBRARY, '每个房间保留', '保留的卡不会用掉；0 为全部用掉',
+            FluentIcon.LIBRARY, '每个房间保留', '填 0 不保留',
             parent, [self.keycard_reserve, BodyLabel('张', parent)],
         )
         self.auto_buy_keycard: CardsOutSelector = CardsOutSelector(parent)
@@ -1052,7 +1150,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.rally_matrix.set_state(effective, availability, reasons)
 
     def _refresh_target(self) -> None:
-        """按配置刷新模式、拉力分图策略表、地图、难度的选中与置灰，开房卡行的显示，以及启动检查。"""
+        """按配置刷新四张调查入口卡、单图搜刮方式与难度或拉力分图策略表、开房卡区域与启动检查。"""
         if self.config is None:
             return
         mode = self.config.mode
@@ -1060,46 +1158,47 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         is_rally = self.config.is_rally
         if is_rally:
             self._sync_rally_modes()
+        else:
+            self._last_single_mode = mode
         uses_keycard = self.config.uses_keycard
         if uses_keycard:
             self._fill_room_list()
-        maps = self._allowed_maps()
-        difficulties = MODE_DIFFICULTIES[mode] if (is_keycard or is_rally) else self.config.map_difficulties
-        all_maps = tuple(item.value.value for item in BagelMap)
-        keycard_maps = tuple(name for name in all_maps if name in {room.map_id for room in self._rooms})
-        for key, card in self.mode_cards.items():
-            card.set_selected(key == mode)
-            if key == MODE_RALLY:
-                card.set_content(BagelMode.RALLY.value.desc, ('三图随机', f'固定{RALLY_DIFFICULTY}', '跑刀 / 开房卡'))
-            elif key == MODE_KEYCARD:
-                card.set_content(BagelMode.KEYCARD.value.desc, (
-                    ' / '.join(keycard_maps or (MODE_DEFAULT_MAPS[key],)),
-                    f'固定{KEYCARD_DIFFICULTY}',
-                ))
-            else:
-                card.set_content(BagelMode.RUN.value.desc, (
-                    ' / '.join(all_maps),
-                    ' / '.join(MODE_DIFFICULTIES[key]),
-                ))
+
+        keycard_maps = self._keycard_maps()
+        active_entry = self.config.entry_map_name
+        descriptions = {
+            MAP_OUTSKIRTS: '开房卡 · 跑刀需自录' if MAP_OUTSKIRTS in keycard_maps else '跑刀需自录',
+            MAP_JANUS: '跑刀 · 开房卡' if MAP_JANUS in keycard_maps else '跑刀 · 全难度',
+            MAP_BLACKWATER: '跑刀 · 开房卡' if MAP_BLACKWATER in keycard_maps else '跑刀 · 困难 / 高危',
+            MAP_RALLY: f'随机首图 · 固定{RALLY_DIFFICULTY}',
+        }
+        for entry_name, card in self.entry_cards.items():
+            card.set_selected(entry_name == active_entry)
+            card.description.setText(descriptions[entry_name])
+
+        self.single_header.setVisible(not is_rally)
+        self.rally_header.setVisible(is_rally)
         self.rally_matrix.setVisible(is_rally and self._rally_read_error is None)
-        self.map_card.setVisible(not is_rally)
+        self.strategy_card.setVisible(not is_rally)
         self.difficulty_card.setVisible(not is_rally)
-        self.map_segment.set_value(self.config.map_name)
-        self.difficulty_segment.set_value(self.config.run_difficulty)
-        disabled = [item.value.value for item in BagelMap if item.value.value not in maps]
-        map_reason = f'{"、".join(disabled)}还没有开房卡房间' if disabled else ''
-        self.map_segment.set_allowed(maps, map_reason)
+
+        if not is_rally:
+            map_name = self.config.map_name
+            has_rooms = map_name in keycard_maps
+            allowed_modes = (MODE_RUN, MODE_KEYCARD) if has_rooms else (MODE_RUN,)
+            self.strategy_segment.set_value(mode)
+            self.strategy_segment.set_allowed(allowed_modes, f'{map_name}当前没有开房卡房间')
+            self.strategy_card.setContent('消耗仓库中的门禁卡' if is_keycard else '')
+
+            difficulties = MODE_DIFFICULTIES[mode] if is_keycard else self.config.map_difficulties
+            self.difficulty_segment.set_value(self.config.run_difficulty)
+            self.difficulty_segment.set_allowed(difficulties, f'{map_name}可选{"、".join(difficulties)}')
+            self.difficulty_segment.setVisible(not is_keycard)
+            self.difficulty_fixed.setVisible(is_keycard)
+            value = DIFFICULTY_RECOMMENDED_VALUES[self.config.run_difficulty]
+            self.difficulty_card.setContent(f'推荐装备价值 {value}')
+
         self.keycard_title.setVisible(uses_keycard)
-        if is_keycard:
-            self.map_card.setContent('只能选有开房卡房间的地图')
-        else:
-            self.map_card.setContent('')
-        self.difficulty_segment.set_allowed(difficulties, f'{self.config.map_name}可选{"、".join(difficulties)}')
-        self.difficulty_segment.setVisible(not is_keycard and not is_rally)
-        self.difficulty_fixed.setVisible(is_keycard or is_rally)
-        difficulty = self.config.run_difficulty
-        value = DIFFICULTY_RECOMMENDED_VALUES[difficulty]
-        self.difficulty_card.setContent(f'推荐装备价值 {value}')
         for card in self.keycard_cards:
             card.setVisible(uses_keycard)
         self._refresh_buy_keycard_options()
@@ -1123,7 +1222,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
                     NON_HAZARD_ROUTE_HINT,
                 ))
         if self.auto_clean_switch.isChecked() and self.clean_mode.currentRouteKey() == CLEAN_MODE_CUSTOM:
-            validation, warnings = self._sale_messages(self.config.clean_steps)
+            validation, warnings = self._sale_messages(warehouse=self._is_warehouse_sell())
             if validation:
                 items.append(('error', f'自动出售：{validation}'))
             items.extend(('warn', f'自动出售：{text}') for text in warnings)
@@ -1285,31 +1384,19 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             log.error('贝果设置页读取房间清单失败', exc_info=True)
             self._rooms = []
 
-    def _allowed_maps(self) -> tuple[str, ...]:
-        """当前模式能选的地图：跑刀可选全部地图，开房卡只能选登记了房间的地图。
+    def _keycard_maps(self) -> set[str]:
+        """当前登记了开房卡房间的地图集合。"""
+        return {room.map_id for room in self._rooms}
 
-        一个房间都读不到时，开房卡只放开默认地图，启动检查会报出具体原因。
-        """
-        all_maps = tuple(item.value.value for item in BagelMap)
+    def _fit_keycard_map(self) -> str | None:
+        """手改配置让开房卡落在没有登记房间的地图时，自动改到第一张有房间的地图。"""
         if self.config is None or not self.config.is_keycard:
-            return all_maps
-        room_maps = {room.map_id for room in self._rooms}
-        maps = tuple(name for name in all_maps if name in room_maps)
-        return maps or (MODE_DEFAULT_MAPS[MODE_KEYCARD],)
-
-    def _fit_map(self) -> str | None:
-        """所选地图不在当前模式能选的范围内时，改成第一张能选的地图。
-
-        Returns:
-            改动前的地图；没有改动时返回 None。
-        """
-        if self.config is None:
             return None
-        maps = self._allowed_maps()
+        keycard_maps = [name for name in MAPS if name in self._keycard_maps()]
+        if not keycard_maps or self.config.map_name in keycard_maps:
+            return None
         previous = self.config.map_name
-        if previous in maps:
-            return None
-        self.config.map_name = maps[0]
+        self.config.map_name = keycard_maps[0]
         return previous
 
     def _fill_room_list(self) -> None:
@@ -1364,20 +1451,34 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.config.rally_map_modes = modes
         self._refresh_target()
 
-    def _on_mode_changed(self, mode: str) -> None:
-        """切换模式；切到开房卡时，所选地图没有房间就跳到第一张有房间的地图。"""
+    def _on_entry_changed(self, entry_name: str) -> None:
+        """点击四张调查入口卡之一：拉力直接切 rally（保留单图难度），单图切地图并按房间能力选搜刮方式。"""
         if not self._config_loaded or self.config is None:
             return
-        self.config.mode = mode
-        self._fit_map()
+        if entry_name == self.config.entry_map_name:
+            return
+        if entry_name == MAP_RALLY:
+            self.config.mode = MODE_RALLY
+            self._refresh_target()
+            return
+        was_rally = self.config.is_rally
+        target_mode = self._last_single_mode if was_rally else self.config.mode
+        # 城郊没有内置单图跑刀路线。仅切入时优先开房卡，加载配置时尊重已选的跑刀。
+        if entry_name not in self._keycard_maps():
+            target_mode = MODE_RUN
+        elif entry_name == MAP_OUTSKIRTS:
+            target_mode = MODE_KEYCARD
+        self.config.map_name = entry_name
+        self.config.mode = target_mode
         self._refresh_target()
 
-    def _on_map_changed(self, map_name: str) -> None:
-        """保存地图；开房卡模式下房间列表跟着换成这张图的房间。"""
-        if not self._config_loaded or self.config is None:
+    def _on_strategy_changed(self, strategy: str) -> None:
+        """单图下切换跑刀或开房卡。"""
+        if not self._config_loaded or self.config is None or self.config.is_rally:
             return
-        self.config.map_name = map_name
-        self._fill_room_list()
+        if strategy == MODE_KEYCARD and self.config.map_name not in self._keycard_maps():
+            return
+        self.config.mode = strategy
         self._refresh_target()
 
     def _on_rooms_changed(self, room_ids: list[str]) -> None:
@@ -1388,7 +1489,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self._refresh_status()
 
     def _on_difficulty_changed(self, difficulty: str) -> None:
-        """保存跑刀难度；选困难或常规时弹出 10 秒倒计时路线切换提醒。开房卡与拉力固定高危，不写入。"""
+        """保存跑刀难度。雅努斯幻境选困难或常规时提醒切换路线。开房卡与拉力固定高危，不写入。"""
         if not self._config_loaded or self.config is None or self.config.is_keycard or self.config.is_rally:
             return
         self.config.difficulty = difficulty
@@ -1409,7 +1510,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         )
         skip_card = _row_card(
             FluentIcon.FILTER, '低出货跳过',
-            '出货格数少的容器不搜：机械保险箱和数据机箱 3 格以内，公文包 1 格',
+            '机械保险箱和数据机箱 ≤ 3 格，公文包 1 格',
             parent, [self.skip_low_yield],
         )
         return [blueprint_card, skip_card, self._make_low_priority_card(parent)]
@@ -1419,17 +1520,12 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.low_priority_selector: SchemeSelector = SchemeSelector('低优先级物品方案', parent)
         self.low_priority_selector.state_changed.connect(self._on_low_priority_mode_changed)
         self.low_priority_default: QWidget
-        self.low_priority_default, default = _group_body(parent, _ROW_TEXT_LEFT)
-        default_label = CaptionLabel('默认：' + '；'.join(
-            f'{name} {_quality_text(qualities)}' for name, qualities in DEFAULT_LOW_PRIORITY_ITEMS.items()
-        ), self.low_priority_default)
-        default_label.setWordWrap(True)
-        default.addWidget(default_label)
+        self.low_priority_default, _ = _default_item_scope(parent, DEFAULT_LOW_PRIORITY_ITEMS)
         self.low_priority_custom: QWidget
         self.low_priority_custom, custom = _group_body(parent, _ROW_TEXT_LEFT)
         custom.setSpacing(10)
         hint = CaptionLabel(
-            '选中的物品先进背包，最后安全箱有空位再放入。点字母选中或取消。',
+            '点击品质字母可选中或取消。',
             self.low_priority_custom,
         )
         hint.setWordWrap(True)
@@ -1443,7 +1539,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             self.low_priority_ladders[name] = ladder
         custom.addWidget(ladder_flow(list(self.low_priority_ladders.values()), self.low_priority_custom))
         card, _header = _panel_card(
-            FluentIcon.UNPIN, '低优先级物品', '不挤占安全箱', parent,
+            FluentIcon.UNPIN, '低优先级物品', '先放背包，安全箱有空位再放入', parent,
             [self.low_priority_selector], [self.low_priority_default, self.low_priority_custom],
         )
         return card
@@ -1517,69 +1613,71 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.failure_count.setAccessibleName('连续失败次数')
         self.failure_count.valueChanged.connect(lambda _value: self._refresh_summaries())
         return [_row_card(
-            FluentIcon.HISTORY, '连续失败上限', '连续失败到上限就结束；成功一局清零',
+            FluentIcon.HISTORY, '连续失败上限', '成功一局后清零',
             parent, [self.failure_count, BodyLabel('次', parent)],
         )]
 
+    def _is_warehouse_sell(self) -> bool:
+        """当前是否选中「批量出售」。"""
+        return self.sell_mode_selector.currentRouteKey() == SELL_MODE_WAREHOUSE
+
     def _make_sale_cards(self, parent: QWidget) -> list[QWidget]:
-        """卖什么：出售间隔与出售范围；自动出售关闭时显示提示卡。开关在主设置页「运行」里。"""
+        """卖什么：出售方式（仅卖本局 / 批量出售）、批量出售间隔与出售范围；开关在主设置页「运行设置」里。"""
+        self.sell_mode_selector: ChoiceSegment = ChoiceSegment(
+            [(mode.value.value, mode.value.ui_text) for mode in BagelSellMode], '出售方式', parent,
+        )
+        self.sell_mode_selector.setFixedWidth(200)
+        self.sell_mode_selector.set_value(SELL_MODE_SAFE)
+        self.sell_mode_selector.currentItemChanged.connect(self._on_sell_mode_changed)
+        self.sale_mode_card: SettingCardBase = _row_card(
+            FluentIcon.SYNC, '出售方式', BagelSellMode.SAFE.value.desc, parent, [self.sell_mode_selector],
+        )
         self.sell_interval: CountSpinBox = CountSpinBox(1, 999, parent)
         self.sell_interval.setAccessibleName('出售间隔')
         self.sell_interval.valueChanged.connect(lambda _value: self._refresh_clean_options())
-        self.sell_interval_card: SettingCardBase = _row_card(
-            FluentIcon.SYNC, '出售间隔', '失败局带回物品也计入', parent,
+        self.sale_interval_card: SettingCardBase = _row_card(
+            FluentIcon.HISTORY,
+            '出售间隔',
+            '满仓或最后一局结束时会自动补卖',
+            parent,
             [BodyLabel('每入仓', parent), self.sell_interval, BodyLabel('次批量出售一次', parent)],
+            _ROW_INDENT,
         )
         self.clean_mode: SchemeSelector = SchemeSelector('出售方案', parent)
         self.clean_mode.state_changed.connect(self._on_clean_mode_changed)
         self.default_scope: QWidget = self._make_default_scope(parent)
         self.custom_scope: QWidget = self._make_custom_scope(parent)
+        self.warehouse_default_scope: QWidget = self._make_warehouse_default_scope(parent)
+        self.warehouse_custom_scope: QWidget = self._make_warehouse_custom_scope(parent)
         self.sale_scope_card: SimpleCardWidget
-        self.sale_scope_header: SettingCardBase
-        self.sale_scope_card, self.sale_scope_header = _panel_card(
+        self.sale_scope_card, _ = _panel_card(
             FluentIcon.TAG, '出售范围', '', parent,
-            [self.clean_mode], [self.default_scope, self.custom_scope],
+            [self.clean_mode],
+            [self.default_scope, self.custom_scope, self.warehouse_default_scope, self.warehouse_custom_scope],
         )
         self.sale_disabled_card: SettingCardBase = _row_card(
-            FluentIcon.TAG, '自动出售已关闭', '在主设置页「运行」中开启后可配置出售间隔与范围', parent, [],
+            FluentIcon.TAG, '自动出售已关闭', '在主设置页「运行设置」中开启后可配置出售方式与范围', parent, [],
         )
-        return [self.sell_interval_card, self.sale_scope_card, self.sale_disabled_card]
+        return [self.sale_mode_card, self.sale_interval_card, self.sale_scope_card, self.sale_disabled_card]
 
     def _make_default_scope(self, parent: QWidget) -> QWidget:
-        """默认方案：一张步骤表和一行保留说明，步骤与实际出售共用业务常量。"""
-        widget, column = _group_body(parent, _ROW_TEXT_LEFT)
-        table = QGridLayout()
-        table.setHorizontalSpacing(16)
-        table.setVerticalSpacing(12)
-        table.setColumnStretch(1, 1)
-        table.setColumnStretch(2, 1)
-        for index, title in enumerate(('执行顺序', '物品类型', '品质')):
-            table.addWidget(CaptionLabel(title, widget), 0, index)
-        for row, (types, qualities) in enumerate(DEFAULT_CLEAN_STEPS, start=1):
-            table.addWidget(CaptionLabel(f'第 {row} 步', widget), row, 0)
-            labels = tuple(f'{name}（{CLEAN_TYPE_NOTES[name]}）' if name in CLEAN_TYPE_NOTES else name for name in types)
-            table.addWidget(tag_row(labels, widget), row, 1)
-            table.addWidget(tag_row(qualities, widget), row, 2)
-        column.addLayout(table)
+        """仅卖本局默认方案：展示默认出售的本局物品与明确不卖的范围。"""
+        widget, column = _default_item_scope(parent, DEFAULT_SELL_ITEMS)
         label = QualityHintLabel(
-            '不卖：金色蓝图、', 'Z', ' 品质、装备、战术道具、门禁卡', widget,
+            '不卖：', 'Z', ' 品质、装备、战术道具、蓝图、门禁卡、数据存盘', widget,
         )
         label.setWordWrap(True)
         column.addWidget(label)
         return widget
 
     def _make_custom_scope(self, parent: QWidget) -> QWidget:
-        """自定义出售：每种类型一排品质阶梯，下面是无法启动的原因和风险提示。"""
+        """仅卖本局按物品类型显示可选品质。"""
         widget, layout = _group_body(parent, _ROW_TEXT_LEFT)
         layout.setSpacing(10)
-        hint = CaptionLabel(
-            '点字母选中或取消', widget,
-        )
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+        layout.addWidget(CaptionLabel('点击品质字母可选中或取消。', widget))
         self.sale_ladders: dict[str, QualityLadder] = {}
-        for name in CLEAN_TYPES:
-            ladder = QualityLadder(name, widget, CLEAN_TYPE_NOTES.get(name, ''))
+        for name in SELL_TYPES:
+            ladder = QualityLadder(name, widget)
             ladder.quality_clicked.connect(
                 lambda quality, item_type=name: self._on_sale_clicked(item_type, quality)
             )
@@ -1595,102 +1693,225 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         layout.addWidget(self.sale_warning)
         return widget
 
+    def _make_warehouse_default_scope(self, parent: QWidget) -> QWidget:
+        """批量出售（旧版）默认方案：两步仓库快速选择步骤表与保留说明。"""
+        widget, column = _group_body(parent, _ROW_TEXT_LEFT)
+        column.setSpacing(10)
+        table = QGridLayout()
+        table.setHorizontalSpacing(16)
+        table.setVerticalSpacing(10)
+        table.setColumnStretch(1, 1)
+        table.setColumnStretch(2, 1)
+        for index, title in enumerate(('执行顺序', '物品类型', '品质')):
+            table.addWidget(CaptionLabel(title, widget), 0, index)
+        for row, (types, qualities) in enumerate(DEFAULT_CLEAN_STEPS, start=1):
+            table.addWidget(CaptionLabel(f'第 {row} 步', widget), row, 0)
+            labels = tuple(f'{name}（{CLEAN_TYPE_NOTES[name]}）' if name in CLEAN_TYPE_NOTES else name for name in types)
+            table.addWidget(tag_row(labels, widget), row, 1)
+            table.addWidget(tag_row(qualities, widget), row, 2)
+        column.addLayout(table)
+        label = QualityHintLabel(
+            '不卖：金色蓝图、', 'Z', ' 品质、装备、战术道具、门禁卡、数据存盘', widget,
+        )
+        label.setWordWrap(True)
+        column.addWidget(label)
+        return widget
+
+    def _make_warehouse_custom_scope(self, parent: QWidget) -> QWidget:
+        """批量出售（旧版）自定义方案：六类仓库快速选择品质阶梯、合并步数与风险警告。"""
+        widget, layout = _group_body(parent, _ROW_TEXT_LEFT)
+        layout.setSpacing(10)
+        layout.addWidget(CaptionLabel('点击品质字母可选中或取消。', widget))
+        self.warehouse_sale_ladders: dict[str, QualityLadder] = {}
+        for name in CLEAN_TYPES:
+            ladder = QualityLadder(name, widget, CLEAN_TYPE_NOTES.get(name, ''))
+            ladder.quality_clicked.connect(
+                lambda quality, item_type=name: self._on_warehouse_sale_clicked(item_type, quality)
+            )
+            self.warehouse_sale_ladders[name] = ladder
+        layout.addWidget(ladder_flow(list(self.warehouse_sale_ladders.values()), widget))
+        self.warehouse_sale_steps_hint: CaptionLabel = CaptionLabel(widget)
+        self.warehouse_sale_steps_hint.setWordWrap(True)
+        layout.addWidget(self.warehouse_sale_steps_hint)
+        self.warehouse_sale_validation: BodyLabel = BodyLabel(widget)
+        self.warehouse_sale_validation.setWordWrap(True)
+        self.warehouse_sale_validation.setTextColor('#a4262c', '#f0b6bb')
+        layout.addWidget(self.warehouse_sale_validation)
+        self.warehouse_sale_warning: CaptionLabel = CaptionLabel(widget)
+        self.warehouse_sale_warning.setWordWrap(True)
+        self.warehouse_sale_warning.setTextColor('#805000', '#e9c986')
+        layout.addWidget(self.warehouse_sale_warning)
+        return widget
+
+    def _sell_items(self) -> dict[str, tuple[str, ...]]:
+        """当前仅卖本局自定义出售范围；手改成非对象时按空处理，启动校验会拦下。"""
+        value = {} if self.config is None else self.config.sell_items
+        return dict(value) if type(value) is dict else {}
+
+    def _warehouse_clean_steps(self) -> list[BagelCleanStep]:
+        """当前批量出售自定义步骤；格式异常时返回空，启动校验会拦下。"""
+        if self.config is None:
+            return []
+        try:
+            return self.config.clean_steps
+        except ValueError:
+            return []
+
+    def _on_sell_mode_changed(self, mode: str) -> None:
+        """批量出售会处理已有库存，必须先确认再写配置。"""
+        if not self._config_loaded or self.config is None or mode == self.config.sell_mode:
+            return
+        if mode == SELL_MODE_WAREHOUSE:
+            dialog = MessageBox(
+                '切换到批量出售？',
+                '将出售整个仓库中符合条件的物品。',
+                self.window(),
+            )
+            dialog.contentLabel.setTextColor('#a4262c', '#f0b6bb')
+            dialog.yesButton.setText('切换到批量出售')
+            dialog.cancelButton.setText('保留仅卖本局')
+            dialog.cancelButton.setFocus()
+            accepted = dialog.exec()
+            dialog.deleteLater()
+            if not accepted:
+                self.sell_mode_selector.set_value(self.config.sell_mode)
+                return
+        self.config.sell_mode = mode
+        self._on_clean_mode_changed(True)
+
     def _on_clean_mode_changed(self, user_changed: bool) -> None:
-        """只有用户主动切到自定义且从未保存步骤时才填入默认方案。"""
+        """只有用户主动切到自定义且对应方式从未保存范围时才填入默认方案。"""
         if (
             user_changed
             and self._config_loaded
             and self.config is not None
             and self.clean_mode.currentRouteKey() == CLEAN_MODE_CUSTOM
-            and 'clean_steps' not in self.config.data
         ):
-            self.config.clean_steps = [BagelCleanStep(types, qualities) for types, qualities in DEFAULT_CLEAN_STEPS]
+            if self._is_warehouse_sell():
+                if 'clean_steps' not in self.config.data:
+                    # 新建仓库步骤前先初始化本局范围，避免把新配置当作旧版迁移。
+                    if 'sell_items' not in self.config.data:
+                        self.config.sell_items = dict(DEFAULT_SELL_ITEMS)
+                    self.config.clean_steps = [
+                        BagelCleanStep(types, qualities) for types, qualities in DEFAULT_CLEAN_STEPS
+                    ]
+            elif 'sell_items' not in self.config.data and 'clean_steps' not in self.config.data:
+                self.config.sell_items = dict(DEFAULT_SELL_ITEMS)
         self._refresh_clean_options()
 
     def _on_sale_clicked(self, item_type: str, quality: str) -> None:
-        """选中或取消一个品质，再按品质合并成步骤保存。"""
+        """仅卖本局模式：选中或取消一个出售品质，整份保存到 ``sell_items``。"""
         if not self._config_loaded or self.config is None:
             return
-        sets = {name: group.qualities for group in scope_groups(self.config.clean_steps) for name in group.types}
+        items = self._sell_items()
+        items[item_type] = _toggled(items.get(item_type, ()), quality)
+        self.config.sell_items = items
+        self._refresh_clean_options()
+
+    def _on_warehouse_sale_clicked(self, item_type: str, quality: str) -> None:
+        """批量出售模式：选中或取消一个品质，再按品质合并成步骤保存到 ``clean_steps``。"""
+        if not self._config_loaded or self.config is None:
+            return
+        # 首次编辑仓库步骤之前冻结升级时继承的本局范围，避免新增仓库筛选扩大本局出售范围。
+        if 'sell_items' not in self.config.data:
+            self.config.sell_items = self._sell_items()
+        sets = {name: group.qualities for group in scope_groups(self._warehouse_clean_steps()) for name in group.types}
         sets[item_type] = _toggled(sets.get(item_type, ()), quality)
         self.config.clean_steps = scope_groups([
             BagelCleanStep((name,), qualities) for name, qualities in sets.items() if qualities
         ])
         self._refresh_clean_options()
 
-    def _sale_messages(self, steps: list[BagelCleanStep]) -> tuple[str, list[str]]:
-        """自定义出售的提示：无法启动的原因（没有就是空串），以及会卖红色物品或蓝图的警告。"""
-        incomplete = [
-            str(index + 1)
-            for index, step in enumerate(steps)
-            if not step.types or not step.qualities
-        ]
-        if incomplete:
-            validation = '出售范围不完整，无法启动。重新点选品质或改用默认'
-        elif not steps:
-            validation = '还没选要卖的品质，无法启动'
-        else:
-            validation = ''
-        protected = KEYCARD_KEEP_TYPES if self.config is not None and self.config.uses_keycard else ()
-
-        def sells(name: str, quality: str) -> bool:
-            return name not in protected and any(name in step.types and quality in step.qualities for step in steps)
-
-        warnings: list[str] = []
-        z_types = '、'.join(name for name in CLEAN_TYPES if sells(name, 'Z'))
-        if z_types:
-            warnings.append(f'红色（Z）「{z_types}」会被出售，请注意确认。')
-        # 「其他」类型包含蓝图：S 品质为金色蓝图，Z 品质为红色蓝图。
-        blueprint_colors = '和'.join(
-            color for quality, color in (('S', '金色'), ('Z', '红色'))
-            if sells('其他', quality)
-        )
-        if blueprint_colors:
-            warnings.append(f'{blueprint_colors}蓝图会被出售，请注意确认。')
-        return validation, warnings
+    def _sale_messages(self, *, warehouse: bool) -> tuple[str, list[str]]:
+        """与正式启动共用自定义范围校验，提醒只列出实际可能出售的物品。"""
+        if self.config is None:
+            return '', []
+        try:
+            self.config.validate_sale_scope(warehouse=warehouse)
+        except EmptySaleScopeError:
+            return '还没选要卖的品质，无法启动', []
+        except ValueError:
+            return '出售范围不完整，无法启动。重新点选品质或改用默认', []
+        items = sell_items_from_steps(self._warehouse_clean_steps()) if warehouse else self._sell_items()
+        return '', usage.sale_warnings(items, warehouse=warehouse, uses_keycard=self.config.uses_keycard)
 
     def _refresh_clean_options(self) -> None:
         """刷新出售区的可见部分、各类型阶梯与提示，再刷新摘要和启动检查。"""
         enabled = self.auto_clean_switch.isChecked()
+        warehouse = self._is_warehouse_sell()
         custom = self.clean_mode.currentRouteKey() == CLEAN_MODE_CUSTOM
-        self.sell_interval_card.setVisible(enabled)
+        self.sale_mode_card.setVisible(enabled)
+        self.sale_mode_card.setContent(
+            BagelSellMode.WAREHOUSE.value.desc if warehouse else BagelSellMode.SAFE.value.desc
+        )
+        self.sale_interval_card.setVisible(enabled and warehouse)
         self.sale_scope_card.setVisible(enabled)
         self.sale_disabled_card.setVisible(not enabled)
-        self.sale_scope_header.setContent(
-            BagelCleanMode.CUSTOM.value.desc if custom else '按默认两步方案出售，保留金色蓝图'
-        )
-        self.default_scope.setVisible(not custom)
-        self.custom_scope.setVisible(custom)
-        steps = [] if self.config is None else self.config.clean_steps
-        sets = {name: group.qualities for group in scope_groups(steps) for name in group.types}
+        self.default_scope.setVisible(not warehouse and not custom)
+        self.custom_scope.setVisible(not warehouse and custom)
+        self.warehouse_default_scope.setVisible(warehouse and not custom)
+        self.warehouse_custom_scope.setVisible(warehouse and custom)
+
         uses_keycard = self.config is not None and self.config.uses_keycard
-        keep_label = '开房卡模式不卖' if (self.config is not None and self.config.is_keycard) else '拉力开房卡不卖'
+        keep_label = '开房卡不卖'
+
+        items = self._sell_items()
         for name, ladder in self.sale_ladders.items():
-            qualities = sets.get(name, ())
+            qualities = items.get(name, ())
             keep = uses_keycard and name in KEYCARD_KEEP_TYPES
             ladder.setEnabled(not keep)
             if keep:
-                # 不显示已存的品质：填色会被读成「要卖」。切回跑刀时恢复显示。
                 ladder.set_state((), keep_label)
             else:
-                ladder.set_state(qualities, _sale_text(qualities), warn='Z' in qualities)
-        validation, warnings = self._sale_messages(steps)
-        # 仅在新增错误时定位，避免刷新配置或修改其他分组时反复抢走滚动位置。
-        previous_error = self._sale_error
-        self._sale_error = enabled and custom and bool(validation)
+                warn = 'Z' in qualities or (name in usage.WARN_FROM_S and 'S' in qualities)
+                ladder.set_state(qualities, _sale_text(qualities), warn=warn)
+        validation, warnings = self._sale_messages(warehouse=False)
         self.sale_validation.setText(validation)
         self.sale_validation.setVisible(bool(validation))
         self.sale_warning.setText('\n'.join(warnings))
         self.sale_warning.setVisible(bool(warnings))
+
+        steps = self._warehouse_clean_steps()
+        groups = scope_groups(steps)
+        sets = {name: group.qualities for group in groups for name in group.types}
+        for name, ladder in self.warehouse_sale_ladders.items():
+            qualities = sets.get(name, ())
+            keep = uses_keycard and name in KEYCARD_KEEP_TYPES
+            ladder.setEnabled(not keep)
+            if keep:
+                ladder.set_state((), keep_label)
+            else:
+                warn = 'Z' in qualities or (name in ('其他', '门禁卡') and 'S' in qualities)
+                ladder.set_state(qualities, _sale_text(qualities), warn=warn)
+        w_validation, w_warnings = self._sale_messages(warehouse=True)
+        hint = ''
+        if self.config is not None and warehouse and custom and not w_validation:
+            count = len(self.config.clean_filter_groups())
+            hint = f'仓库批量出售将执行 {count} 步' if count else '开房卡不卖门禁卡，本次没有可执行的出售步骤'
+        self.warehouse_sale_steps_hint.setText(hint)
+        self.warehouse_sale_steps_hint.setVisible(bool(hint))
+        self.warehouse_sale_validation.setText(w_validation)
+        self.warehouse_sale_validation.setVisible(bool(w_validation))
+        self.warehouse_sale_warning.setText('\n'.join(w_warnings))
+        self.warehouse_sale_warning.setVisible(bool(w_warnings))
+        previous_error = self._sale_error
+        self._sale_error = enabled and custom and bool(w_validation if warehouse else validation)
         self._refresh_summaries()
         self._refresh_status()
         if self._sale_error and not previous_error:
             self._reveal_sale_error()
 
+    def _is_key_modified(self, key: str) -> bool:
+        """判断单个策略键是否偏离默认；仅卖本局模式下忽略隐藏的出售间隔。"""
+        assert self.config is not None
+        if key == 'sell_interval' and not self.config.is_warehouse_sell:
+            return False
+        return getattr(self.config, key) != STRATEGY_DEFAULTS[key]
+
     def _modified(self, keys: tuple[str, ...]) -> int:
         """``keys`` 里与默认值不同的设置个数。"""
         assert self.config is not None
-        return sum(getattr(self.config, key) != STRATEGY_DEFAULTS[key] for key in keys)
+        return sum(self._is_key_modified(key) for key in keys)
 
     def _refresh_summaries(self) -> None:
         """刷新自动出售行、高级设置入口与二级页、三个分组和页头的摘要与状态胶囊。"""
@@ -1700,7 +1921,10 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         enabled = config.auto_clean_warehouse is True
         if enabled:
             scope = '自定义范围' if config.clean_mode == CLEAN_MODE_CUSTOM else '默认范围'
-            sale_summary = f'每入仓 {config.sell_interval} 次批量出售一次 · {scope}'
+            if config.is_warehouse_sell:
+                sale_summary = f'每入仓 {config.sell_interval} 次批量出售 · {scope}'
+            else:
+                sale_summary = f'仅卖本局 · {scope}'
         else:
             sale_summary = '只入仓，不出售'
         self.sale_card.setContent(sale_summary)
@@ -1726,23 +1950,19 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         elif changed:
             self.advanced_entry.summary.set_full_text(f'{"、".join(changed)}有改动')
         else:
-            self.advanced_entry.summary.set_full_text('带什么 · 卖什么 · 失败保护　一般不用改')
+            self.advanced_entry.summary.set_full_text('带什么 · 卖什么 · 失败保护')
         advanced_modified = self._modified(_ADVANCED_KEYS)
         self.advanced_entry.pill.set_modified_count(advanced_modified)
         self.advanced_page_pill.set_modified_count(advanced_modified)
-        if changed:
-            self.advanced_page_hint.setText(f'贝果计划 / 高级设置 · {"、".join(changed)}有改动')
-        else:
-            self.advanced_page_hint.setText('贝果计划 / 高级设置 · 带什么、卖什么、失败保护')
+        self.advanced_page_hint.setVisible(bool(changed))
+        self.advanced_page_hint.setText('、'.join(changed))
         for button, keys in self._reset_buttons:
             button.setVisible(self._modified(keys) > 0)
         total = self._modified(_TRACKED_KEYS)
         if total:
             self.page_pill.set_state(f'已修改 {total} 项', 'warn')
-            self.page_hint.setText('按账号和应用组分别保存。')
         else:
             self.page_pill.set_state('默认设置', 'ok')
-            self.page_hint.setText('按账号和应用组分别保存。默认设置可直接随一条龙运行。')
 
     def _make_reset_button(self, parent: QWidget, keys: tuple[str, ...], text: str = '恢复默认') -> HyperlinkButton:
         """「恢复默认」按钮：把 ``keys`` 里改过的设置改回 ``STRATEGY_DEFAULTS``；没有改动时隐藏。"""
@@ -1758,7 +1978,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         if not self._config_loaded or self.config is None:
             return
         config = self.config
-        changed = [key for key in keys if getattr(config, key) != STRATEGY_DEFAULTS[key]]
+        changed = [key for key in keys if self._is_key_modified(key)]
         if not changed:
             return
         if len(changed) > 1:
@@ -1804,32 +2024,10 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
     def init_config(self) -> None:
         """加载时阻断保存信号，旧的异步加载由适配器代次机制丢弃。"""
         self._config_loaded = False
-        self.config = self.ctx.run_context.get_config(
-            app_id=APP_ID,
-            instance_idx=self.ctx.current_instance_idx,
-            group_id=self.group_id,
-        )
-        self.blueprint_priority.init_with_adapter(
-            get_prop_adapter(self.config, 'blueprint_priority'),
-        )
-        self.skip_low_yield.init_with_adapter(
-            get_prop_adapter(self.config, 'skip_low_yield'),
-        )
-        problem = self.config.stored_mode_map_problem()
-        if problem is not None:
-            # 手改配置写进了不认识的值：把界面按默认显示的值写回，启动校验才放行。
-            log.warning('贝果设置：%s，已改回 %s · %s', problem, self.config.mode, self.config.map_name)
-            self.config.mode = self.config.mode
-            self.config.map_name = self.config.map_name
-        self._read_rooms()
-        previous = self._fit_map()
-        if previous is not None:
-            # 开房卡存了一张没有房间的地图（手改配置）：改到第一张有房间的地图。
-            log.warning('贝果设置：开房卡没有%s的房间，已改到 %s', previous, self.config.map_name)
-        self._fill_room_list()
-        self._normalize_time_settings()
-        for control, field in (
-            (self.success_count, 'max_success_rounds'),
+        self._page_stack.setEnabled(False)
+        bindings = (
+            (self.blueprint_priority, 'blueprint_priority'),
+            (self.skip_low_yield, 'skip_low_yield'),
             (self.failure_count, 'max_consecutive_failures'),
             (self.sell_interval, 'sell_interval'),
             (self.auto_clean_switch, 'auto_clean_warehouse'),
@@ -1838,10 +2036,55 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             (self.keycard_reserve, 'keycard_reserve'),
             (self.auto_buy_keycard, 'auto_buy_keycard'),
             (self.buy_keycard_limit, 'buy_keycard_limit'),
-        ):
+        )
+        # 先解除所有旧绑定，连同尚未执行的异步加载一起作废。
+        for control, _ in bindings:
             control.setEnabled(False)
+            control.init_with_adapter(None)
+        previous_config = self.config
+        self.config = None
+        config = self.ctx.run_context.get_config(
+            app_id=APP_ID,
+            instance_idx=self.ctx.current_instance_idx,
+            group_id=self.group_id,
+        )
+        rounds = config.max_success_rounds
+        try:
+            config.check_success_rounds(rounds)
+        except ValueError:
+            self._page_stack.hide()
+            self._config_error.show()
+            return
+        self.config = config
+        if previous_config is not self.config:
+            self._last_single_mode = MODE_RUN
+        problem = self.config.stored_mode_map_problem()
+        if problem is not None:
+            # 手改配置写进了不认识的值：把界面按默认显示的值写回，启动校验才放行。
+            log.warning('贝果设置：%s，已改回 %s · %s', problem, self.config.mode, self.config.map_name)
+            self.config.mode = self.config.mode
+            self.config.map_name = self.config.map_name
+        self._read_rooms()
+        previous = self._fit_keycard_map()
+        if previous is not None:
+            # 开房卡存了一张没有房间的地图（手改配置）：改到第一张有房间的地图。
+            log.warning('贝果设置：开房卡没有%s的房间，已改到 %s', previous, self.config.map_name)
+        self._normalize_time_settings()
+        sell_mode = self.config.get('sell_mode', DEFAULT_SELL_MODE)
+        if type(sell_mode) is not str or sell_mode not in SELL_MODES:
+            self.config.sell_mode = DEFAULT_SELL_MODE
+            log.warning('贝果设置：出售方式无法识别，已改回「仅卖本局」')
+        # 切换账号或应用组时，不能把上一个账号的目标带到「不限局数」的输入框中。
+        self.success_count.setValue(rounds or 1)
+        self.success_count.setEnabled(rounds != 0)
+        (self.limit_rounds if rounds else self.unlimited_rounds).setChecked(True)
+        self.sell_mode_selector.set_value(self.config.sell_mode)
+        for control, field in bindings:
             control.init_with_adapter(get_prop_adapter(self.config, field))
         self._refresh_target()
         self._refresh_low_priority()
         self._config_loaded = True
         self._sync_time_cards()
+        self._config_error.hide()
+        self._page_stack.setEnabled(True)
+        self._page_stack.show()

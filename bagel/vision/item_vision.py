@@ -209,6 +209,16 @@ def identify_type(screen: MatLike, center: Point, quality: str | None = None) ->
         center: 格子中心。
         quality: 已识别的品质；为 None 且命中迷宫存盘角标时自动读取底色品质。
     """
+    item_type = identify_badge(screen, center)
+    if item_type == ITEM_TYPE_MAZE_DISK:
+        actual_quality = identify_quality(screen, center) if quality is None else quality
+        if actual_quality not in MAZE_DISK_PICKUP_QUALITIES:
+            return ITEM_TYPE_OTHER
+    return item_type
+
+
+def identify_badge(screen: MatLike, center: Point) -> str:
+    """根据 RGB 截图的格子角标返回类型，未命中返回其他。结算不套用局内拾取的品质限制。"""
     crop = _badge_search_crop(screen, center)
     if crop is None:
         return ITEM_TYPE_OTHER
@@ -223,10 +233,6 @@ def identify_type(screen: MatLike, center: Point, quality: str | None = None) ->
             best_type = item_type
     if best_score < _BADGE_MATCH_MIN:
         return ITEM_TYPE_OTHER
-    if best_type == ITEM_TYPE_MAZE_DISK:
-        actual_quality = identify_quality(screen, center) if quality is None else quality
-        if actual_quality not in MAZE_DISK_PICKUP_QUALITIES:
-            return ITEM_TYPE_OTHER
     return best_type
 
 

@@ -9,7 +9,6 @@ from PySide6 import QtCore
 from PySide6.QtCore import (
     QPointF,
     QRectF,
-    QSize,
     Qt,
     Signal,
 )
@@ -60,14 +59,11 @@ from qfluentwidgets import (
 )
 from qfluentwidgets.components.settings.expand_setting_card import GroupSeparator
 
-from ..config import (
-    BagelCleanMode,
-    BagelCleanStep,
-)
+from ..config import BagelCleanMode
 from ..defs import (
     CLEAN_MODE_DEFAULT,
     CLEAN_QUALITIES,
-    CLEAN_TYPES,
+    ITEM_QUALITIES,
     MAPS,
     MAX_RUN_HOURS,
     MIN_RUN_HOURS,
@@ -113,13 +109,21 @@ class QualityHintLabel(CaptionLabel):
         )
 
 
-class CountSpinBox(SpinBox, AdapterInitMixin):
+class _SettingAdapter(AdapterInitMixin):
+    """切换账号解除绑定后，丢弃框架排队的空默认值，保持控件禁用。"""
+
+    def _apply_adapter_value(self, value: object) -> None:
+        if self.adapter is not None:
+            super()._apply_adapter_value(value)
+
+
+class CountSpinBox(SpinBox, _SettingAdapter):
     """句式中的计数输入。"""
 
     def __init__(self, minimum: int, maximum: int, parent: QWidget, width: int = 140) -> None:
         """设置范围、宽度和步进。"""
         SpinBox.__init__(self, parent)
-        AdapterInitMixin.__init__(self)
+        _SettingAdapter.__init__(self)
         self.setRange(minimum, maximum)
         # Fluent 的两个步进按钮并排显示，占掉大部分宽度：宽度不够时数字会被整个裁掉，
         # 实测 92 宽时编辑区为 0 像素，130 宽才留出两位数字的位置。
@@ -162,6 +166,10 @@ class MinuteSpinBox(CountSpinBox):
         super().__init__(0, 59, parent, width=width)
         self.hour_box: CountSpinBox = hour_box
         self.setSingleStep(self.STEP_MINUTES)
+
+    def textFromValue(self, value: int) -> str:
+        """分钟与保存的时刻格式一致，整点显示 00。"""
+        return f'{value:02d}'
 
     def stepBy(self, steps: int) -> None:
         """按 15 分钟一格走，并把结果拆回小时和分钟。
@@ -214,7 +222,7 @@ class HoursSpinBox(DoubleSpinBox):
         return text.rstrip('0').rstrip('.') if '.' in text else text
 
 
-class AutoSaleSwitch(SwitchButton, AdapterInitMixin):
+class AutoSaleSwitch(SwitchButton, _SettingAdapter):
     """绑定自动出售开关，载入与编辑后都通知页面更新子设置。"""
 
     state_changed = Signal()
@@ -222,7 +230,7 @@ class AutoSaleSwitch(SwitchButton, AdapterInitMixin):
     def __init__(self, parent: QWidget) -> None:
         """沿用 Fluent 开关和适配器。"""
         SwitchButton.__init__(self, parent, indicatorPos=IndicatorPosition.RIGHT)
-        AdapterInitMixin.__init__(self)
+        _SettingAdapter.__init__(self)
         # 只留开关本体：开或关看滑块位置，所在行的标题已说明含义。
         self.setOnText('')
         self.setOffText('')
@@ -243,7 +251,7 @@ class AutoSaleSwitch(SwitchButton, AdapterInitMixin):
         self.state_changed.emit()
 
 
-class SettingSwitch(SwitchButton, AdapterInitMixin):
+class SettingSwitch(SwitchButton, _SettingAdapter):
     """通用配置开关，支持自定义无障碍名称和状态通知。"""
 
     state_changed = Signal()
@@ -251,7 +259,7 @@ class SettingSwitch(SwitchButton, AdapterInitMixin):
     def __init__(self, name: str, parent: QWidget) -> None:
         """沿用 Fluent 开关和适配器。"""
         SwitchButton.__init__(self, parent, indicatorPos=IndicatorPosition.RIGHT)
-        AdapterInitMixin.__init__(self)
+        _SettingAdapter.__init__(self)
         self.setOnText('')
         self.setOffText('')
         self.setAccessibleName(name)
@@ -313,7 +321,7 @@ class ChoiceSegment(SegmentedWidget):
             item.setToolTip('' if enabled else reason)
 
 
-class SchemeSelector(SegmentedWidget, AdapterInitMixin):
+class SchemeSelector(SegmentedWidget, _SettingAdapter):
     """「默认 / 自定义」两项切换，用于低优先级物品和出售范围。切换不清空自定义内容。"""
 
     state_changed = Signal(bool)
@@ -325,7 +333,7 @@ class SchemeSelector(SegmentedWidget, AdapterInitMixin):
             name: 无障碍名称。
         """
         SegmentedWidget.__init__(self, parent)
-        AdapterInitMixin.__init__(self)
+        _SettingAdapter.__init__(self)
         for mode in BagelCleanMode:
             self.addItem(mode.value.value, mode.value.ui_text)
         self.setCurrentItem(CLEAN_MODE_DEFAULT)
@@ -347,7 +355,7 @@ class SchemeSelector(SegmentedWidget, AdapterInitMixin):
         self.state_changed.emit(True)
 
 
-class CardsOutSelector(SegmentedWidget, AdapterInitMixin):
+class CardsOutSelector(SegmentedWidget, _SettingAdapter):
     """开房卡「可用卡用完后」：结束任务或自动购买，绑定布尔配置 ``auto_buy_keycard``。"""
 
     END: str = 'end'
@@ -358,7 +366,7 @@ class CardsOutSelector(SegmentedWidget, AdapterInitMixin):
     def __init__(self, parent: QWidget) -> None:
         """两项分段按钮，默认结束任务。"""
         SegmentedWidget.__init__(self, parent)
-        AdapterInitMixin.__init__(self)
+        _SettingAdapter.__init__(self)
         self.addItem(self.END, '结束任务')
         self.addItem(self.BUY, '自动购买')
         self.setCurrentItem(self.END)
@@ -385,7 +393,7 @@ class CardsOutSelector(SegmentedWidget, AdapterInitMixin):
 
 
 class QualityLadder(QWidget):
-    """一种物品类型的品质阶梯：类型名、C B A S Z 五个按钮和一句当前值。
+    """一种物品类型的品质阶梯：类型名、可选品质按钮和一句当前值。
 
     只负责显示和发出点击；点哪一档、怎么改配置由页面决定。
     """
@@ -422,16 +430,23 @@ class QualityLadder(QWidget):
         if note:
             caption = CaptionLabel(note, self)
             caption.setFixedWidth(72)
+            caption.setWordWrap(True)
             caption.setToolTip(f'{name}：{note}')
             names.addWidget(caption)
         row.addLayout(names)
         buttons = QHBoxLayout()
         buttons.setSpacing(3)
         self._buttons: dict[str, QPushButton] = {}
+        button_width = 30
+        qualities = ITEM_QUALITIES.get(name, CLEAN_QUALITIES)
+        # 只显示 S/Z 的类型也与上方同品质按钮对齐。
         for quality in CLEAN_QUALITIES:
+            if quality not in qualities:
+                buttons.addSpacing(button_width + buttons.spacing())
+                continue
             button = QPushButton(quality, self)
             button.setObjectName('ladderButton')
-            button.setFixedSize(30, 26)
+            button.setFixedSize(button_width, 26)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setAccessibleName(f'{name}-{quality}')
             # 先登记到主题样式管理，下面的自定义样式才会生效并随主题切换。
@@ -482,24 +497,6 @@ def ladder_flow(ladders: list[QualityLadder], parent: QWidget) -> QWidget:
     return widget
 
 
-def scope_groups(steps: list[BagelCleanStep]) -> list[BagelCleanStep]:
-    """合并已填完整步骤的范围，不产生跨步骤的额外类型与品质组合。"""
-    groups: dict[tuple[str, ...], list[str]] = {}
-    for item_type in CLEAN_TYPES:
-        qualities = tuple(
-            quality
-            for quality in CLEAN_QUALITIES
-            if any(
-                item_type in step.types and quality in step.qualities for step in steps
-            )
-        )
-        if qualities:
-            groups.setdefault(qualities, []).append(item_type)
-    return [
-        BagelCleanStep(tuple(types), qualities) for qualities, types in groups.items()
-    ]
-
-
 def value_tag(value: str, parent: QWidget) -> QLabel:
     """单个标签；品质使用粗体字母和对应底色，兼容明暗主题。"""
     label = QLabel(value, parent)
@@ -541,21 +538,15 @@ def tag_row(values: tuple[str, ...], parent: QWidget) -> QWidget:
 _PILL_COLORS: dict[str, tuple[tuple[str, str], tuple[str, str]]] = {
     'ok': (('#0f7b3f', '#dff6dd'), ('#8fd6a8', '#23382a')),
     'warn': (('#795200', '#fff3d6'), ('#ffda82', '#473a20')),
-    'neutral': (('#5f6368', 'rgba(0, 0, 0, 0.05)'), ('#a8abb0', 'rgba(255, 255, 255, 0.08)')),
 }
 """胶囊配色：亮色、暗色主题各一组，依次为文字和底色。"""
 
 
 class StatePill(QLabel):
-    """圆角胶囊：「默认 / 已修改」状态，或选择卡上的适用范围。"""
+    """显示默认或已修改状态的圆角标签。"""
 
-    def __init__(self, parent: QWidget, dot: bool = True) -> None:
-        """
-        Args:
-            dot: 文字前是否带状态圆点；适用范围标签不带。
-        """
+    def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self._dot: bool = dot
         self.setObjectName('statePill')
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         # 先登记到主题样式管理，下面的自定义样式才会生效并随主题切换。
@@ -569,8 +560,8 @@ class StatePill(QLabel):
             self.set_state('默认', 'ok')
 
     def set_state(self, text: str, kind: str) -> None:
-        """设置文字和配色；``kind`` 取 ok、warn 或 neutral。"""
-        self.setText(f'● {text}' if self._dot else text)
+        """设置文字和配色；``kind`` 取 ok 或 warn。"""
+        self.setText(f'● {text}')
         setCustomStyleSheet(
             self,
             *(
@@ -603,6 +594,31 @@ class ElidedCaption(CaptionLabel):
 
     def _elide(self) -> None:
         self.setText(self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, self.width()))
+
+
+class AdvancedBackButton(QPushButton):
+    """用浅主题色区分插件内返回和宿主的返回箭头。"""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__('返回主设置', parent)
+        setFont(self, 14, QFont.Weight.DemiBold)
+        self.setAccessibleName('返回贝果计划主设置')
+        self.setToolTip('返回贝果计划主设置 (Esc)')
+        self.setMinimumHeight(34)
+        qconfig.themeChanged.connect(self._refresh)
+        qconfig.themeColor.valueChanged.connect(self._refresh)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        color = themeColor()
+        rgb = f'{color.red()}, {color.green()}, {color.blue()}'
+        self.setStyleSheet(
+            'QPushButton { border: 1px solid transparent; border-radius: 6px; padding: 5px 14px; '
+            f'color: {color.name()}; background: rgba({rgb}, 36); }}'
+            f'QPushButton:hover {{ background: rgba({rgb}, 54); }}'
+            f'QPushButton:pressed {{ background: rgba({rgb}, 74); }}'
+            f'QPushButton:focus {{ border-color: {color.name()}; }}'
+        )
 
 
 class AdvancedSection(QWidget):
@@ -671,89 +687,28 @@ class AdvancedSection(QWidget):
         self.header.setToolTip('收起' if expanded else '展开')
 
 
-class _FlowHost(QWidget):
-    """承接流式布局的容器：按当前宽度计算换行后的高度，避免胶囊被截断。"""
-
-    def sizeHint(self) -> QSize:
-        hint = super().sizeHint()
-        layout = self.layout()
-        if layout is not None and layout.hasHeightForWidth() and self.width() > 0:
-            hint.setHeight(layout.totalHeightForWidth(self.width()))
-        return hint
-
-    def minimumSizeHint(self) -> QSize:
-        hint = super().minimumSizeHint()
-        layout = self.layout()
-        if layout is not None and layout.hasHeightForWidth() and self.width() > 0:
-            hint.setHeight(layout.totalHeightForWidth(self.width()))
-        return hint
-
-    def resizeEvent(self, event: QResizeEvent) -> None:
-        super().resizeEvent(event)
-        if event.oldSize().width() != event.size().width():
-            self.updateGeometry()
-
-
 class ModeChoiceCard(CardWidget):
-    """运行模式的选择卡：图标、名称、单选圈、简介和适用范围标签。选中时描主题色边框。"""
+    """调查入口卡，整张卡片可点击，单选圈和描边同步显示选中状态。"""
 
-    def __init__(self, key: str, icon: FluentIconBase, title: str, parent: QWidget) -> None:
-        """
-        Args:
-            key: 模式取值，点击后由页面读取。
-            icon: 卡片左上角图标。
-            title: 模式名称。
-        """
+    def __init__(self, title: str, parent: QWidget) -> None:
         super().__init__(parent)
-        self.key: str = key
         self._selected: bool = False
         self.setBorderRadius(8)
-        self.setMinimumHeight(112)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAccessibleName(f'运行模式-{title}')
-        icon_widget = IconWidget(icon, self)
-        icon_widget.setFixedSize(18, 18)
         self._radio: RadioButton = RadioButton(self)
-        # 单选圈只显示状态，点击由整张卡片处理。
         self._radio.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._radio.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._desc: CaptionLabel = CaptionLabel(self)
-        self._desc.setWordWrap(True)
-        self._tags_host: _FlowHost = _FlowHost(self)
-        self._tags_host.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self._tags: FlowLayout = FlowLayout(self._tags_host, needAni=False)
-        self._tags.setContentsMargins(0, 0, 0, 0)
-        self._tags.setHorizontalSpacing(6)
-        self._tags.setVerticalSpacing(6)
-        self._tag_widgets: list[StatePill] = []
         top = QHBoxLayout()
-        top.setSpacing(8)
-        top.addWidget(icon_widget)
         top.addWidget(StrongBodyLabel(title, self))
         top.addStretch(1)
         top.addWidget(self._radio)
+        self.description: CaptionLabel = CaptionLabel(self)
+        self.description.setWordWrap(True)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 12, 14)
+        layout.setContentsMargins(16, 12, 12, 12)
         layout.setSpacing(6)
         layout.addLayout(top)
-        layout.addWidget(self._desc)
-        layout.addStretch(1)
-        layout.addWidget(self._tags_host)
-
-    def set_content(self, desc: str, tags: tuple[str, ...]) -> None:
-        """设置简介和适用范围标签。"""
-        self._desc.setText(desc)
-        for pill in self._tag_widgets:
-            self._tags.removeWidget(pill)
-            pill.hide()
-            pill.deleteLater()
-        self._tag_widgets = []
-        for text in tags:
-            pill = StatePill(self._tags_host, dot=False)
-            pill.set_state(text, 'neutral')
-            self._tags.addWidget(pill)
-            self._tag_widgets.append(pill)
-        self._tags_host.updateGeometry()
+        layout.addWidget(self.description)
 
     def set_selected(self, selected: bool) -> None:
         """切换选中状态，不发出信号。"""
@@ -1035,35 +990,16 @@ class RallyMapMatrix(SimpleCardWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        header = QWidget(self)
-        header_row = QHBoxLayout(header)
-        header_row.setContentsMargins(16, 10, 16, 10)
-        header_row.setSpacing(10)
-        map_head = CaptionLabel('地图', header)
-        map_head.setFixedWidth(self._MAP_COL_WIDTH)
-        header_row.addWidget(map_head)
-        for title in ('跑刀', '开房卡', '跳过'):
-            label = CaptionLabel(title, header)
-            header_row.addWidget(label, 1)
-        layout.addWidget(header)
-
         for map_id in MAPS:
-            layout.addWidget(GroupSeparator(self))
+            if layout.count():
+                layout.addWidget(GroupSeparator(self))
             row_widget = QWidget(self)
             row_layout = QHBoxLayout(row_widget)
             row_layout.setContentsMargins(16, 8, 16, 8)
             row_layout.setSpacing(10)
 
-            map_cell = QWidget(row_widget)
+            map_cell = BodyLabel(map_id, row_widget)
             map_cell.setFixedWidth(self._MAP_COL_WIDTH)
-            map_box = QHBoxLayout(map_cell)
-            map_box.setContentsMargins(0, 0, 0, 0)
-            map_box.setSpacing(8)
-            icon = IconWidget(FluentIcon.GLOBE, map_cell)
-            icon.setFixedSize(16, 16)
-            map_box.addWidget(icon)
-            map_box.addWidget(BodyLabel(map_id, map_cell))
-            map_box.addStretch(1)
             row_layout.addWidget(map_cell)
 
             for key, label, multi in (
@@ -1085,7 +1021,7 @@ class RallyMapMatrix(SimpleCardWidget):
         footer_row = QHBoxLayout(footer)
         footer_row.setContentsMargins(16, 8, 16, 10)
         hint = CaptionLabel(
-            '同一地图可同时开启跑刀与开房卡；同出生点两种路线均开启时优先使用跑刀路线。未在路线编辑器中开启的模式会置灰。',
+            '跑刀和开房卡可多选，同一出生点优先跑刀。灰色选项需先在路线编辑器开启。',
             footer,
         )
         hint.setWordWrap(True)

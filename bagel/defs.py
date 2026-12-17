@@ -60,13 +60,20 @@ RECOMMENDED_VALUE: str = DIFFICULTY_RECOMMENDED_VALUES[DIFFICULTY_HAZARD]
 # 电子保险箱界面显示的点按参考次数，只写进日志，不决定解锁是否完成（以进度条满为准）。
 SAFE_UNLOCK_HITS: int = 4
 
-# 仓库清理：default 按下面的两步出售；custom 按 clean_steps 顺序出售。
+# 仓库清理：default 按默认方案出售；custom 按自定义范围出售。
 CLEAN_MODE_DEFAULT: str = 'default'
 CLEAN_MODE_CUSTOM: str = 'custom'
+# 出售模式：safe 仅卖本局安全箱物品和撤离奖励，warehouse 保留旧版批量出售（按间隔清整个仓库）。
+SELL_MODE_SAFE: str = 'safe'
+SELL_MODE_WAREHOUSE: str = 'warehouse'
+SELL_MODES: tuple[str, ...] = (SELL_MODE_SAFE, SELL_MODE_WAREHOUSE)
+DEFAULT_SELL_MODE: str = SELL_MODE_SAFE
 # 类型名与游戏仓库「快速选择」的类型筛选一致；顺序与 LOW_PRIORITY_TYPES 的同名类型对齐。
 CLEAN_TYPES: tuple[str, ...] = ('贵重物品', '战术棱镜', '装备', '战术道具', '门禁卡', '其他')
-CLEAN_TYPE_NOTES: dict[str, str] = {'其他': '材料、蓝图等'}
-"""设置页在类型名旁补充的说明。「其他」的完整内容尚未实机确认，已知含材料和蓝图。"""
+SELL_DISK: str = '数据存盘'
+CLEAN_OTHER_TYPES: tuple[str, ...] = ('材料', '蓝图', SELL_DISK)
+"""仓库「其他」合并筛选的物品类型。"""
+CLEAN_TYPE_NOTES: dict[str, str] = {'其他': '、'.join(CLEAN_OTHER_TYPES)}
 CLEAN_QUALITIES: tuple[str, ...] = ('C', 'B', 'A', 'S', 'Z')
 # 每步分别保存类型和品质，不能合并成一组，否则会卖掉 S 品质其他物品。
 DEFAULT_CLEAN_STEPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
@@ -83,9 +90,6 @@ DEFAULT_CLEAN_FILTER_GROUPS: tuple[tuple[str, ...], ...] = tuple(
 # 特殊奖励（菲林、零号业绩）不可选，始终按原优先级入箱。
 LOW_PRIORITY_BLUEPRINT: str = '蓝图'
 """蓝图优先开启时，这一类不参与低优先级物品。"""
-LOW_PRIORITY_TYPES: tuple[str, ...] = (
-    '贵重物品', '战术棱镜', '装备', '战术道具', '门禁卡', '材料', LOW_PRIORITY_BLUEPRINT,
-)
 LOW_PRIORITY_QUALITIES: tuple[str, ...] = ('C', 'B', 'A', 'S', 'Z')
 DEFAULT_LOW_PRIORITY_ITEMS: dict[str, tuple[str, ...]] = {
     '装备': ('C', 'B', 'A'),
@@ -93,6 +97,28 @@ DEFAULT_LOW_PRIORITY_ITEMS: dict[str, tuple[str, ...]] = {
     '材料': ('C', 'B', 'A'),
 }
 """低优先级物品的默认方案：A 及以下的装备、战术道具和材料。首次切到自定义时也从这里开始。"""
+
+ITEM_QUALITIES: dict[str, tuple[str, ...]] = {
+    '贵重物品': CLEAN_QUALITIES,
+    '战术棱镜': CLEAN_QUALITIES,
+    '装备': CLEAN_QUALITIES,
+    '战术道具': CLEAN_QUALITIES,
+    '材料': CLEAN_QUALITIES,
+    LOW_PRIORITY_BLUEPRINT: CLEAN_QUALITIES,
+    '门禁卡': ('S', 'Z'),
+    SELL_DISK: ('S', 'Z'),
+}
+"""游戏物品实际存在的品质。仓库「其他」是合并筛选项，不是单独的物品类型。"""
+SELL_TYPES: tuple[str, ...] = tuple(ITEM_QUALITIES)
+"""仅卖本局允许按类型选择的物品。"""
+LOW_PRIORITY_TYPES: tuple[str, ...] = tuple(name for name in SELL_TYPES if name != SELL_DISK)
+"""低优先级物品与仅卖本局共用显示顺序，末尾的数据存盘仅在出售范围中显示。"""
+DEFAULT_SELL_ITEMS: dict[str, tuple[str, ...]] = {
+    '贵重物品': ('C', 'B', 'A', 'S'),
+    '战术棱镜': ('C', 'B', 'A', 'S'),
+    '材料': ('C', 'B', 'A', 'S'),
+}
+"""仅卖本局默认出售 C 至 S 级贵重物品、战术棱镜和材料。"""
 
 # 低出货跳过：路线点类型 -> 出货格数上限，不超过上限就直接关面板，不搬运也不全部拾取。
 LOW_YIELD_SKIP_MAX: dict[str, int] = {
