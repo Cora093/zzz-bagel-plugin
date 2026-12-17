@@ -109,6 +109,7 @@ from ..defs import (
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
 from .setting_widgets import (
     WARN_TEXT_COLORS,
+    AdvancedBackButton,
     AdvancedSection,
     AutoSaleSwitch,
     CardsOutSelector,
@@ -592,9 +593,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         row = QHBoxLayout(card)
         row.setContentsMargins(16, 12, 20, 12)
         row.setSpacing(14)
-        self.advanced_back_button: PushButton = PushButton(FluentIcon.RETURN, '返回', card)
-        self.advanced_back_button.setToolTip('返回贝果计划设置')
-        self.advanced_back_button.setAccessibleName('返回贝果计划设置')
+        self.advanced_back_button = AdvancedBackButton(card)
         self.advanced_back_button.clicked.connect(self._close_advanced_page)
         row.addWidget(self.advanced_back_button, 0, Qt.AlignmentFlag.AlignVCenter)
         text = QVBoxLayout()
@@ -733,6 +732,13 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
     def _close_advanced_page(self) -> None:
         """从高级设置二级页面返回主设置页。"""
         self._show_page(self.main_page, animate=True)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape and self.is_advanced_page():
+            self._close_advanced_page()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def changeEvent(self, event: QEvent) -> None:
         """从宿主页面栈弹出时重置回主设置页，下次打开从一级页开始。"""

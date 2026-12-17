@@ -596,6 +596,31 @@ class ElidedCaption(CaptionLabel):
         self.setText(self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, self.width()))
 
 
+class AdvancedBackButton(QPushButton):
+    """用浅主题色区分插件内返回和宿主的返回箭头。"""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__('返回主设置', parent)
+        setFont(self, 14, QFont.Weight.DemiBold)
+        self.setAccessibleName('返回贝果计划主设置')
+        self.setToolTip('返回贝果计划主设置 (Esc)')
+        self.setMinimumHeight(34)
+        qconfig.themeChanged.connect(self._refresh)
+        qconfig.themeColor.valueChanged.connect(self._refresh)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        color = themeColor()
+        rgb = f'{color.red()}, {color.green()}, {color.blue()}'
+        self.setStyleSheet(
+            'QPushButton { border: 1px solid transparent; border-radius: 6px; padding: 5px 14px; '
+            f'color: {color.name()}; background: rgba({rgb}, 36); }}'
+            f'QPushButton:hover {{ background: rgba({rgb}, 54); }}'
+            f'QPushButton:pressed {{ background: rgba({rgb}, 74); }}'
+            f'QPushButton:focus {{ border-color: {color.name()}; }}'
+        )
+
+
 class AdvancedSection(QWidget):
     """折叠只隐藏整组容器，保留组内由开关和方案决定的卡片可见性。"""
 

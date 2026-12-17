@@ -487,6 +487,8 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     QTest.mouseClick(page.advanced_entry, Qt.MouseButton.LeftButton, pos=QPoint(40, 28))
     QTest.qWait(220)
     assert page.is_advanced_page()
+    assert page.advanced_back_button.text() == '返回主设置'
+    assert page.advanced_back_button.icon().isNull()
     assert page.blueprint_priority.isVisible()
     assert page.sell_mode_selector.isVisible()
     assert page.failure_count.isVisible()
@@ -528,7 +530,7 @@ def test_advanced_settings_subpage_navigation(empty_work_dir: Path) -> None:
     page.sale_section.set_expanded(False)
     page.stop_section.set_expanded(False)
     assert not page.sell_mode_selector.isVisible() and not page.failure_count.isVisible()
-    QTest.mouseClick(page.advanced_back_button, Qt.MouseButton.LeftButton)
+    QTest.keyClick(page.advanced_back_button, Qt.Key.Key_Escape)
     QTest.qWait(220)
     assert not page.is_advanced_page()
 
