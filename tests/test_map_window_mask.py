@@ -1,6 +1,7 @@
 """有效窗口表在出生点、底图边缘和非标准裁图上的定位回归。"""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from pathlib import Path
 
@@ -54,7 +55,8 @@ def test_global_search_and_local_tracking() -> None:
     janus_layers = list(_locators('雅努斯幻境'))
     records = json.loads((directory / 'positions.json').read_text(encoding='utf-8'))
     # 抽代表性出生点（常规中心区 + 北侧贴边区），验证全层搜索后切入局部追踪仍一致
-    for record in (records[0], records[-1]):
+
+    def check_janus(record: dict) -> None:
         expected = record['hits'][0]
         with Image.open(directory / record['frame']) as image:
             minimap = np.asarray(image.convert('RGB'))[206:407, 1533:1734]
@@ -66,17 +68,27 @@ def test_global_search_and_local_tracking() -> None:
 
     # 黑水实录代表样本：覆盖 Layer01_2（高亮 live）与 Layer01_1（下水道与西南仓储 live）
     all_layers = list(_locators())
-    for name, layer, center in (
+    blackwater = (
         ('maintenance_tops_live', 'Layer01_2', (298, 399)),
         ('maintenance_sewer', 'Layer01_1', (407, 193)),
         ('warehouse_sw_live', 'Layer01_1', (254, 574)),
-    ):
+    )
+
+    def check_blackwater(case: tuple[str, str, tuple[int, int]]) -> None:
+        name, layer, center = case
         with Image.open(directory / f'blackwater_{name}.webp') as image:
             minimap = np.asarray(image.convert('RGB'))
         hit = MultiMapLocator(all_layers).locate(minimap)
         assert hit is not None, name
         assert hit[0].name == f'黑水基地/{layer}', name
         assert np.linalg.norm(np.subtract(hit[2], center)) <= 2, name
+
+    # 各帧只读底图，每帧独享追踪状态。同一帧的首次搜索与后续追踪仍串行。
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = [pool.submit(check_janus, record) for record in (records[0], records[-1])]
+        results.extend(pool.submit(check_blackwater, case) for case in blackwater)
+        for result in results:
+            result.result()
 
 
 def test_blackwater_bright_background_keeps_tracking() -> None:
@@ -122,7 +134,7 @@ def test_spawn_baseline_anchored_search() -> None:
     assert {record['spawn_id'] for record in index} == regular_spawns
     assert len(_spawn_anchors('黑水基地/')) == 5 and len(_spawn_anchors('黑水基地/', '困难')) == 3
 
-    for record in index:
+    def check_spawn(record: dict) -> None:
         spawn = spawns[record['spawn_id']]
         map_id = spawn['layer'].split('/')[0]
         layers = list(_locators(map_id))
@@ -141,6 +153,10 @@ def test_spawn_baseline_anchored_search() -> None:
                 hit[0].name == spawn['layer']
                 and np.linalg.norm(np.subtract(hit[2], (spawn['x'], spawn['y']))) <= 3
             ), (record['file'], hit)
+
+    _locators()  # 在主线程预热底图，避免单独跑本用例时并发重复解码。
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(check_spawn, index))
 
     # 跨地图反例：雅努斯小地图在黑水锚点下必须返回 None
     with Image.open(directory / 'janus_video_store.webp') as image:

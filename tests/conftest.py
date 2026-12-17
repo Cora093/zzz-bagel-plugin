@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import yaml
 from one_dragon.base.operation.operation import Operation
 from one_dragon.utils import os_utils
 
@@ -63,8 +64,6 @@ def readonly_routes(default_catalog, monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def route_yaml(monkeypatch: pytest.MonkeyPatch) -> None:
     """仅在路线界面测试内按原文缓存解析。文件仍逐次读写，变化后立即重解析。"""
-    import yaml
-
     from bagel.route import route_store
 
     parse = cache(yaml.safe_load)
@@ -117,3 +116,16 @@ def open_settings(empty_work_dir: Path):
             page.close()
             page.deleteLater()
     app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+@pytest.fixture(scope='session')
+def screen_areas() -> dict[tuple[str, str], dict]:
+    """读出全部画面定义，按 (画面, 区域) 索引。各用例只读。"""
+    from bagel.defs import PLUGIN_DIR
+
+    areas = {}
+    for path in (PLUGIN_DIR / 'screen_info').glob('*.yml'):
+        data = yaml.safe_load(path.read_text(encoding='utf-8'))
+        for area in data['area_list']:
+            areas[(data['screen_name'], area['area_name'])] = area
+    return areas
