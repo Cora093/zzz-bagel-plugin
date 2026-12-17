@@ -117,6 +117,10 @@ def sell_items_from_steps(steps: list[BagelCleanStep]) -> dict[str, tuple[str, .
     return result
 
 
+class EmptySaleScopeError(ValueError):
+    """自定义出售范围内没有可选品质。"""
+
+
 class BagelConfig(ApplicationConfig):
     """贝果运行上限、入箱和仓库清理设置；按账号、应用组隔离。"""
 
@@ -336,9 +340,14 @@ class BagelConfig(ApplicationConfig):
     @max_success_rounds.setter
     def max_success_rounds(self, value: int) -> None:
         """保存成功局数上限。"""
+        self.check_success_rounds(value)
+        self.update('max_success_rounds', value)
+
+    @staticmethod
+    def check_success_rounds(value: object) -> None:
+        """设置页加载、保存和正式启动使用同一局数范围。"""
         if type(value) is not int or not 0 <= value <= 1000:
             raise ValueError('max_success_rounds 必须是 0 至 1000 的整数')
-        self.update('max_success_rounds', value)
 
     @property
     def stop_mode(self) -> str:
@@ -681,9 +690,7 @@ class BagelConfig(ApplicationConfig):
             raise ValueError(f'buy_keycard_limit 必须是 1 至 {KEYCARD_BUY_LIMIT_MAX} 的整数')
         if self.difficulty not in DIFFICULTIES:
             raise ValueError(f'difficulty 只能是 {"、".join(DIFFICULTIES)}')
-        value = self.max_success_rounds
-        if type(value) is not int or not 0 <= value <= 1000:
-            raise ValueError('max_success_rounds 必须是 0 至 1000 的整数')
+        self.check_success_rounds(self.max_success_rounds)
         failures = self.max_consecutive_failures
         if type(failures) is not int or not 1 <= failures <= 10:
             raise ValueError('max_consecutive_failures 必须是 1 至 10 的整数')
@@ -703,23 +710,24 @@ class BagelConfig(ApplicationConfig):
         if self.is_warehouse_sell and (type(self.sell_interval) is not int or not 1 <= self.sell_interval <= 999):
             raise ValueError('sell_interval 必须是 1 至 999 的整数')
         self._validate_stop_condition()
-        if not self.auto_clean_warehouse or self.clean_mode != CLEAN_MODE_CUSTOM:
-            return
+        if self.auto_clean_warehouse and self.clean_mode == CLEAN_MODE_CUSTOM:
+            self.validate_sale_scope(warehouse=self.is_warehouse_sell)
 
-        # 仅在首次从旧步骤推导本局范围时校验旧格式，独立保存后两个范围互不影响。
-        if self.is_warehouse_sell or (self.get('sell_items', None) is None and self.get('clean_steps', None) is not None):
+    def validate_sale_scope(self, *, warehouse: bool) -> None:
+        """仅在从旧步骤推导本局范围时校验旧格式，独立保存后两个范围互不影响。"""
+        if warehouse or (self.get('sell_items', None) is None and self.get('clean_steps', None) is not None):
             steps = self.clean_steps
             if not steps or any(not step.types or not step.qualities for step in steps):
                 raise ValueError('自定义出售每一步都要同时选择类型和品质')
             for step in steps:
                 self._step_dict(step)
-            scope = scope_groups(steps) if self.is_warehouse_sell else self.sell_items
+            scope = scope_groups(steps) if warehouse else self.sell_items
             if not scope:
-                raise ValueError('自定义出售还没选要卖的品质')
-        elif not self.is_warehouse_sell:
+                raise EmptySaleScopeError('自定义出售还没选要卖的品质')
+        else:
             _check_sell_items(self.get('sell_items', {}), allow_legacy_keycard=True)
             if not any(self.sell_items.values()):
-                raise ValueError('自定义出售还没选要卖的品质')
+                raise EmptySaleScopeError('自定义出售还没选要卖的品质')
 
     def _validate_stop_condition(self) -> None:
         """结束条件只校验当前选中的那一种；未选中模式下保留的输入不参与校验。"""

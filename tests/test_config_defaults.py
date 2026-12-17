@@ -752,3 +752,81 @@ def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pyt
     app.processEvents()
     assert config.sell_mode == SELL_MODE_SAFE and config.clean_mode == 'default' and config.sell_interval == 5
     assert config.sell_items['材料'] == ('B', 'A', 'S')
+
+
+def test_account_switch_rejects_bad_rounds_and_detaches_previous_bindings(empty_work_dir: Path) -> None:
+    from bagel.config import BagelConfig
+
+    first = BagelConfig(0, 'sale_account')
+    second = BagelConfig(1, 'sale_account')
+    first.sell_mode = 'warehouse'
+    first.auto_clean_warehouse = second.auto_clean_warehouse = False
+    app, page = _open_settings(empty_work_dir, first)
+    for invalid in ('5', True, -1, 1001):
+        # 上一账号的异步读数仍在队列中时切换。
+        page.ctx.run_context.get_config.return_value = first
+        page.init_config()
+        second.update('max_success_rounds', invalid)
+        page.ctx.run_context.get_config.return_value = second
+        page.init_config()
+        app.processEvents()
+        app.processEvents()
+        assert not page._config_loaded and not page._config_error.isHidden()
+        assert not page.auto_clean_switch.isEnabled() and page.auto_clean_switch.adapter is None
+        page.auto_clean_switch.setChecked(True)
+        assert not first.auto_clean_warehouse and not second.auto_clean_warehouse
+        assert second.max_success_rounds == invalid
+        page.auto_clean_switch.setChecked(False)
+
+    second.max_success_rounds = 5
+    page.init_config()
+    app.processEvents()
+    app.processEvents()
+    assert page._config_error.isHidden() and page.auto_clean_switch.isEnabled()
+    assert page.success_count.value() == 5
+    page.auto_clean_switch.setChecked(True)
+    assert not first.auto_clean_warehouse and second.auto_clean_warehouse
+    page.close()
+
+
+def test_incomplete_legacy_scope_rejected_until_saved_independently(empty_work_dir: Path) -> None:
+    from bagel.config import BagelCleanStep, BagelConfig
+    from bagel.gui.setting_interface import BodyLabel
+
+    config = BagelConfig(0, 'incomplete_sale')
+    config.clean_mode = 'custom'
+    config.clean_steps = [BagelCleanStep(('其他',), ('A',)), BagelCleanStep(('装备',), ())]
+    config.auto_clean_warehouse = False
+    config.validate()
+    _app, page = _open_settings(empty_work_dir, config)
+    assert not page._sale_error
+    page.auto_clean_switch.setChecked(True)
+    assert page._sale_error and '不完整' in page.sale_validation.text()
+    assert any('不完整' in row.findChild(BodyLabel).text() for row in page.start_check._rows)
+    with pytest.raises(ValueError, match='每一步'):
+        config.validate()
+    page.sale_ladders['材料'].quality_clicked.emit('B')
+    assert not page._sale_error and not page.sale_validation.text()
+    config.validate()
+    assert config.clean_steps[1].qualities == ()
+    page.close()
+
+
+def test_warehouse_step_hint_respects_saved_boundaries_and_keycard_protection(empty_work_dir: Path) -> None:
+    from bagel.config import BagelCleanStep, BagelConfig
+
+    config = BagelConfig(0, 'sale_steps')
+    config.sell_mode = 'warehouse'
+    config.clean_mode = 'custom'
+    config.clean_steps = [BagelCleanStep(('其他',), (quality,)) for quality in ('A', 'S')]
+    app, page = _open_settings(empty_work_dir, config)
+    assert len(config.clean_filter_groups()) == 2 and '2 步' in page.warehouse_sale_steps_hint.text()
+    config.mode = 'keycard'
+    config.clean_steps = [BagelCleanStep(('门禁卡',), ('S',))]
+    page.init_config()
+    app.processEvents()
+    app.processEvents()
+    assert config.clean_filter_groups() == ()
+    assert '没有可执行' in page.warehouse_sale_steps_hint.text()
+    assert not page._sale_error
+    page.close()

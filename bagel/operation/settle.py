@@ -47,6 +47,7 @@ class BagelSettleWarehouse(BagelOperation):
         *,
         sell_mode: str = DEFAULT_SELL_MODE,
         starting: bool = False,
+        starting_settlement: bool = False,
         sell_items: Mapping[str, Collection[str]] | None = None,
         sell_due: bool = True,
         filter_groups: tuple[tuple[str, ...], ...] | None = None,
@@ -57,6 +58,7 @@ class BagelSettleWarehouse(BagelOperation):
             auto_clean: 是否开启自动出售；``safe`` 模式下启动转存（``starting=True``）始终只入仓不出售。
             sell_mode: ``safe`` 仅卖本局新物品（默认），``warehouse`` 旧版批量出售。
             starting: True 表示首次启动转存遗留携带物（走 ``BagelStoreCarried``）。
+            starting_settlement: 启动入口已确认是结算仓库，后续不能因漏识别跳过奖励核验。
             sell_items: ``safe`` 模式下允许出售的 ``{物品类型: 品质集合}``；None 使用 ``DEFAULT_SELL_ITEMS``。
             sell_due: ``warehouse`` 模式下是否已到出售间隔或正常结束补卖；满仓残留允许提前出售。
             filter_groups: ``warehouse`` 模式下每步快速选择筛选区域；None 使用 ``DEFAULT_CLEAN_FILTER_GROUPS``。
@@ -66,6 +68,7 @@ class BagelSettleWarehouse(BagelOperation):
             raise ValueError(f'sell_mode 只能是 {" 或 ".join(SELL_MODES)}')
         self.sell_mode: str = sell_mode
         self.starting: bool = starting
+        self.starting_settlement = starting_settlement
         self.auto_clean: bool = auto_clean if sell_mode == SELL_MODE_WAREHOUSE else (auto_clean and not starting)
         self.sell_items: dict[str, tuple[str, ...]] = (
             {name: tuple(qualities) for name, qualities in sell_items.items() if qualities}
@@ -78,6 +81,7 @@ class BagelSettleWarehouse(BagelOperation):
         self.sell_due: bool = sell_due
         self.deposit_status: str = BagelDeposit.STATUS_EMPTY
         self.sale_completed: bool = False
+        self.sale_confirmed: bool = False  # 至少有一笔已核验成交，后续入仓失败也要统计。
         self.retry_deposit: bool = False
         self.sale_coins: int | None = None
         """本局出售获得的齿轮硬币；未出售或读不到即为 None，只用于统计日志。"""
@@ -89,6 +93,7 @@ class BagelSettleWarehouse(BagelOperation):
         super().handle_init()
         self.deposit_status = BagelDeposit.STATUS_EMPTY
         self.sale_completed = False
+        self.sale_confirmed = False
         self.retry_deposit = False
         self.sale_coins = None
         self.pre_deposit_screenshot = None
@@ -148,7 +153,7 @@ class BagelSettleWarehouse(BagelOperation):
             log.info('贝果结算：本局没有符合出售范围的物品，跳过出售')
             return self.round_success('跳过出售')
         summary = '、'.join(f'{slot.label} {slot.quality}{slot.item_type}' for slot in planned)
-        log.info('贝果结算：本局待售 %s/%s 件（%s），仓库旧库存不参与出售',
+        log.info('贝果结算：本局待售 %s/%s 格（%s），仓库旧库存不参与出售',
                  len(planned), len(occupied), summary)
         result = BagelSellSafeItems(self.ctx, planned, occupied).execute()
         if not result.success:
@@ -156,6 +161,7 @@ class BagelSettleWarehouse(BagelOperation):
         if result.status != BagelSellSafeItems.STATUS_DONE:
             return self.round_fail(f'本局出售未完成确认（{result.status}），停止并保留现场')
         self.sale_completed = True
+        self.sale_confirmed = True
         self.sale_coins = result.data.get('sale_coins') if isinstance(result.data, dict) else None
         return self.round_success('已出售本局物品')
 
@@ -228,6 +234,7 @@ class BagelSettleWarehouse(BagelOperation):
                 return self.round_fail(f'第 {index} 步出售未完成确认（{result.status}），停止并保留现场')
             log.info('贝果出售第 %s 步完成：%s', index, result.status)
             if result.status == BagelCleanWarehouse.STATUS_DONE:
+                self.sale_confirmed = True
                 coins = result.data.get('sale_coins') if isinstance(result.data, dict) else None
                 self.sale_coins = None if coins is None or self.sale_coins is None else self.sale_coins + coins
         self.sale_completed = True
@@ -263,9 +270,10 @@ class BagelSettleWarehouse(BagelOperation):
         pair = screen.parse_capacity_pair(header)
         if pair is None:
             return self.round_retry('结算后无法核对仓库容量，停止前再看一帧', wait=0.5)
-        full_capacity = pair if '全部' in header or header.strip().casefold().startswith('all') else None
+        full_capacity = screen.parse_warehouse_capacity(header)
+        reward_reserve = 0
         if self.sell_mode != SELL_MODE_WAREHOUSE and (
-            not self.starting or self._has('返回研究站', '贝果-仓库')
+            not self.starting or self.starting_settlement or self._has('返回研究站', '贝果-仓库')
         ):
             rewards = reward_occupied_indices(self.ctx, self.last_screenshot)
             if rewards is None or (rewards and full_capacity is None):
@@ -274,11 +282,13 @@ class BagelSettleWarehouse(BagelOperation):
                 # 安全箱已空时不会再点入仓。返回时才自动转移，买卡也不能预支这几格。
                 if len(rewards) > pair[1] - pair[0]:
                     return self.round_fail('仓库空位不足，撤离奖励无法全部转存，停止并保留现场')
-                full_capacity = (pair[0] + len(rewards), pair[1])
+                reward_reserve = len(rewards)
+                full_capacity = (pair[0] + reward_reserve, pair[1])
                 log.info('贝果结算：已为撤离奖励预留 %s 格仓库空位', len(rewards))
         log.info('贝果结算核验：安全箱已空，仓库 %s/%s，允许结束结算', pair[0], pair[1])
         return self.round_success(self.deposit_status, data={
             'sale_completed': self.sale_completed,
             'sale_coins': self.sale_coins,
             'warehouse_capacity': full_capacity,
+            'reward_reserve': reward_reserve,
         })

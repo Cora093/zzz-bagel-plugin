@@ -273,7 +273,9 @@ class BagelEnter(BagelOperation):
             ).execute()
         else:
             # 仅卖本局模式下启动遗留携带物只入仓、绝不出售，保护用户进入前携带或库存物品。
-            stored = BagelSettleWarehouse(self.ctx, False, starting=True).execute()
+            stored = BagelSettleWarehouse(
+                self.ctx, False, starting=True, starting_settlement=settlement,
+            ).execute()
         self.screenshot()
         if not stored.success:
             return self.round_by_op_result(stored)

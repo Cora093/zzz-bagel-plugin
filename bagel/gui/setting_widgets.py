@@ -109,13 +109,21 @@ class QualityHintLabel(CaptionLabel):
         )
 
 
-class CountSpinBox(SpinBox, AdapterInitMixin):
+class _SettingAdapter(AdapterInitMixin):
+    """切换账号解除绑定后，丢弃框架排队的空默认值，保持控件禁用。"""
+
+    def _apply_adapter_value(self, value: object) -> None:
+        if self.adapter is not None:
+            super()._apply_adapter_value(value)
+
+
+class CountSpinBox(SpinBox, _SettingAdapter):
     """句式中的计数输入。"""
 
     def __init__(self, minimum: int, maximum: int, parent: QWidget, width: int = 140) -> None:
         """设置范围、宽度和步进。"""
         SpinBox.__init__(self, parent)
-        AdapterInitMixin.__init__(self)
+        _SettingAdapter.__init__(self)
         self.setRange(minimum, maximum)
         # Fluent 的两个步进按钮并排显示，占掉大部分宽度：宽度不够时数字会被整个裁掉，
         # 实测 92 宽时编辑区为 0 像素，130 宽才留出两位数字的位置。
@@ -214,7 +222,7 @@ class HoursSpinBox(DoubleSpinBox):
         return text.rstrip('0').rstrip('.') if '.' in text else text
 
 
-class AutoSaleSwitch(SwitchButton, AdapterInitMixin):
+class AutoSaleSwitch(SwitchButton, _SettingAdapter):
     """绑定自动出售开关，载入与编辑后都通知页面更新子设置。"""
 
     state_changed = Signal()
@@ -222,7 +230,7 @@ class AutoSaleSwitch(SwitchButton, AdapterInitMixin):
     def __init__(self, parent: QWidget) -> None:
         """沿用 Fluent 开关和适配器。"""
         SwitchButton.__init__(self, parent, indicatorPos=IndicatorPosition.RIGHT)
-        AdapterInitMixin.__init__(self)
+        _SettingAdapter.__init__(self)
         # 只留开关本体：开或关看滑块位置，所在行的标题已说明含义。
         self.setOnText('')
         self.setOffText('')
@@ -243,7 +251,7 @@ class AutoSaleSwitch(SwitchButton, AdapterInitMixin):
         self.state_changed.emit()
 
 
-class SettingSwitch(SwitchButton, AdapterInitMixin):
+class SettingSwitch(SwitchButton, _SettingAdapter):
     """通用配置开关，支持自定义无障碍名称和状态通知。"""
 
     state_changed = Signal()
@@ -251,7 +259,7 @@ class SettingSwitch(SwitchButton, AdapterInitMixin):
     def __init__(self, name: str, parent: QWidget) -> None:
         """沿用 Fluent 开关和适配器。"""
         SwitchButton.__init__(self, parent, indicatorPos=IndicatorPosition.RIGHT)
-        AdapterInitMixin.__init__(self)
+        _SettingAdapter.__init__(self)
         self.setOnText('')
         self.setOffText('')
         self.setAccessibleName(name)
@@ -313,7 +321,7 @@ class ChoiceSegment(SegmentedWidget):
             item.setToolTip('' if enabled else reason)
 
 
-class SchemeSelector(SegmentedWidget, AdapterInitMixin):
+class SchemeSelector(SegmentedWidget, _SettingAdapter):
     """「默认 / 自定义」两项切换，用于低优先级物品和出售范围。切换不清空自定义内容。"""
 
     state_changed = Signal(bool)
@@ -325,7 +333,7 @@ class SchemeSelector(SegmentedWidget, AdapterInitMixin):
             name: 无障碍名称。
         """
         SegmentedWidget.__init__(self, parent)
-        AdapterInitMixin.__init__(self)
+        _SettingAdapter.__init__(self)
         for mode in BagelCleanMode:
             self.addItem(mode.value.value, mode.value.ui_text)
         self.setCurrentItem(CLEAN_MODE_DEFAULT)
@@ -347,7 +355,7 @@ class SchemeSelector(SegmentedWidget, AdapterInitMixin):
         self.state_changed.emit(True)
 
 
-class CardsOutSelector(SegmentedWidget, AdapterInitMixin):
+class CardsOutSelector(SegmentedWidget, _SettingAdapter):
     """开房卡「可用卡用完后」：结束任务或自动购买，绑定布尔配置 ``auto_buy_keycard``。"""
 
     END: str = 'end'
@@ -358,7 +366,7 @@ class CardsOutSelector(SegmentedWidget, AdapterInitMixin):
     def __init__(self, parent: QWidget) -> None:
         """两项分段按钮，默认结束任务。"""
         SegmentedWidget.__init__(self, parent)
-        AdapterInitMixin.__init__(self)
+        _SettingAdapter.__init__(self)
         self.addItem(self.END, '结束任务')
         self.addItem(self.BUY, '自动购买')
         self.setCurrentItem(self.END)

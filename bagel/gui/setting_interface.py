@@ -57,6 +57,7 @@ from ..config import (
     BagelDifficulty,
     BagelMode,
     BagelSellMode,
+    EmptySaleScopeError,
     scope_groups,
     sell_items_from_steps,
 )
@@ -548,6 +549,10 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         )
         self._page_stack.addWidget(self.main_page, deltaX=-40, deltaY=0)
         self._page_stack.addWidget(self.advanced_page, deltaX=80, deltaY=0)
+        self._config_error = BodyLabel('当前账号的目标成功局数无效。请在配置中填写 0 至 1000 的整数，修正后重新打开设置。', self)
+        self._config_error.setWordWrap(True)
+        self._config_error.hide()
+        layout.addWidget(self._config_error)
         layout.addWidget(self._page_stack)
         self._refresh_clean_options()
         self._init = True
@@ -1211,7 +1216,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
                     NON_HAZARD_ROUTE_HINT,
                 ))
         if self.auto_clean_switch.isChecked() and self.clean_mode.currentRouteKey() == CLEAN_MODE_CUSTOM:
-            validation, warnings = self._active_sale_messages()
+            validation, warnings = self._sale_messages(warehouse=self._is_warehouse_sell())
             if validation:
                 items.append(('error', f'自动出售：{validation}'))
             items.extend(('warn', f'自动出售：{text}') for text in warnings)
@@ -1811,37 +1816,18 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         ])
         self._refresh_clean_options()
 
-    def _warehouse_sale_messages(self, steps: list[BagelCleanStep]) -> tuple[str, list[str]]:
-        """批量出售自定义范围的启动校验与出售提醒。"""
-        incomplete = [
-            str(index + 1)
-            for index, step in enumerate(steps)
-            if not step.types or not step.qualities
-        ]
-        steps = scope_groups(steps)
-        if incomplete:
-            validation = '出售范围不完整，无法启动。重新点选品质或改用默认'
-        elif not steps:
-            validation = '还没选要卖的品质，无法启动'
-        else:
-            validation = ''
-        return validation, usage.sale_warnings(
-            sell_items_from_steps(steps), warehouse=True, uses_keycard=self.config is not None and self.config.uses_keycard,
-        )
-
-    def _active_sale_messages(self) -> tuple[str, list[str]]:
-        """按当前选中的出售方式返回对应的校验错误与风险警告。"""
-        if self._is_warehouse_sell():
-            return self._warehouse_sale_messages(self._warehouse_clean_steps())
-        return self._sale_messages()
-
-    def _sale_messages(self) -> tuple[str, list[str]]:
-        """仅卖本局自定义出售的提示：无法启动的原因（没有就是空串），以及高风险出售警告。"""
-        items = self._sell_items()
-        validation = '' if any(items.values()) else '还没选要卖的品质，无法启动'
-        return validation, usage.sale_warnings(
-            items, warehouse=False, uses_keycard=self.config is not None and self.config.uses_keycard,
-        )
+    def _sale_messages(self, *, warehouse: bool) -> tuple[str, list[str]]:
+        """与正式启动共用自定义范围校验，提醒只列出实际可能出售的物品。"""
+        if self.config is None:
+            return '', []
+        try:
+            self.config.validate_sale_scope(warehouse=warehouse)
+        except EmptySaleScopeError:
+            return '还没选要卖的品质，无法启动', []
+        except ValueError:
+            return '出售范围不完整，无法启动。重新点选品质或改用默认', []
+        items = sell_items_from_steps(self._warehouse_clean_steps()) if warehouse else self._sell_items()
+        return '', usage.sale_warnings(items, warehouse=warehouse, uses_keycard=self.config.uses_keycard)
 
     def _refresh_clean_options(self) -> None:
         """刷新出售区的可见部分、各类型阶梯与提示，再刷新摘要和启动检查。"""
@@ -1873,7 +1859,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             else:
                 warn = 'Z' in qualities or (name in usage.WARN_FROM_S and 'S' in qualities)
                 ladder.set_state(qualities, _sale_text(qualities), warn=warn)
-        validation, warnings = self._sale_messages()
+        validation, warnings = self._sale_messages(warehouse=False)
         self.sale_validation.setText(validation)
         self.sale_validation.setVisible(bool(validation))
         self.sale_warning.setText('\n'.join(warnings))
@@ -1891,12 +1877,13 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             else:
                 warn = 'Z' in qualities or (name in ('其他', '门禁卡') and 'S' in qualities)
                 ladder.set_state(qualities, _sale_text(qualities), warn=warn)
-        w_validation, w_warnings = self._warehouse_sale_messages(steps)
-        merged_count = len(groups)
-        self.warehouse_sale_steps_hint.setText(
-            f'将按品质合并为 {merged_count} 步执行仓库批量出售' if merged_count else ''
-        )
-        self.warehouse_sale_steps_hint.setVisible(merged_count > 0)
+        w_validation, w_warnings = self._sale_messages(warehouse=True)
+        hint = ''
+        if self.config is not None and warehouse and custom and not w_validation:
+            count = len(self.config.clean_filter_groups())
+            hint = f'仓库批量出售将执行 {count} 步' if count else '开房卡不卖门禁卡，本次没有可执行的出售步骤'
+        self.warehouse_sale_steps_hint.setText(hint)
+        self.warehouse_sale_steps_hint.setVisible(bool(hint))
         self.warehouse_sale_validation.setText(w_validation)
         self.warehouse_sale_validation.setVisible(bool(w_validation))
         self.warehouse_sale_warning.setText('\n'.join(w_warnings))
@@ -2031,20 +2018,40 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
     def init_config(self) -> None:
         """加载时阻断保存信号，旧的异步加载由适配器代次机制丢弃。"""
         self._config_loaded = False
+        self._page_stack.setEnabled(False)
+        bindings = (
+            (self.blueprint_priority, 'blueprint_priority'),
+            (self.skip_low_yield, 'skip_low_yield'),
+            (self.failure_count, 'max_consecutive_failures'),
+            (self.sell_interval, 'sell_interval'),
+            (self.auto_clean_switch, 'auto_clean_warehouse'),
+            (self.clean_mode, 'clean_mode'),
+            (self.low_priority_selector, 'low_priority_mode'),
+            (self.keycard_reserve, 'keycard_reserve'),
+            (self.auto_buy_keycard, 'auto_buy_keycard'),
+            (self.buy_keycard_limit, 'buy_keycard_limit'),
+        )
+        # 先解除所有旧绑定，连同尚未执行的异步加载一起作废。
+        for control, _ in bindings:
+            control.setEnabled(False)
+            control.init_with_adapter(None)
         previous_config = self.config
-        self.config = self.ctx.run_context.get_config(
+        self.config = None
+        config = self.ctx.run_context.get_config(
             app_id=APP_ID,
             instance_idx=self.ctx.current_instance_idx,
             group_id=self.group_id,
         )
+        rounds = config.max_success_rounds
+        try:
+            config.check_success_rounds(rounds)
+        except ValueError:
+            self._page_stack.hide()
+            self._config_error.show()
+            return
+        self.config = config
         if previous_config is not self.config:
             self._last_single_mode = MODE_RUN
-        self.blueprint_priority.init_with_adapter(
-            get_prop_adapter(self.config, 'blueprint_priority'),
-        )
-        self.skip_low_yield.init_with_adapter(
-            get_prop_adapter(self.config, 'skip_low_yield'),
-        )
         problem = self.config.stored_mode_map_problem()
         if problem is not None:
             # 手改配置写进了不认识的值：把界面按默认显示的值写回，启动校验才放行。
@@ -2062,24 +2069,16 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             self.config.sell_mode = DEFAULT_SELL_MODE
             log.warning('贝果设置：出售方式无法识别，已改回「仅卖本局」')
         # 切换账号或应用组时，不能把上一个账号的目标带到「不限局数」的输入框中。
-        rounds = self.config.max_success_rounds
         self.success_count.setValue(rounds or 1)
         self.success_count.setEnabled(rounds != 0)
         (self.limit_rounds if rounds else self.unlimited_rounds).setChecked(True)
         self.sell_mode_selector.set_value(self.config.sell_mode)
-        for control, field in (
-            (self.failure_count, 'max_consecutive_failures'),
-            (self.sell_interval, 'sell_interval'),
-            (self.auto_clean_switch, 'auto_clean_warehouse'),
-            (self.clean_mode, 'clean_mode'),
-            (self.low_priority_selector, 'low_priority_mode'),
-            (self.keycard_reserve, 'keycard_reserve'),
-            (self.auto_buy_keycard, 'auto_buy_keycard'),
-            (self.buy_keycard_limit, 'buy_keycard_limit'),
-        ):
-            control.setEnabled(False)
+        for control, field in bindings:
             control.init_with_adapter(get_prop_adapter(self.config, field))
         self._refresh_target()
         self._refresh_low_priority()
         self._config_loaded = True
         self._sync_time_cards()
+        self._config_error.hide()
+        self._page_stack.setEnabled(True)
+        self._page_stack.show()

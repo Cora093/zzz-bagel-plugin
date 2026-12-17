@@ -130,7 +130,7 @@ def test_reward_only_sale_then_full_warehouse(monkeypatch: pytest.MonkeyPatch, r
     assert op.deposit_after_sale().is_success
     result = op.verify_warehouse_capacity()
     assert result.is_success and result.status == BagelDeposit.STATUS_DONE
-    assert result.data == {'sale_completed': True, 'sale_coins': 40000, 'warehouse_capacity': (280, 280)}
+    assert result.data == {'sale_completed': True, 'sale_coins': 40000, 'warehouse_capacity': (280, 280), 'reward_reserve': 0}
 
 
 @pytest.mark.parametrize('used', [279, 280])
@@ -446,6 +446,7 @@ def test_warehouse_sell_mode_preserves_legacy_bulk_clean_and_retry(monkeypatch: 
         'sale_completed': True,
         'sale_coins': 250000,
         'warehouse_capacity': (275, 280),
+        'reward_reserve': 0,
     }
 
 
@@ -486,3 +487,74 @@ def test_app_settle_warehouse_tracks_interval_only_in_warehouse_mode(monkeypatch
     assert app._settle_warehouse(finishing=False).success
     assert captured_kwargs[1]['sell_due'] is True
     assert app.rounds_since_sell == 0
+
+
+@pytest.mark.parametrize(('used', 'count', 'ok'), [(280, 1, False), (276, 5, False), (275, 5, True)])
+def test_starting_settlement_retains_reward_check_when_return_text_disappears(
+    monkeypatch: pytest.MonkeyPatch, reward_only, used: int, count: int, ok: bool,
+) -> None:
+    from bagel.operation import enter
+    from bagel.vision.slots import WAREHOUSE_REWARD_CENTERS
+
+    screen = reward_only.last_screenshot
+    for center in WAREHOUSE_REWARD_CENTERS[1:count]:
+        screen[170:288, center.x - 50:center.x + 50] = screen[170:288, 217:317]
+    op = enter.BagelEnter(reward_only.ctx, allow_clear_loadout=True)
+    op.last_screenshot = screen
+    monkeypatch.setattr(op, 'screenshot', Mock())
+    monkeypatch.setattr(op, '_has', lambda name, _: name in ('放入仓库', '返回研究站'))
+    monkeypatch.setattr(enter, 'warehouse_sale_state', lambda *_: None)
+    monkeypatch.setattr(enter, 'read_carried_backpack', lambda *_: 0)
+    monkeypatch.setattr(enter, 'read_area', lambda *_: f'全部({used}/280)')
+    monkeypatch.setattr(settle.screen, 'read_area', enter.read_area)
+    back = Mock()
+    back.return_value.execute.return_value = OperationResult(True, '已返回')
+    monkeypatch.setattr(enter, 'BagelReturn', back)
+
+    def verify(child):
+        child.last_screenshot = screen
+        child._warehouse_ready = lambda: True
+        child._has = lambda *_: False
+        assert child.starting and not child.auto_clean
+        result = child.verify_warehouse_capacity()
+        if result.is_success:
+            assert result.data['reward_reserve'] == count
+            assert result.data['warehouse_capacity'] == (280, 280)
+        return OperationResult(result.is_success, result.status, data=result.data)
+
+    monkeypatch.setattr(settle.BagelSettleWarehouse, 'execute', verify)
+    result = op.handle_starting_warehouse()
+    assert result.is_success == ok
+    if not ok:
+        assert '空位不足' in result.status
+    assert back.call_count == int(ok)
+
+
+@pytest.mark.parametrize('coins', [40000, None])
+def test_confirmed_sale_counted_when_deposit_fails(
+    monkeypatch: pytest.MonkeyPatch, reward_only, coins: int | None,
+) -> None:
+    app = bagel_app.BagelApp(reward_only.ctx, Mock(), Mock())
+    app.config = Mock(sell_mode='safe', auto_clean_warehouse=True, max_success_rounds=0)
+    app._stats.start_round(1)
+    sale = Mock()
+    sale.STATUS_DONE = settle.BagelSellSafeItems.STATUS_DONE
+    sale.return_value.execute.return_value = OperationResult(True, sale.STATUS_DONE, data={'sale_coins': coins})
+    monkeypatch.setattr(settle, 'BagelSellSafeItems', sale)
+    monkeypatch.setattr(reward_only, '_deposit', lambda: OperationResult(True, BagelDeposit.STATUS_FULL))
+
+    def execute():
+        assert reward_only.sell_new_items().is_success
+        result = reward_only.deposit_remaining()
+        return OperationResult(result.is_success, result.status)
+
+    monkeypatch.setattr(reward_only, 'execute', execute)
+    monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', lambda *args, **kwargs: reward_only)
+    result = app.settle()
+    assert result.is_fail and '仓库已满' in result.status
+    assert app.success_rounds == 0 and app._stats.sale_count == 1
+    assert app._stats.sale_coins == (coins or 0) and app._stats.sale_unknown == int(coins is None)
+    assert app._stats.sale_summary()
+    monkeypatch.setattr(settle.BagelOperation, 'handle_init', Mock())
+    reward_only.handle_init()
+    assert not reward_only.sale_confirmed
