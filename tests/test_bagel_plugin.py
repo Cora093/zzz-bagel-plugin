@@ -40,17 +40,6 @@ def _plugin_on_sys_path() -> Iterator[None]:
     yield
 
 
-@pytest.fixture
-def empty_work_dir(tmp_path: Path) -> Iterator[Path]:
-    """把工作目录换成一个空目录，用来验证资源不依赖工作目录。"""
-    original = os_utils.get_work_dir()
-    os_utils.set_work_dir(tmp_path)
-    try:
-        yield tmp_path
-    finally:
-        os_utils.set_work_dir(original)
-
-
 class _StubContext:
     """最小上下文：只实现插件用到的主程序接口 ``get_plugin_data_dir``，规则照主程序来。"""
 

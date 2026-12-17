@@ -2,34 +2,15 @@
 
 from __future__ import annotations
 
-import sys
-from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from one_dragon.base.operation.operation_base import OperationResult
-from one_dragon.utils import os_utils
 
 from bagel import app as bagel_app
 from bagel.operation.check_keycard import KeycardStock
 from bagel.route.route_store import BagelRouteCatalog, BagelRouteConfigError
-
-REPO_DIR = Path(__file__).resolve().parents[1]
-
-
-@pytest.fixture
-def empty_work_dir(tmp_path: Path) -> Iterator[Path]:
-    """配置文件写进临时工作目录，不碰本机配置。"""
-    entry = str(REPO_DIR)
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
-    original = os_utils.get_work_dir()
-    os_utils.set_work_dir(tmp_path)
-    try:
-        yield tmp_path
-    finally:
-        os_utils.set_work_dir(original)
 
 
 def test_keycard_rooms_config_migration_and_validation(empty_work_dir: Path) -> None:

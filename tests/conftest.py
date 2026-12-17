@@ -1,11 +1,16 @@
-"""测试公共夹具：跳过操作节点间的真实睡眠，避免纯逻辑单测空等。"""
+"""操作节点、临时工作目录和设置页测试夹具。"""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from one_dragon.base.operation.operation import Operation
+from one_dragon.utils import os_utils
 
 
 @pytest.fixture(autouse=True)
@@ -23,3 +28,73 @@ def layer_origins() -> dict[str, tuple[int, int]]:
     layers = json.loads(manifest.read_text(encoding='utf-8'))['layers']
     assert layers
     return {f"{layer['map_id']}/{layer['name']}": tuple(layer['origin']) for layer in layers}
+
+
+@pytest.fixture
+def empty_work_dir(tmp_path: Path) -> Iterator[Path]:
+    """隔离账号配置与插件数据，退出时还原主程序工作目录。"""
+    original = os_utils.get_work_dir()
+    os_utils.set_work_dir(tmp_path)
+    try:
+        yield tmp_path
+    finally:
+        os_utils.set_work_dir(original)
+
+
+@pytest.fixture(scope='session')
+def default_catalog(tmp_path_factory: pytest.TempPathFactory):
+    """真实读取一次插件内置路线，使用单独的空数据目录，不接触玩家配置。"""
+    from bagel.route.route_store import BagelRouteStore
+
+    return BagelRouteStore(None, data_dir=tmp_path_factory.mktemp('defaults')).load_catalog()
+
+
+@pytest.fixture
+def readonly_routes(default_catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """每个用例独享一份默认路线快照。改变路线或读取错误的用例不可使用。"""
+    from bagel.route.route_store import BagelRouteStore
+
+    catalog = deepcopy(default_catalog)
+    monkeypatch.setattr(BagelRouteStore, 'load_catalog', lambda self: catalog)
+
+
+@pytest.fixture
+def controls_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """非布局用例使用真实 Qt 控件和信号，省去第三方主题的加载与订阅。"""
+    from qfluentwidgets import FluentStyleSheet
+
+    monkeypatch.setattr(FluentStyleSheet, 'apply', lambda *args, **kwargs: None)
+
+
+@pytest.fixture
+def open_settings(empty_work_dir: Path):
+    """每次构造独立的设置页，在当前用例内释放页面、绑定和定时器。"""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+    from shiboken6 import isValid
+
+    from bagel.gui.setting_interface import BagelSettingInterface
+
+    app = QApplication.instance() or QApplication(['bagel-test', '-platform', 'offscreen'])
+    pages = []
+
+    def create(config):
+        ctx = Mock()
+        ctx.run_context.get_config.return_value = config
+        ctx.get_plugin_data_dir.return_value = empty_work_dir / 'bagel'
+        page = BagelSettingInterface(ctx)
+        pages.append(page)
+        page.on_interface_shown()
+        app.processEvents()  # 适配器先读取配置，再在下一轮事件中应用到控件。
+        app.processEvents()
+        return app, page
+
+    yield create
+    # 先在控件仍有效时处理最后一次配置绑定产生的排队信号。
+    app.processEvents()
+    app.processEvents()
+    for page in pages:
+        if isValid(page):  # 宿主窗口销毁时可能已一并释放页面。
+            page.close()
+            page.deleteLater()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)

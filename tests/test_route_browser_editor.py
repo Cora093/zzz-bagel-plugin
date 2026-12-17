@@ -987,6 +987,7 @@ def test_editor_locate_track_record_and_trial_flows(
         editor.close()
 
 
+@pytest.mark.usefixtures('controls_only')
 def test_lifecycle_reuse_browser_open_and_setting_interface(
     qt_app: QApplication, isolated_ctx: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1073,6 +1074,8 @@ def test_lifecycle_reuse_browser_open_and_setting_interface(
     assert new_editor.url in shown_boxes[0]
     assert qt_app.clipboard().text() == new_editor.url
     new_editor.close()
+    page.close()
+    page.deleteLater()
 
 
 def test_http11_keepalive_chunked_negative_length_and_state_error() -> None:
