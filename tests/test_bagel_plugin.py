@@ -147,7 +147,7 @@ def test_load_only_requested_map(tmp_path: Path) -> None:
 
 def _zip_plugin(target_zip: Path) -> Path:
     """把插件目录打成商店风格的 zip：包根就是插件目录名。"""
-    with zipfile.ZipFile(target_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(target_zip, 'w') as zf:
         for path in sorted(PLUGIN_DIR.rglob('*')):
             if not path.is_file() or '__pycache__' in path.parts:
                 continue

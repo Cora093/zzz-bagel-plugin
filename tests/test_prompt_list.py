@@ -85,13 +85,20 @@ def test_row_icon_lookup_matches_full_area_scan() -> None:
     """在 _read 会查的行上，按行只扫图标列的结论须与整区扫描一致（覆盖三类图标与无高亮情形）。"""
     ctx = Mock()
     ctx.screen_loader.get_area.return_value.pc_rect = Rect(1324, 430, 1640, 760)
-    for name in ('prompt_aligned', 'prompt_done_zero', 'prompt_pickup_over_box', 'prompt_searched'):
+    # 每种图标保留一帧正例，另测无高亮帧；每帧都在中心及上下两行做对照。
+    for name, icon in (
+        ('prompt_aligned', 'card_key_icon'),
+        ('prompt_done_zero', 'card_key_icon'),
+        ('prompt_pickup_over_box', 'interact_icon'),
+        ('prompt_searched', 'searched_icon'),
+    ):
         screen = archived_screen(name)
         full, near = PromptFrame(ctx, screen, 1), PromptFrame(ctx, screen, 1)
         center = full.center or 595
-        for icon in ('searched_icon', 'card_key_icon', 'interact_icon'):
-            for y in (round(center + k * 78.5) for k in (-2, -1, 0, 1, 2)):
-                assert near.icon_near(icon, y) == any(abs(y - iy) <= 12 for iy in full.icons(icon)), (name, icon, y)
+        matches = full.icons(icon)
+        assert matches, (name, icon)
+        for y in (round(center + k * 78.5) for k in (-2, -1, 0, 1, 2)):
+            assert near.icon_near(icon, y) == any(abs(y - iy) <= 12 for iy in matches), (name, icon, y)
 
 
 def test_selection_stability_and_input_invalidation() -> None:

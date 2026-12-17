@@ -1,7 +1,7 @@
 """有效窗口表在出生点、底图边缘和非标准裁图上的定位回归。"""
 
 import json
-from functools import cache, lru_cache
+from functools import cache
 from pathlib import Path
 
 import cv2
@@ -29,10 +29,10 @@ def _locators(map_id: str | None = None) -> tuple[MapLocator, ...]:
     """模块内缓存各图底图定位器，避免每个用例重复读盘和构建有效窗口表。"""
     if map_id is None:
         return tuple(load_map_locators())
-    return tuple(layer for layer in _locators(None) if layer.name.startswith(f'{map_id}/'))
+    return tuple(layer for layer in _locators() if layer.name.startswith(f'{map_id}/'))
 
 
-@lru_cache(maxsize=1)
+@cache
 def _spawns_data() -> list[dict]:
     return yaml.safe_load((ROOT / 'bagel/assets/game_data/bagel/spawn_points.yml').read_text(encoding='utf-8'))['spawn_points']
 

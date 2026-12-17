@@ -1,12 +1,10 @@
 """正式结算的失败分支与开房卡出售保护。"""
 
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
-from one_dragon.utils import cv2_utils
 
 from bagel import app as bagel_app
 from bagel.config import BagelConfig
@@ -14,6 +12,8 @@ from bagel.operation import settle
 from bagel.operation.deposit import BagelDeposit
 from bagel.operation.go_back import BagelReturn
 from bagel.operation.organize_backpack import BagelOrganizeBackpack
+
+from .sale_frames import sale_frame
 
 
 def test_defeat_during_exit_organize_uses_failure_path(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -102,10 +102,9 @@ def test_sell_new_items_waits_for_slow_warehouse(monkeypatch: pytest.MonkeyPatch
 @pytest.fixture
 def reward_only(monkeypatch: pytest.MonkeyPatch) -> settle.BagelSettleWarehouse:
     """保留实拍撤离奖励，把安全箱替换为空箱。"""
-    screens = Path(__file__).resolve().parents[1] / 'docs/materials/screens'
     op = settle.BagelSettleWarehouse(Mock(), True)
-    op.last_screenshot = cv2_utils.read_image(str(screens / 'warehouse_after_settle.webp'))
-    empty = cv2_utils.read_image(str(screens / 'warehouse_after_deposit.webp'))
+    op.last_screenshot = sale_frame('warehouse_after_settle')
+    empty = sale_frame('warehouse_after_deposit')
     op.last_screenshot[830:960] = empty[830:960]
     op.ctx.ocr_service.get_ocr_result_list.return_value = [Mock(data='撤离奖励', x=0, y=0)]
     monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
