@@ -32,6 +32,27 @@ _PREVIEW = {'出售确认标题', '出售弹窗确认'}
 _GAIN = {'出售获得标题', '出售获得货币', '出售获得确认'}
 
 
+def test_selection_ignores_ring_pulse_but_detects_dim_check() -> None:
+    """空圈变色不算选中，暗色勾号也能独立识别。"""
+    center = WAREHOUSE_SAFE_CENTERS[2]
+    y, x = np.ogrid[-16:16, -16:16]
+    radius_sq = x * x + y * y
+    ring = (radius_sq >= 10 ** 2) & (radius_sq <= 13 ** 2)
+    base = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    cx, cy = center.x + 37, center.y - 48
+    base[cy - 16:cy + 16, cx - 16:cx + 16][ring] = (255, 230, 0)
+    pulse = base.copy()
+    pulse[cy - 16:cy + 16, cx - 16:cx + 16][ring] = (140, 145, 0)
+    assert not sale_preview.selection_patch_changed(base, pulse, center)
+
+    selected = pulse.copy()
+    for dx in range(-5, 6):
+        dy = 3 - abs(dx + 2)
+        selected[cy + dy - 1:cy + dy + 2, cx + dx] = (145, 155, 0)
+    assert sale_preview.selection_patch_changed(pulse, selected, center)
+    assert sale_preview.selection_patch_changed(base, selected, center)
+
+
 def test_is_sellable_protects_unknown_and_other() -> None:
     """未认出角标（其他）或未知品质的物品一律保留，不进入本局出售清单。"""
     sell_items = {'贵重物品': ('C', 'B', 'A', 'S'), '其他': ('C', 'B', 'A', 'S', 'Z')}
