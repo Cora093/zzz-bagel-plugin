@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from copy import deepcopy
+from functools import cache
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -59,11 +61,28 @@ def readonly_routes(default_catalog, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def route_yaml(monkeypatch: pytest.MonkeyPatch) -> None:
+    """仅在路线界面测试内按原文缓存解析。文件仍逐次读写，变化后立即重解析。"""
+    import yaml
+
+    from bagel.route import route_store
+
+    parse = cache(yaml.safe_load)
+    monkeypatch.setattr(route_store, 'yaml', SimpleNamespace(
+        safe_load=lambda text: deepcopy(parse(text)),
+        safe_dump=yaml.safe_dump,
+        YAMLError=yaml.YAMLError,
+    ))
+
+
+@pytest.fixture
 def controls_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    """非布局用例使用真实 Qt 控件和信号，省去第三方主题的加载与订阅。"""
+    """非布局用例使用真实 Qt 控件和信号，省去样式表解析及第三方主题订阅。"""
+    from PySide6.QtWidgets import QWidget
     from qfluentwidgets import FluentStyleSheet
 
     monkeypatch.setattr(FluentStyleSheet, 'apply', lambda *args, **kwargs: None)
+    monkeypatch.setattr(QWidget, 'setStyleSheet', lambda self, style: None)
 
 
 @pytest.fixture

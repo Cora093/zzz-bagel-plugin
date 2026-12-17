@@ -103,7 +103,7 @@ def test_rally_config_defaults_validation_and_keycard_protection(empty_work_dir:
         config.rally_map_modes = {MAP_JANUS: ('invalid',)}
 
 
-@pytest.mark.usefixtures('controls_only')
+@pytest.mark.usefixtures('controls_only', 'route_yaml')
 def test_rally_settings_ui_matrix_graying_and_multi_select(open_settings) -> None:
     """设置页四张调查入口卡按选图顺序排列；切入拉力隐藏单图搜刮方式与难度、按路线编辑器置灰并支持双开。"""
     from bagel.defs import SELECT_PAGE_MAPS
@@ -203,7 +203,7 @@ def test_rally_room_groups_keep_one_selection_per_map(open_settings) -> None:
     assert rooms.selected() == config.keycard_rooms == ['bunless_storage_2f']
 
 
-@pytest.mark.usefixtures('controls_only')
+@pytest.mark.usefixtures('controls_only', 'route_yaml')
 def test_rally_settings_preserve_modes_on_route_read_error(open_settings) -> None:
     """路线暂时无法读取时，刷新设置页不能把已保存的分图策略改成跳过。"""
     config = BagelConfig(0, 'rally_read_error')

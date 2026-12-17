@@ -77,7 +77,7 @@ def qt_app() -> QApplication:
 
 @pytest.fixture
 def isolated_ctx(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layer_origins: dict[str, tuple[int, int]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layer_origins: dict[str, tuple[int, int]], route_yaml,
 ) -> Iterator[Any]:
     """把工作目录与插件数据目录切到临时目录，并回收会话缓存。"""
     from bagel.gui import route_web_editor
