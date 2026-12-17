@@ -69,6 +69,7 @@ from ..defs import (
     DEFAULT_LOW_PRIORITY_ITEMS,
     DEFAULT_MAX_RUN_HOURS,
     DEFAULT_SELL_ITEMS,
+    DEFAULT_SELL_MODE,
     DIFFICULTY_HARD,
     DIFFICULTY_HAZARD,
     DIFFICULTY_NORMAL,
@@ -97,6 +98,7 @@ from ..defs import (
     SELECT_PAGE_MAPS,
     SELL_MODE_SAFE,
     SELL_MODE_WAREHOUSE,
+    SELL_MODES,
     SELL_TYPES,
     STOP_MODE_CLOCK,
     STOP_MODE_DURATION,
@@ -1870,9 +1872,6 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         blueprint_q = items.get('蓝图', ())
         if blueprint_q:
             warnings.append(f'本局蓝图（{_quality_text(blueprint_q)}）会被出售，请注意确认。')
-        high_material = tuple(q for q in ('S', 'Z') if sells('材料', q))
-        if high_material:
-            warnings.append(f'本局高品材料（{"、".join(high_material)}）会被出售，请注意确认。')
         return validation, warnings
 
     def _refresh_clean_options(self) -> None:
@@ -2088,12 +2087,16 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             # 开房卡存了一张没有房间的地图（手改配置）：改到第一张有房间的地图。
             log.warning('贝果设置：开房卡没有%s的房间，已改到 %s', previous, self.config.map_name)
         self._normalize_time_settings()
+        sell_mode = self.config.get('sell_mode', DEFAULT_SELL_MODE)
+        if type(sell_mode) is not str or sell_mode not in SELL_MODES:
+            self.config.sell_mode = DEFAULT_SELL_MODE
+            log.warning('贝果设置：出售方式无法识别，已改回「仅卖本局」')
         # 切换账号或应用组时，不能把上一个账号的目标带到「不限局数」的输入框中。
         rounds = self.config.max_success_rounds
         self.success_count.setValue(rounds or 1)
         self.success_count.setEnabled(rounds != 0)
         (self.limit_rounds if rounds else self.unlimited_rounds).setChecked(True)
-        self.sell_mode_selector.set_value(SELL_MODE_WAREHOUSE if self.config.is_warehouse_sell else SELL_MODE_SAFE)
+        self.sell_mode_selector.set_value(self.config.sell_mode)
         for control, field in (
             (self.failure_count, 'max_consecutive_failures'),
             (self.sell_interval, 'sell_interval'),

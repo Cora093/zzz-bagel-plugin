@@ -32,7 +32,8 @@ class BagelSellSafeItems(BagelOperation):
     STATUS_DONE: str = '本局物品出售已完成'
     _CLICK_CONFIRM_SECONDS: float = 1.5
     _MAX_SLOT_RETRIES: int = 2
-    _PREVIEW_CONFIRM_FAIL_FRAMES: int = 2
+    _PREVIEW_CONTENT_FAIL_FRAMES: int = 2
+    _PREVIEW_MAX_FRAMES: int = 6  # 仅图标不符时最多再等 5 次，每次 0.4 秒，覆盖完整动画周期。
 
     def __init__(
         self,
@@ -64,6 +65,7 @@ class BagelSellSafeItems(BagelOperation):
             index for index in self.safe_before if index not in self._planned_indices
         )
         self._warehouse_before: int | None = None
+        self._warehouse_recheck_pending: bool = False
         self._sell_base_frame: MatLike | None = None
         self._selected: set[int] = set()
         self._pending_slot: PlannedSaleSlot | None = None
@@ -71,6 +73,7 @@ class BagelSellSafeItems(BagelOperation):
         self._pending_retries: int = 0
         self._preview_frame: MatLike | None = None
         self._preview_mismatch_frames: int = 0
+        self._preview_content_mismatch_frames: int = 0
         self._waiting_since: float = 0.0
         self._last_frame: float = 0.0
         self._state: str = '未知画面'
@@ -85,6 +88,7 @@ class BagelSellSafeItems(BagelOperation):
         """每次执行清空基线与勾选进度。"""
         super().handle_init()
         self._warehouse_before = None
+        self._warehouse_recheck_pending = False
         self._sell_base_frame = None
         self._selected = set()
         self._pending_slot = None
@@ -92,6 +96,7 @@ class BagelSellSafeItems(BagelOperation):
         self._pending_retries = 0
         self._preview_frame = None
         self._preview_mismatch_frames = 0
+        self._preview_content_mismatch_frames = 0
         self._waiting_since = 0.0
         self._last_frame = 0.0
         self._state = '未知画面'
@@ -125,6 +130,13 @@ class BagelSellSafeItems(BagelOperation):
         pair = parse_capacity_pair(read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量'))
         return None if pair is None else pair[0]
 
+    def _recheck_warehouse(self, reason: str) -> OperationRoundResult:
+        """售前读数和售后核验各允许复核一次，复核时不发送点击。"""
+        if self._warehouse_recheck_pending:
+            return self.round_fail(f'{reason}，停止并保留现场')
+        self._warehouse_recheck_pending = True
+        return self.round_retry(f'{reason}，等待仓库刷新后复核', wait=0.5)
+
     def _save_preview(self, prefix: str = 'BagelSalePreview') -> None:
         """仅异常时保存确认弹窗截图，正常流程不写盘。"""
         if self._preview_frame is not None:
@@ -143,7 +155,8 @@ class BagelSellSafeItems(BagelOperation):
                 )
             count = self._warehouse_count()
             if count is None:
-                return self.round_fail('出售前无法读取仓库占用，停止并保留现场')
+                return self._recheck_warehouse('出售前无法读取仓库占用')
+            self._warehouse_recheck_pending = False
             self._warehouse_before = count
             return self.round_by_find_and_click_area(
                 self.last_screenshot, '贝果-仓库', '批量出售',
@@ -168,8 +181,8 @@ class BagelSellSafeItems(BagelOperation):
             if selection_patch_changed(self._sell_base_frame, self.last_screenshot, WAREHOUSE_SAFE_CENTERS[index])
         }
 
-    @node_from(from_name='打开批量出售', status='批量出售')
-    @node_from(from_name='打开批量出售', status='已到批量出售')
+    # 首次点击只返回等待。后续由底栏识别成功，或两套底栏同时可见时由框架的 until_find_all 返回成功。
+    @node_from(from_name='打开批量出售')
     @operation_node(name='逐格点选安全箱', timeout_seconds=30)
     def select_safe_slots(self) -> OperationRoundResult:
         """逐格点击待售安全箱格心，每点一格核对勾选态变化并确认其余格未受影响。"""
@@ -235,18 +248,28 @@ class BagelSellSafeItems(BagelOperation):
     @node_from(from_name='点击确认出售', status='确认出售')
     @operation_node(name='核对并确认出售弹窗', timeout_seconds=15)
     def confirm_sale_dialog(self) -> OperationRoundResult:
-        """弹窗物品与本局待售清单 1 对 1 核对通过后才点击确认；任何不符立即停止。"""
+        """仅在同一帧中所有物品都与本局待售清单一一匹配时确认。"""
         if not self._has_area('出售确认标题'):
             return self.round_wait('等待出售确认弹窗', wait=0.5)
         self._preview_frame = self.last_screenshot.copy()
         verify = verify_sale_preview(self.last_screenshot, self.planned)
         if not verify.ok:
             self._preview_mismatch_frames += 1
-            if self._preview_mismatch_frames < self._PREVIEW_CONFIRM_FAIL_FRAMES:
-                return self.round_wait(f'{verify.reason}，等待确认弹窗稳定后复核', wait=0.5)
+            if verify.icon_mismatch:
+                self._preview_content_mismatch_frames = 0
+                wait = 0.4
+            else:
+                self._preview_content_mismatch_frames += 1
+                wait = 0.5
+            if (
+                self._preview_content_mismatch_frames < self._PREVIEW_CONTENT_FAIL_FRAMES
+                and self._preview_mismatch_frames < self._PREVIEW_MAX_FRAMES
+            ):
+                return self.round_wait(f'{verify.reason}，等待确认弹窗稳定后复核', wait=wait)
             self._save_preview('BagelSalePreviewMismatch')
             return self.round_fail(f'{verify.reason}，拒绝确认出售并保留现场')
         self._preview_mismatch_frames = 0
+        self._preview_content_mismatch_frames = 0
         log.info(
             '贝果本局出售核对通过：%s 件（最低图标匹配 %.2f）',
             verify.preview_count, verify.min_score,
@@ -288,19 +311,21 @@ class BagelSellSafeItems(BagelOperation):
 
     def _verify_after_sale(self) -> OperationRoundResult:
         """确认待售格清空、保留格仍在，且右侧仓库旧库存未减少。"""
-        safe_after = safe_occupied_indices(self.last_screenshot)
-        if safe_after is None:
-            return self.round_fail('出售后安全箱状态不明，停止并保留现场')
-        if safe_after != self._expected_safe_after:
-            return self.round_fail(
-                f'出售后安全箱占用不符（预期 {self._expected_safe_after}，实测 {safe_after}），停止并保留现场',
-            )
-        warehouse_after = self._warehouse_count()
-        if warehouse_after is None or self._warehouse_before is None:
+        if self._warehouse_before is None:
             return self.round_fail('出售后无法核对仓库占用，停止并保留现场')
+        warehouse_after = self._warehouse_count()
+        if warehouse_after is None:
+            return self._recheck_warehouse('出售后无法核对仓库占用')
         if warehouse_after < self._warehouse_before:
             return self.round_fail(
                 f'出售后仓库占用下降（{self._warehouse_before} -> {warehouse_after}），停止并保留现场',
+            )
+        safe_after = safe_occupied_indices(self.last_screenshot)
+        if safe_after is None:
+            return self._recheck_warehouse('出售后安全箱状态不明')
+        if safe_after != self._expected_safe_after:
+            return self._recheck_warehouse(
+                f'出售后安全箱占用不符（预期 {self._expected_safe_after}，实测 {safe_after}）',
             )
         log.info(
             '贝果本局出售核验：售出 %s 件；安全箱 %s -> %s，仓库旧库存 %s -> %s 保持不变',

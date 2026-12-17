@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
+from one_dragon.base.screen import screen_utils
 from one_dragon.utils import cv2_utils
 
 from bagel.operation import sell_safe
@@ -157,7 +158,8 @@ class _SafeSaleHarness:
         self.gain_text: str = '320000'
         self.safe: tuple[int, ...] | None = safe_before
         self.changed_slots: set[int] = set()
-        self.preview_result = sale_preview.PreviewVerifyResult(True, '通过', len(planned), 0.85)
+        self.preview_qualities = [slot.quality for slot in planned]
+        self.preview_score = 0.85
         self.area_clicks: list[str] = []
         self.point_clicks: list[Point] = []
         self.shots = Mock()
@@ -175,25 +177,47 @@ class _SafeSaleHarness:
                 center == WAREHOUSE_SAFE_CENTERS[idx] for idx in self.changed_slots
             ),
         )
-        monkeypatch.setattr(sell_safe, 'verify_sale_preview', lambda _sc, _planned: self.preview_result)
+        # 只模拟弹窗图像读数，数量、品质和图标的判断走正式核对逻辑。
+        monkeypatch.setattr(
+            sale_preview, 'slot_occupied', lambda _, center: center in PREVIEW_CENTERS[:len(self.preview_qualities)],
+        )
+        monkeypatch.setattr(
+            sale_preview, 'identify_preview_quality', lambda _, center: self.preview_qualities[PREVIEW_CENTERS.index(center)],
+        )
+        monkeypatch.setattr(sale_preview, 'preview_icon_match_score', lambda *_: self.preview_score)
         monkeypatch.setattr('bagel.screenshot.save_screenshot', self.shots)
         monkeypatch.setattr(BagelSellSafeItems, 'operation_usage_time', property(lambda _: self.time))
-        monkeypatch.setattr(op, 'round_by_find_and_click_area', self._click_area)
+        # 保留框架的 until_find_all 和节点转移逻辑，只替换图像识别、点击与点击前等待。
+        monkeypatch.setattr('one_dragon.base.operation.operation.time.sleep', lambda _: None)
+        monkeypatch.setattr(screen_utils, 'find_and_click_area', self._click_area)
+        monkeypatch.setattr(screen_utils, 'find_area', self._find_area)
+        op.ctx.screen_loader.get_area.return_value.goto_list = []
         op.ctx.controller.click.side_effect = self._click_point
-        op.last_screenshot = np.zeros((10, 10, 3), dtype=np.uint8)
+        op.last_screenshot = np.zeros((1080, 1920, 3), dtype=np.uint8)
         op.need_check_game_win = False
         op._init_network()
 
-    def _click_area(self, _img, _screen, area: str, **_kwargs):
-        assert area in self.visible
-        self.area_clicks.append(area)
-        if area == '批量出售' and _kwargs.get('until_find_all'):
-            return self.op.round_wait(area)
-        return self.op.round_success(area)
+    def _find_area(self, area_name: str, **_kwargs) -> screen_utils.FindAreaResultEnum:
+        return screen_utils.FindAreaResultEnum.TRUE if area_name in self.visible else screen_utils.FindAreaResultEnum.FALSE
+
+    def _click_area(self, area_name: str, **_kwargs) -> screen_utils.OcrClickResultEnum:
+        assert area_name in self.visible
+        self.area_clicks.append(area_name)
+        return screen_utils.OcrClickResultEnum.OCR_CLICK_SUCCESS
 
     def open_sell(self) -> None:
         assert self.step(_IDLE).result == OperationRoundResultEnum.WAIT
         assert self.step(_EMPTY_SELL).is_success
+
+    def open_preview(self) -> None:
+        self.open_sell()
+        assert self.step(_EMPTY_SELL).result == OperationRoundResultEnum.WAIT
+        for i, slot in enumerate(self.op.planned, 1):
+            self.changed_slots.add(slot.index)
+            selected = self.step(_PENDING_SELL)
+            assert not selected.is_fail and selected.is_success == (i == len(self.op.planned))
+        assert self.step(_PENDING_SELL).result == OperationRoundResultEnum.WAIT
+        assert self.step(_PREVIEW).is_success
 
     def _click_point(self, point: Point) -> None:
         self.point_clicks.append(point)
@@ -258,7 +282,8 @@ def test_sell_safe_items_happy_path_keeps_old_stock_unchanged(monkeypatch: pytes
     h.changed_slots.add(2)
     assert h.step(_PENDING_SELL).is_success  # 点选完成
 
-    assert h.step(_PENDING_SELL).is_success  # 点击确认出售
+    assert h.step(_PENDING_SELL).result == OperationRoundResultEnum.WAIT  # 点击确认出售
+    assert h.step(_PREVIEW).is_success  # 确认弹窗已出现
     assert h.step(_PREVIEW).is_success  # 核对通过并确认出售弹窗
     assert h.area_clicks[-2:] == ['确认出售', '出售弹窗确认']
 
@@ -273,42 +298,126 @@ def test_sell_safe_items_happy_path_keeps_old_stock_unchanged(monkeypatch: pytes
     h.shots.assert_not_called()
 
 
-def test_sell_safe_aborts_on_preview_mismatch_without_confirming(monkeypatch: pytest.MonkeyPatch) -> None:
-    """确认弹窗首帧不符先等一帧复核（防淡入动画误判），连续不符即停止留图，绝不点出售弹窗确认。"""
-    planned = (PlannedSaleSlot(1, WAREHOUSE_SAFE_CENTERS[1], 'S', '战术棱镜', None),)
-    h = _SafeSaleHarness(monkeypatch, planned, safe_before=(0, 1))
-    h.preview_result = sale_preview.PreviewVerifyResult(False, '确认弹窗物品数不符（预期 1，实测 9）', 9)
+@pytest.fixture
+def sale(monkeypatch: pytest.MonkeyPatch) -> _SafeSaleHarness:
+    slot = PlannedSaleSlot(1, WAREHOUSE_SAFE_CENTERS[1], 'S', '贵重物品', None)
+    return _SafeSaleHarness(monkeypatch, (slot,), safe_before=(0, 1))
 
-    h.open_sell()
-    wait_res = h.step(_EMPTY_SELL)
-    assert not wait_res.is_success and not wait_res.is_fail
-    h.changed_slots.add(1)
-    assert h.step(_PENDING_SELL).is_success
-    assert h.step(_PENDING_SELL).is_success
-    recheck = h.step(_PREVIEW)
-    assert not recheck.is_success and not recheck.is_fail
-    assert '出售弹窗确认' not in h.area_clicks
-    h.shots.assert_not_called()
-    failed = h.step(_PREVIEW)
+
+@pytest.mark.parametrize('qualities', [['S', 'S'], ['A']])
+def test_preview_count_or_quality_mismatch_stops_on_second_frame(
+    sale: _SafeSaleHarness, qualities: list[str],
+) -> None:
+    sale.open_preview()
+    sale.preview_qualities = qualities
+    assert sale.step(_PREVIEW).result == OperationRoundResultEnum.WAIT
+    assert '出售弹窗确认' not in sale.area_clicks
+    sale.shots.assert_not_called()
+    failed = sale.step(_PREVIEW)
     assert failed.is_fail and '拒绝确认出售' in failed.status
-    assert '出售弹窗确认' not in h.area_clicks
-    h.shots.assert_called_once()
+    assert '出售弹窗确认' not in sale.area_clicks
+    sale.shots.assert_called_once()
+    assert sale.shots.call_args.args[-1] == 'BagelSalePreviewMismatch'
 
-    # 若首帧淡入未完成、第二帧恢复匹配，则正常确认出售且不留异常图
-    h_ok = _SafeSaleHarness(monkeypatch, planned, safe_before=(0, 1))
-    h_ok.preview_result = sale_preview.PreviewVerifyResult(False, '确认弹窗物品数不符（预期 1，实测 0）', 0)
-    h_ok.open_sell()
-    assert not h_ok.step(_EMPTY_SELL).is_fail
-    h_ok.changed_slots.add(1)
-    assert h_ok.step(_PENDING_SELL).is_success
-    assert h_ok.step(_PENDING_SELL).is_success
-    first_check = h_ok.step(_PREVIEW)
-    assert not first_check.is_success and not first_check.is_fail
-    assert '出售弹窗确认' not in h_ok.area_clicks
-    h_ok.preview_result = sale_preview.PreviewVerifyResult(True, '通过', 1, 0.85)
-    assert h_ok.step(_PREVIEW).is_success
-    assert h_ok.area_clicks[-1] == '出售弹窗确认'
-    h_ok.shots.assert_not_called()
+
+def test_preview_fade_in_recovers_on_second_frame(sale: _SafeSaleHarness) -> None:
+    sale.open_preview()
+    sale.preview_qualities = []
+    assert sale.step(_PREVIEW).result == OperationRoundResultEnum.WAIT
+    sale.preview_qualities = ['S']
+    assert sale.step(_PREVIEW).is_success
+    assert sale.area_clicks.count('出售弹窗确认') == 1
+    sale.shots.assert_not_called()
+
+
+def test_alternating_preview_mismatches_are_bounded(sale: _SafeSaleHarness) -> None:
+    """不同原因交替出现时也不能无限复核或拼凑不同帧的核对结果。"""
+    sale.open_preview()
+    sale.preview_score = 0.3
+    for quality in ('S', 'A', 'S', 'A', 'S'):
+        sale.preview_qualities = [quality]
+        assert sale.step(_PREVIEW).result == OperationRoundResultEnum.WAIT
+    sale.preview_qualities = ['A']
+    assert sale.step(_PREVIEW).is_fail
+    assert '出售弹窗确认' not in sale.area_clicks
+    sale.shots.assert_called_once()
+
+
+@pytest.mark.parametrize('last_score', [0.60, 0.599])
+def test_animated_icon_must_match_within_six_frames(
+    sale: _SafeSaleHarness, last_score: float, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """动态 S 卡低分期间绝不确认，最后一帧也必须达到 0.60。"""
+    sale.open_preview()
+    wait = Mock()
+    monkeypatch.setattr(sale.op, '_after_round_wait', wait)
+    for score in (0.504, 0.330, 0.142, 0.107, 0.555):
+        sale.preview_score = score
+        assert sale.step(_PREVIEW, delta=0.4).result == OperationRoundResultEnum.WAIT
+        assert wait.call_args.kwargs['wait'] == 0.4
+        assert '出售弹窗确认' not in sale.area_clicks
+        sale.shots.assert_not_called()
+    sale.preview_score = last_score
+    result = sale.step(_PREVIEW, delta=0.4)
+    if last_score == 0.60:
+        assert result.is_success
+        assert sale.area_clicks.count('出售弹窗确认') == 1
+        sale.shots.assert_not_called()
+    else:
+        assert result.is_fail and '拒绝确认出售' in result.status
+        assert '出售弹窗确认' not in sale.area_clicks
+        sale.shots.assert_called_once()
+        assert sale.shots.call_args.args[-1] == 'BagelSalePreviewMismatch'
+
+
+@pytest.mark.parametrize('recover', [True, False])
+def test_before_sale_rechecks_unreadable_count_once(sale: _SafeSaleHarness, recover: bool) -> None:
+    sale.warehouse_text = ''
+    assert sale.step(_IDLE).result == OperationRoundResultEnum.RETRY
+    assert not sale.area_clicks
+    if recover:
+        sale.warehouse_text = '全部(216/280)'
+        sale.open_preview()
+        assert sale.step(_PREVIEW).is_success
+        # 售前复核不能占用售后等待安全箱刷新的机会。
+        assert sale.step(_IDLE).result == OperationRoundResultEnum.RETRY
+        sale.safe = (0,)
+        assert sale.step(_IDLE).is_success
+        assert sale.area_clicks == ['批量出售', '确认出售', '出售弹窗确认']
+    else:
+        assert sale.step(_IDLE).is_fail
+        assert not sale.area_clicks
+
+
+def test_open_sell_overlapping_bars_still_lead_to_selection(sale: _SafeSaleHarness) -> None:
+    """已点击后两套底栏同时命中，框架直接返回区域名，仍应进入点选。"""
+    assert sale.step(_IDLE).result == OperationRoundResultEnum.WAIT
+    assert sale.step(_IDLE | _EMPTY_SELL).status == '批量出售'
+    assert sale.step(_EMPTY_SELL).result == OperationRoundResultEnum.WAIT
+    assert sale.area_clicks == ['批量出售']
+    assert sale.point_clicks == [WAREHOUSE_SAFE_CENTERS[1]]
+
+
+@pytest.mark.parametrize(('count', 'safe'), [('', (0,)), ('全部(216/280)', None), ('全部(216/280)', (0, 1))])
+@pytest.mark.parametrize('recover', [True, False])
+def test_after_sale_rechecks_warehouse_once(
+    sale: _SafeSaleHarness, count: str, safe: tuple[int, ...] | None, recover: bool,
+) -> None:
+    sale.open_preview()
+    assert sale.step(_PREVIEW).is_success
+    assert sale.step(_GAIN).result == OperationRoundResultEnum.WAIT
+    sale.warehouse_text, sale.safe = count, safe
+    assert sale.step(_IDLE).result == OperationRoundResultEnum.RETRY
+    sale.shots.assert_not_called()
+    if recover:
+        sale.warehouse_text, sale.safe = '全部(216/280)', (0,)
+        assert sale.step(_IDLE).is_success
+        sale.shots.assert_not_called()
+    else:
+        assert sale.step(_IDLE).is_fail
+        sale.shots.assert_called_once()
+        assert sale.shots.call_args.args[-1] == 'BagelSalePreview'
+    assert sale.area_clicks == ['批量出售', '确认出售', '出售弹窗确认', '出售获得确认']
 
 
 def test_sell_safe_fails_if_unintended_slot_changes_or_warehouse_shrinks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -323,17 +432,13 @@ def test_sell_safe_fails_if_unintended_slot_changes_or_warehouse_shrinks(monkeyp
     assert failed_sel.is_fail and '意外变化' in failed_sel.status
 
     h2 = _SafeSaleHarness(monkeypatch, planned, safe_before=(0, 1))
-    h2.open_sell()
-    wait_res2 = h2.step(_EMPTY_SELL)
-    assert not wait_res2.is_success and not wait_res2.is_fail
-    h2.changed_slots.add(1)
-    assert h2.step(_PENDING_SELL).is_success
-    assert h2.step(_PENDING_SELL).is_success
+    h2.open_preview()
     assert h2.step(_PREVIEW).is_success
-    h2.safe = (0,)
+    # 即使安全箱也没刷新，仓库占用下降仍优先立即停止。
     h2.warehouse_text = '全部(215/280)'  # 旧库存意外减少 1
     failed_wh = h2.step(_IDLE)
     assert failed_wh.is_fail and '仓库占用下降' in failed_wh.status
+    h2.shots.assert_called_once()
 
 
 def test_selection_must_still_match_before_preview(monkeypatch: pytest.MonkeyPatch) -> None:

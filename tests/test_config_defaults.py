@@ -275,6 +275,9 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     assert tuple(page.sale_ladders.keys()) == SELL_TYPES
     page.clean_mode.setCurrentItem('custom')
     assert config.sell_items == DEFAULT_SELL_ITEMS
+    assert page.sale_warning.isHidden() and not page.sale_warning.text()
+    page.sale_ladders['材料'].quality_clicked.emit('Z')
+    assert '红色（Z）' in page.sale_warning.text() and page.sale_warning.text().count('材料') == 1
     page.sale_ladders['贵重物品'].quality_clicked.emit('Z')
     page.sale_ladders['贵重物品'].quality_clicked.emit('A')
     assert config.sell_items['贵重物品'] == ('C', 'B', 'S', 'Z')
@@ -318,13 +321,13 @@ def test_settings_schemes_toggles_and_clear_persistence(empty_work_dir: Path) ->
     page2.clean_mode.setCurrentItem('custom')
     assert config2.sell_items == {}
 
-    # 切到包含门禁卡、蓝图与高品材料的自定义方案，校验提示文案（开房卡排除门禁卡）
+    # 开房卡排除门禁卡，S 级材料在默认范围内，只有蓝图需要提示。
     config2.sell_items = {'门禁卡': ('S', 'Z'), '蓝图': ('S', 'Z'), '材料': ('S',)}
     page2.on_interface_shown()
     app.processEvents()
     app.processEvents()
     warning = page2.sale_warning.text()
-    assert '门禁卡' not in warning and '蓝图' in warning and '高品材料' in warning
+    assert '门禁卡' not in warning and '蓝图' in warning and '材料' not in warning
 
 
 def test_map_entry_cards_and_difficulty_preservation(empty_work_dir: Path) -> None:
@@ -609,6 +612,32 @@ def test_reset_buttons_restore_defaults(empty_work_dir: Path) -> None:
 
     page._reset_keys(('low_priority_mode',))
     assert config.low_priority_mode == 'default' and config.low_priority_items == {'材料': ('C', 'B')}
+
+
+@pytest.mark.parametrize('invalid_mode', ['warehosue', 1, ['safe']])
+def test_settings_repairs_invalid_sell_mode(
+    empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch, invalid_mode: object,
+) -> None:
+    """手改非法出售方式时，打开设置页恢复默认并写回，重开后无需再次修复。"""
+    from bagel.config import BagelConfig
+    from bagel.defs import DEFAULT_SELL_MODE
+    from bagel.gui import setting_interface
+
+    config = BagelConfig(0, 'test_invalid_sell_mode')
+    config.update('sell_mode', invalid_mode)
+    with pytest.raises(ValueError, match='sell_mode'):
+        config.validate()
+    warning = Mock()
+    monkeypatch.setattr(setting_interface.log, 'warning', warning)
+    _app, page = _open_settings(empty_work_dir, config)
+    assert page.sell_mode_selector.currentRouteKey() == DEFAULT_SELL_MODE
+    assert page.sale_interval_card.isHidden()
+    saved = BagelConfig(0, 'test_invalid_sell_mode')
+    assert saved.get('sell_mode') == DEFAULT_SELL_MODE
+    saved.validate()
+    page.init_config()
+    warning.assert_called_once()
+    assert '出售方式' in warning.call_args.args[0]
 
 
 def test_dual_sell_mode_ui_and_validation(empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:

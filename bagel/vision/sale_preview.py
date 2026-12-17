@@ -47,7 +47,9 @@ _PREVIEW_QUALITY_V_MIN: float = 40.0
 PREVIEW_WINDOW_HALF: int = 44
 _PREVIEW_SCALES: tuple[float, ...] = (0.76, 0.80, 0.84, 0.88, 0.92, 0.96)
 PREVIEW_ICON_MATCH_MIN: float = 0.60
-"""确认弹窗 1 对 1 图标比对最低相关度（三通道取最小值）；实测不同物品约 0.11–0.26，同一物品 0.67–0.88。"""
+"""确认弹窗图标按三通道最低相关度核对。部分 S 级贵重物品约每 1.5 秒循环一次动画，
+同一物品在不同动画相位也可能低于阈值，仅在数量和品质一致时等待图标恢复。
+"""
 
 # 空圈外沿会周期性变色。只采样勾号所在的 12×12 圈心，避开外沿和卡面动画。
 _SELECT_RING_BOX: tuple[int, int, int, int] = (31, -54, 43, -42)
@@ -79,6 +81,8 @@ class PreviewVerifyResult:
     reason: str
     preview_count: int
     min_score: float = 0.0
+    icon_mismatch: bool = False
+    """数量和各品质件数均一致，只有图标未通过一一匹配。"""
 
 
 def is_sellable(mark: BagelSlotMark, sell_items: Mapping[str, Collection[str]]) -> bool:
@@ -234,6 +238,13 @@ def verify_sale_preview(
             len(occupied),
         )
     qualities = [identify_preview_quality(screen, center) for center in occupied]
+    expected = [slot.quality for slot in planned]
+    if sorted(qualities) != sorted(expected):
+        return PreviewVerifyResult(
+            False,
+            f'确认弹窗物品品质不符（预期 {"、".join(expected)}，实测 {"、".join(qualities)}）',
+            len(occupied),
+        )
     windows = [icon_patch(screen, center, PREVIEW_WINDOW_HALF) for center in occupied]
     count = len(planned)
     scores: list[list[float]] = [[-1.0] * count for _ in range(count)]
@@ -249,12 +260,11 @@ def verify_sale_preview(
         if pair_min > best_min:
             best_min = pair_min
     if best_min < min_icon_score:
-        expected_q = '、'.join(slot.quality for slot in planned)
-        actual_q = '、'.join(qualities)
         return PreviewVerifyResult(
             False,
-            f'确认弹窗物品与待售安全箱不匹配（预期品质 {expected_q}，弹窗品质 {actual_q}，最低图标匹配 {best_min:.2f}）',
+            f'确认弹窗物品图标不符（最低图标匹配 {best_min:.2f}）',
             len(occupied),
             best_min,
+            icon_mismatch=True,
         )
     return PreviewVerifyResult(True, '确认弹窗 1 对 1 核对通过', len(occupied), best_min)
