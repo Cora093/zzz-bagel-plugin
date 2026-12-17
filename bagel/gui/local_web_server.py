@@ -78,6 +78,9 @@ SSE_POLL_SECONDS: float = 0.5
 SSE_QUEUE_LIMIT: int = 256
 """单个 SSE 订阅队列容量；慢客户端溢出时丢弃最旧消息，不阻塞发布方。"""
 
+EventQueue = queue.Queue[tuple[int, str] | None]
+EventSubscription = tuple[EventQueue, str, int]
+
 
 def resolve_request(root: Path, request_path: str) -> Path | None:
     """把静态请求路径映射为白名单内的文件。
@@ -140,6 +143,7 @@ class LocalWebServer:
         *,
         state_provider: Callable[[], dict[str, Any]] | None = None,
         command_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        event_subscriber: Callable[[], EventSubscription | None] | None = None,
         token: str | None = None,
     ) -> None:
         """
@@ -147,6 +151,7 @@ class LocalWebServer:
             plugin_dir: 插件根目录；首页取其下 ``web/index.html``。
             state_provider: 返回编辑器完整状态字典的回调，供 ``/api/state`` 与 SSE 初始帧使用。
             command_handler: 执行 ``(cmd, args)`` 并返回 JSON 响应字典的回调。
+            event_subscriber: 在状态所属线程调用 subscribe_events，串行建立订阅与快照。
             token: 可选固定会话令牌（测试用）；未传时自动生成 192 位随机令牌。
         """
         self._root: Path = plugin_dir
@@ -155,10 +160,11 @@ class LocalWebServer:
             command_handler
         )
         self._token: str = token if token is not None else secrets.token_urlsafe(24)
+        self._event_subscriber = event_subscriber
         self._closed: threading.Event = threading.Event()
         self._close_lock: threading.Lock = threading.Lock()
-        self._sub_lock: threading.Lock = threading.Lock()
-        self._subscribers: set[queue.Queue[str | None]] = set()
+        self._sub_lock: threading.RLock = threading.RLock()
+        self._subscribers: set[EventQueue] = set()
         self._event_seq: int = 0
 
         owner = self
@@ -395,18 +401,10 @@ class LocalWebServer:
                 self._send_json(HTTPStatus.OK, result)
 
             def _handle_events(self) -> None:
-                sub = owner._subscribe()
-                if sub is None:
-                    self._send_json(
-                        HTTPStatus.SERVICE_UNAVAILABLE,
-                        {'ok': False, 'message': '服务已关闭', 'data': None},
-                        close=True,
-                    )
-                    return
                 try:
-                    initial_state = owner._read_state()
+                    subscribe = owner._event_subscriber or owner.subscribe_events
+                    subscription = subscribe()
                 except Exception as error:
-                    owner._unsubscribe(sub)
                     log.error('贝果路线编辑器初始化 SSE 状态失败', exc_info=True)
                     self._send_json(
                         HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -414,6 +412,14 @@ class LocalWebServer:
                         close=True,
                     )
                     return
+                if subscription is None:
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {'ok': False, 'message': '服务已关闭', 'data': None},
+                        close=True,
+                    )
+                    return
+                sub, initial, snapshot_version = subscription
                 self.close_connection = True
                 try:
                     # 防止对端停止读取时 write 永久阻塞关服线程。
@@ -428,14 +434,13 @@ class LocalWebServer:
                     self.send_header('Referrer-Policy', 'no-referrer')
                     self.end_headers()
 
-                    initial = owner._format_sse('state', initial_state)
                     self.wfile.write(initial.encode('utf-8'))
                     self.wfile.flush()
 
                     idle_elapsed = 0.0
                     while not owner._closed.is_set():
                         try:
-                            frame = sub.get(timeout=SSE_POLL_SECONDS)
+                            item = sub.get(timeout=SSE_POLL_SECONDS)
                         except queue.Empty:
                             idle_elapsed += SSE_POLL_SECONDS
                             if idle_elapsed >= SSE_KEEPALIVE_SECONDS:
@@ -444,8 +449,11 @@ class LocalWebServer:
                                 self.wfile.flush()
                             continue
                         idle_elapsed = 0.0
-                        if frame is None:
+                        if item is None:
                             break
+                        version, frame = item
+                        if version <= snapshot_version:
+                            continue
                         self.wfile.write(frame.encode('utf-8'))
                         self.wfile.flush()
                     # 停机时若队列中已有 server_closing 尚未写出，尽量刷出最后一条通知。
@@ -456,7 +464,10 @@ class LocalWebServer:
                             break
                         if tail is None:
                             break
-                        self.wfile.write(tail.encode('utf-8'))
+                        version, frame = tail
+                        if version <= snapshot_version:
+                            continue
+                        self.wfile.write(frame.encode('utf-8'))
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
                     return
@@ -518,26 +529,41 @@ class LocalWebServer:
         encoded = json.dumps(data, ensure_ascii=False)
         return f'id: {seq}\nevent: {event}\ndata: {encoded}\n\n'
 
-    def _format_sse(self, event: str, data: Any) -> str:
-        """把事件名与数据编码为标准 SSE 帧。"""
-        with self._sub_lock:
-            return self._format_sse_locked(event, data)
-
-    def _subscribe(self) -> queue.Queue[str | None] | None:
+    def _subscribe(self) -> EventQueue | None:
         """注册一个新的 SSE 客户端队列；服务已关闭时返回 None。"""
         with self._sub_lock:
             if self._closed.is_set():
                 return None
-            sub: queue.Queue[str | None] = queue.Queue(maxsize=SSE_QUEUE_LIMIT)
+            sub: EventQueue = queue.Queue(maxsize=SSE_QUEUE_LIMIT)
             self._subscribers.add(sub)
             return sub
 
-    def _unsubscribe(self, sub: queue.Queue[str | None]) -> None:
+    def _unsubscribe(self, sub: EventQueue) -> None:
         """移除已断开的 SSE 客户端队列。"""
         with self._sub_lock:
             self._subscribers.discard(sub)
 
-    def _enqueue(self, sub: queue.Queue[str | None], item: str | None) -> None:
+    def subscribe_events(self) -> EventSubscription | None:
+        """在状态所属线程建立订阅和快照，并记录快照已包含的事件版本。"""
+        with self._sub_lock:
+            sub = self._subscribe()
+            if sub is None:
+                return None
+            try:
+                state = self._read_state()
+                version = self._event_seq
+                encoded = json.dumps(state, ensure_ascii=False)
+                initial = f'id: {version}\nevent: state\ndata: {encoded}\n\n'
+                return sub, initial, version
+            except Exception:
+                self._unsubscribe(sub)
+                raise
+
+    def unsubscribe_events(self, subscription: EventSubscription) -> None:
+        """释放取消或超时的订阅请求，避免遗留无人消费的队列。"""
+        self._unsubscribe(subscription[0])
+
+    def _enqueue(self, sub: EventQueue, item: tuple[int, str] | None) -> None:
         """非阻塞向单个订阅队列投递帧；满队时先丢最旧条目，保证不卡发布方。"""
         while True:
             try:
@@ -560,9 +586,8 @@ class LocalWebServer:
             if self._closed.is_set():
                 return
             frame = self._format_sse_locked(event, data)
-            targets = list(self._subscribers)
-        for sub in targets:
-            self._enqueue(sub, frame)
+            for sub in self._subscribers:
+                self._enqueue(sub, (self._event_seq, frame))
 
     def close(self) -> None:
         """停止服务、唤醒并结束所有 SSE 连接、释放监听端口。可重复调用。"""
@@ -575,7 +600,7 @@ class LocalWebServer:
             targets = list(self._subscribers)
             # 在置位 _closed 前把停机通知与哨兵原子入队，避免 _handle_events 退出循环后漏发。
             for sub in targets:
-                self._enqueue(sub, closing_frame)
+                self._enqueue(sub, (self._event_seq, closing_frame))
                 self._enqueue(sub, None)
             self._closed.set()
         self._server.shutdown()

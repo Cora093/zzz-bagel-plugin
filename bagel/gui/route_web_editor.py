@@ -46,7 +46,7 @@ from ..route.route_store import (
     BagelRouteConfigError,
     BagelRouteStore,
 )
-from .local_web_server import LocalWebServer
+from .local_web_server import EventSubscription, LocalWebServer
 from .record_overlay import BagelRecordOverlay
 from .run_overlay import BagelRunOverlay
 
@@ -95,13 +95,14 @@ class _PendingCall:
         """命令是否已有最终结果。"""
         return self._event.is_set()
 
-    def finish(self, result: dict[str, Any]) -> None:
-        """写入最终结果并唤醒等待线程；仅首次调用生效。"""
+    def finish(self, result: dict[str, Any]) -> bool:
+        """写入最终结果并唤醒等待线程；返回本次结果是否被接收。"""
         with self._lock:
             if self._event.is_set():
-                return
+                return False
             self._result = result
             self._event.set()
+            return True
 
     def wait(self, timeout: float) -> dict[str, Any] | None:
         """等待结果返回；超时返回 None。"""
@@ -162,6 +163,9 @@ class BagelRouteEditor(QObject):
         self._run_overlay_timer.setInterval(OVERLAY_INTERVAL_MS)
         self._run_overlay_timer.timeout.connect(self._sync_run_overlay)
         self._dispatch_signal.connect(self._run_dispatched)
+        self._close_timer: QTimer = QTimer(self)
+        self._close_timer.setInterval(50)
+        self._close_timer.timeout.connect(self._retry_close)
 
         app = QCoreApplication.instance()
         if app is not None:
@@ -195,7 +199,7 @@ class BagelRouteEditor(QObject):
             RuntimeError: 会话已关闭时抛出。
             OSError: 绑定回环端口失败时抛出。
         """
-        if self._closed:
+        if self._closing or self._closed:
             raise RuntimeError('路线编辑器会话已关闭')
         if self._web_server is not None and not self._web_server.is_closed:
             return self._web_server.index_url
@@ -203,6 +207,7 @@ class BagelRouteEditor(QObject):
             PLUGIN_DIR,
             state_provider=self.get_state_snapshot,
             command_handler=self.execute_command,
+            event_subscriber=self._subscribe_events,
         )
         # 日志只记录不含令牌的基础地址，避免用户反馈贴日志时泄露会话令牌。
         log.info('贝果路线编辑器本机服务已启动：%s', self._web_server.base_url)
@@ -222,17 +227,53 @@ class BagelRouteEditor(QObject):
 
     def _on_app_about_to_quit(self) -> None:
         """主程序退出前停止服务与所有后台任务，避免进程残留或崩溃。"""
-        self.close()
+        self.close(wait_ms=None)
 
-    def close(self, wait_ms: int = 5000) -> None:
-        """停掉服务、取消等待中的请求、停止所有后台线程并清理悬浮窗。可重复调用。
+    def _retry_close(self) -> None:
+        """事件循环继续运行时，等待慢任务退出再完成关闭。"""
+        self.close(wait_ms=0)
+
+    def close(self, wait_ms: int | None = 5000) -> bool:
+        """停止服务并等待后台线程；只有全部退出后才完成清理，可重复调用。
 
         Args:
-            wait_ms: 等待单个后台线程退出的最长时间（毫秒）。
+            wait_ms: 单线程等待上限（毫秒）；None 表示退出主程序时等到线程结束。
+
+        Returns:
+            是否已完成关闭；超时返回 False，并在事件循环中继续等待。
         """
         if self._closed:
-            return
-        self._closing = True
+            return True
+        if not self._closing:
+            self._closing = True
+            self._cancel_pending_calls('正在关闭编辑器')
+            self._stop_web_server()
+            self._overlay_timer.stop()
+            self._run_overlay_timer.stop()
+            if self.recorder is not None:
+                self.recorder.request_stop()
+            if self.test_thread is not None:
+                self.test_thread.stop()
+            self._stop_track()
+
+        pending = False
+        for attr in ('thread', 'test_thread', 'locate_thread', 'track_thread'):
+            worker = getattr(self, attr)
+            if worker is not None:
+                with suppress(RuntimeError):
+                    if worker.isRunning():
+                        finished = worker.wait() if wait_ms is None else worker.wait(wait_ms)
+                        if not finished:
+                            pending = True
+                            continue
+                setattr(self, attr, None)
+
+        if pending:
+            if not self._close_timer.isActive():
+                self._close_timer.start()
+            return False
+
+        self._close_timer.stop()
         self._closed = True
         self._unregister_shared()
         if self._quit_connected:
@@ -241,26 +282,6 @@ class BagelRouteEditor(QObject):
             if app is not None:
                 with suppress(RuntimeError, TypeError):
                     app.aboutToQuit.disconnect(self._on_app_about_to_quit)
-
-        self._cancel_pending_calls('正在关闭编辑器')
-        self._stop_web_server()
-
-        self._overlay_timer.stop()
-        self._run_overlay_timer.stop()
-        if self.recorder is not None:
-            self.recorder.request_stop()
-        if self.test_thread is not None:
-            self.test_thread.stop()
-        self._stop_track()
-
-        for attr in ('thread', 'test_thread', 'locate_thread', 'track_thread'):
-            worker = getattr(self, attr)
-            if worker is not None:
-                with suppress(RuntimeError):
-                    if worker.isRunning():
-                        worker.wait(wait_ms)
-                setattr(self, attr, None)
-
         self.recorder = None
         self._locate_call = None
         if self.overlay is not None:
@@ -275,6 +296,7 @@ class BagelRouteEditor(QObject):
                 self.run_overlay.close()
                 self.run_overlay.deleteLater()
             self.run_overlay = None
+        return True
 
     def _unregister_shared(self) -> None:
         """从上下文复用表中移除自己。"""
@@ -301,6 +323,13 @@ class BagelRouteEditor(QObject):
             item.finish({'ok': False, 'message': message, 'data': None})
 
     # ---------- 状态与事件广播 ----------
+
+    def _subscribe_events(self) -> EventSubscription | None:
+        """在 Qt 主线程中建立订阅和快照，与录制、定位及路线变更串行执行。"""
+        result = self.execute_command('_subscribe_events', {})
+        if not result['ok']:
+            raise RuntimeError(result['message'])
+        return result['data']
 
     def _publish(self, event: str, data: Any) -> None:
         """向所有已连接的浏览器页面广播一条 SSE 事件。"""
@@ -481,6 +510,13 @@ class BagelRouteEditor(QObject):
         """在 Qt 主线程上执行单条已派发的命令。"""
         cmd = call_obj.cmd
         args = call_obj.args
+        if cmd == '_subscribe_events':
+            server = self._web_server
+            subscription = None if server is None else server.subscribe_events()
+            accepted = call_obj.finish({'ok': True, 'data': subscription})
+            if not accepted and subscription is not None and server is not None:
+                server.unsubscribe_events(subscription)
+            return
         if cmd == 'copy_text':
             text = str(args.get('text') or '')
             app = QApplication.instance()
@@ -1058,8 +1094,7 @@ def acquire_route_editor(ctx: ZContext) -> BagelRouteEditor:
 def close_all_route_editors() -> None:
     """关闭全部缓存的共享编辑器会话，供测试或退出清理调用。"""
     for editor in list(_SHARED_EDITORS.values()):
-        editor.close()
-    _SHARED_EDITORS.clear()
+        editor.close(wait_ms=None)
 
 
 def _key_hints() -> list[dict[str, str]]:

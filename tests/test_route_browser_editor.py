@@ -43,7 +43,7 @@ def _plugin_on_sys_path() -> Iterator[None]:
     yield
 
 
-@pytest.fixture
+@pytest.fixture(scope='module')
 def qt_app() -> QApplication:
     app = QApplication.instance()
     if app is None:
@@ -145,6 +145,164 @@ def _read_sse_event(resp: http.client.HTTPResponse) -> tuple[str, dict[str, Any]
             event_name = line[len('event:'):].strip()
         elif line.startswith('data:'):
             data_lines.append(line[len('data:'):].strip())
+
+
+def test_editor_close_retains_slow_worker_until_finished(
+    qt_app: QApplication, isolated_ctx: Any,
+) -> None:
+    """六秒定位超过默认等待期限后，保留会话和退出挂钩，直到线程真正结束。"""
+    from bagel.gui.route_web_editor import acquire_route_editor
+
+    class _SlowLocateThread(QThread):
+        def run(self) -> None:
+            self.msleep(6000)
+
+    editor = acquire_route_editor(isolated_ctx)
+    worker = _SlowLocateThread(editor)
+    editor.locate_thread = worker
+    worker.start()
+    try:
+        assert editor.close() is False
+        assert worker.isRunning()
+        assert editor.locate_thread is worker
+        assert not editor.is_closed
+        assert editor._quit_connected
+        assert acquire_route_editor(isolated_ctx) is editor
+        assert editor.close(wait_ms=0) is False
+        with pytest.raises(RuntimeError):
+            editor.start()
+        assert not editor.execute_command('copy', {'text': '禁止关闭时执行'})['ok']
+
+        deadline = time.monotonic() + 3.0
+        while not editor.is_closed and time.monotonic() < deadline:
+            qt_app.processEvents()
+            time.sleep(0.01)
+        assert editor.is_closed
+        assert not worker.isRunning()
+        assert editor.locate_thread is None
+        assert not editor._quit_connected
+        assert not editor._close_timer.isActive()
+        assert editor.close() is True
+        assert acquire_route_editor(isolated_ctx) is not editor
+    finally:
+        worker.wait()
+        editor.close(wait_ms=None)
+
+
+def test_app_quit_finishes_pending_close_without_event_loop(
+    qt_app: QApplication, isolated_ctx: Any,
+) -> None:
+    """退出事件循环前同步等完超时遗留的线程，不依赖后续定时器回调。"""
+    from bagel.gui.route_web_editor import acquire_route_editor
+
+    release = threading.Event()
+
+    class _PendingLocateThread(QThread):
+        def run(self) -> None:
+            release.wait(timeout=3.0)
+
+    editor = acquire_route_editor(isolated_ctx)
+    worker = _PendingLocateThread(editor)
+    editor.locate_thread = worker
+    worker.start()
+    release_timer = threading.Timer(0.1, release.set)
+    try:
+        assert editor.close(wait_ms=0) is False
+        release_timer.start()
+        editor._on_app_about_to_quit()
+        assert release.is_set()
+        assert not worker.isRunning()
+        assert editor.is_closed
+        assert editor.locate_thread is None
+        assert not editor._quit_connected
+    finally:
+        release.set()
+        release_timer.cancel()
+        worker.wait()
+        editor.close(wait_ms=None)
+
+
+@pytest.mark.parametrize('event_name', ['point_added', 'point_popped'])
+def test_sse_reconnect_filters_snapshot_events_during_concurrent_publish(event_name: str) -> None:
+    """重连时快照已包含的增删点不重放，并发发布的后续事件仍按序送达。"""
+    from bagel.gui.local_web_server import LocalWebServer
+
+    points = [{'x': index, 'y': index} for index in range(3)]
+    snapshot_entered = threading.Event()
+    publisher_ready = threading.Event()
+
+    def _state() -> dict[str, Any]:
+        if event_name == 'point_added':
+            point = {'x': len(points), 'y': len(points)}
+            points.append(point)
+            server.publish(event_name, point)
+        else:
+            points.pop()
+            server.publish(event_name, {})
+        snapshot_entered.set()
+        assert publisher_ready.wait(timeout=2.0)
+        return {'live_points': list(points)}
+
+    server = LocalWebServer(plugin_dir=PLUGIN_DIR, state_provider=_state)
+    try:
+        for attempt in range(3):
+            snapshot_entered.clear()
+            publisher_ready.clear()
+
+            def _publish_after_snapshot(current_attempt: int) -> None:
+                if snapshot_entered.wait(timeout=2.0):
+                    publisher_ready.set()
+                    server.publish('status', {'attempt': current_attempt})
+
+            publisher = threading.Thread(target=_publish_after_snapshot, args=(attempt,))
+            publisher.start()
+            conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=3.0)
+            try:
+                conn.request('GET', f'/api/events?token={server.token}')
+                response = conn.getresponse()
+                assert response.status == 200
+                assert _read_sse_event(response) == ('state', {'live_points': points})
+                assert _read_sse_event(response) == ('status', {'attempt': attempt})
+                server.publish('point_added', {'x': 100, 'y': 100})
+                assert _read_sse_event(response) == ('point_added', {'x': 100, 'y': 100})
+            finally:
+                conn.close()
+                publisher.join(timeout=3.0)
+                assert not publisher.is_alive()
+    finally:
+        server.close()
+
+
+def test_editor_sse_snapshot_runs_on_qt_thread(
+    qt_app: QApplication, isolated_ctx: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTP 请求线程不读取录制状态，首次连接和重连均在 Qt 主线程建立快照。"""
+    from bagel.gui.route_web_editor import acquire_route_editor
+
+    editor = acquire_route_editor(isolated_ctx)
+    snapshot_threads: list[QThread] = []
+
+    def _state() -> dict[str, Any]:
+        snapshot_threads.append(QThread.currentThread())
+        return {'live_points': []}
+
+    monkeypatch.setattr(editor, 'get_state_snapshot', _state)
+    editor.start()
+    server = editor._web_server
+    assert server is not None
+    try:
+        for _attempt in range(2):
+            conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=3.0)
+            try:
+                conn.request('GET', f'/api/events?token={server.token}')
+                response = _run_http_with_qt(qt_app, conn.getresponse)
+                assert response.status == 200
+                assert _read_sse_event(response) == ('state', {'live_points': []})
+            finally:
+                conn.close()
+        assert snapshot_threads == [qt_app.thread(), qt_app.thread()]
+    finally:
+        editor.close(wait_ms=None)
 
 
 def test_no_qtwebengine_or_webchannel_imports() -> None:
@@ -418,7 +576,7 @@ def test_editor_http_route_crud_and_sse(qt_app: QApplication, isolated_ctx: Any)
         # 打开 SSE 订阅并用后台线程持续消费，避免大目录多次广播填满回环缓冲区
         sse_conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3.0)
         sse_conn.request('GET', f'/api/events?token={token}')
-        sse_resp = sse_conn.getresponse()
+        sse_resp = _run_http_with_qt(qt_app, sse_conn.getresponse)
         assert sse_resp.status == 200
         init_event, init_data = _read_sse_event(sse_resp)
         assert init_event == 'state' and init_data['spawns']
@@ -717,7 +875,7 @@ def test_editor_locate_track_record_and_trial_flows(
 
         sse_conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3.0)
         sse_conn.request('GET', f'/api/events?token={token}')
-        sse_resp = sse_conn.getresponse()
+        sse_resp = _run_http_with_qt(qt_app, sse_conn.getresponse)
         init_event, init_state = _read_sse_event(sse_resp)
         assert init_event == 'state'
         spawn = init_state['spawns'][0]
@@ -1036,7 +1194,7 @@ def test_qt_dispatch_timeout_cancellation_and_unexpected_exception(
         monkeypatch.setattr(route_web_editor, 'COMMAND_TIMEOUT_SECONDS', 5.0)
         sse_conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3.0)
         sse_conn.request('GET', f'/api/events?token={token}')
-        sse_resp = sse_conn.getresponse()
+        sse_resp = _run_http_with_qt(qt_app, sse_conn.getresponse)
         _read_sse_event(sse_resp)  # 初始 state
         status_events: list[dict[str, Any]] = []
 
