@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     )
     from one_dragon.base.operation.context_event_bus import ContextEventItem
     from one_dragon.base.operation.operation_base import OperationResult
-    from PySide6.QtWidgets import QWidget
+    from PySide6.QtCore import QObject
     from zzz_od.context.zzz_context import ZContext
 
 STATE_INTERVAL: float = 0.25
@@ -122,7 +122,7 @@ class BagelRouteTestThread(QThread):
     """(是否成功, 结论文案)。"""
 
     def __init__(
-        self, ctx: ZContext, route_ref: BagelRouteRef, parent: QWidget | None = None,
+        self, ctx: ZContext, route_ref: BagelRouteRef, parent: QObject | None = None,
     ) -> None:
         """
         Args:

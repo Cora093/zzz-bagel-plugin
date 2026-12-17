@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import re
+from contextlib import suppress
 from datetime import datetime
 from html import escape
 from typing import TYPE_CHECKING
 
-from one_dragon.utils import os_utils
 from one_dragon.utils.log_utils import log
 from one_dragon_qt.services.app_setting.app_setting_provider import GroupIdMixin
 from one_dragon_qt.utils.config_utils import get_prop_adapter
@@ -22,6 +22,7 @@ from PySide6.QtGui import (
     QShowEvent,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -36,7 +37,9 @@ from qfluentwidgets import (
     HyperlinkButton,
     IconWidget,
     ImageLabel,
+    InfoBar,
     InfoBarIcon,
+    InfoBarPosition,
     MessageBox,
     MessageBoxBase,
     PopUpAniStackedWidget,
@@ -135,6 +138,7 @@ if TYPE_CHECKING:
 
     from ..config import BagelConfig
     from ..route.route_model import BagelKeycardRoom
+    from .route_web_editor import BagelRouteEditor
 
 
 def _quality_text(qualities: tuple[str, ...]) -> str:
@@ -526,6 +530,8 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         """开房卡房间清单；房间清单随插件发布，打开设置页时读一次。"""
         self._reset_buttons: list[tuple[HyperlinkButton, tuple[str, ...]]] = []
         """各处「恢复默认」按钮和它负责的配置键；有改动时才显示。"""
+        self._route_editor: BagelRouteEditor | None = None
+        """当前挂接的路线编辑器会话，用于接收路线变更事件并刷新启动检查。"""
         self._time_setting: bool = False
         """正在按配置刷新或保存时间设置：此时输入框的信号不写回配置。"""
         # 预计停止时间会随墙钟走；在 __init__ 建好定时器，避免首次推入页面栈触发 showEvent 早于懒加载内容构建。
@@ -671,25 +677,9 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         feedback_button.clicked.connect(lambda: _confirm_feedback(self.window()))
         feedback_button.setToolTip('到 GitHub 提 issue，反馈问题或提功能建议')
         title.addWidget(feedback_button)
-        # 路线编辑器依赖源码目录与网页资源，打包运行时没有这些文件，只在源码模式提供入口。
-        if os_utils.run_in_exe():
-            hint_row = QHBoxLayout()
-            hint_row.setContentsMargins(0, 0, 0, 0)
-            hint_row.setSpacing(6)
-            icon = IconWidget(InfoBarIcon.INFORMATION, card)
-            icon.setFixedSize(16, 16)
-            hint_row.addWidget(icon)
-            hint = CaptionLabel('集成启动器暂不支持路线编辑器。', card)
-            hint.setWordWrap(True)
-            hint_row.addWidget(hint)
-            hint_widget = QWidget(card)
-            hint_widget.setLayout(hint_row)
-            hint_widget.setMinimumHeight(help_button.sizeHint().height())
-            title.addWidget(hint_widget)
-        else:
-            editor_button = PushButton('打开路线编辑器', card)
-            editor_button.clicked.connect(self._open_route_editor)
-            title.addWidget(editor_button)
+        self.editor_button: PushButton = PushButton('打开路线编辑器', card)
+        self.editor_button.clicked.connect(self._open_route_editor)
+        title.addWidget(self.editor_button)
         return card
 
     def is_advanced_page(self) -> bool:
@@ -2001,17 +1991,47 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         dialog.deleteLater()
 
     def _open_route_editor(self) -> None:
-        """打开网页版路线编辑器；录制与写盘由 Python 负责。关闭后刷新启动检查。"""
-        from .route_web_editor import BagelRouteEditor
+        """启动或复用本机路线编辑器服务，并在系统默认浏览器中打开。"""
+        from .route_web_editor import acquire_route_editor
 
         try:
-            editor = BagelRouteEditor(self.ctx, self.window())
-        except (OSError, ValueError) as error:
+            editor = acquire_route_editor(self.ctx)
+            url = editor.start()
+        except (OSError, ValueError, RuntimeError) as error:
             log.error('打开贝果路线编辑器失败', exc_info=True)
             MessageBox('无法打开路线编辑器', str(error), self.window()).exec()
             return
-        editor.exec()
-        editor.deleteLater()
+        if self._route_editor is not editor:
+            if self._route_editor is not None:
+                with suppress(RuntimeError, TypeError):
+                    self._route_editor.data_changed.disconnect(
+                        self._on_route_editor_data_changed,
+                    )
+            self._route_editor = editor
+            editor.data_changed.connect(self._on_route_editor_data_changed)
+        if not editor.open_in_browser():
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                app.clipboard().setText(url)
+            MessageBox(
+                '无法自动打开浏览器',
+                f'已将路线编辑器地址复制到剪贴板，请手动粘贴到浏览器打开：\n{url}',
+                self.window(),
+            ).exec()
+            return
+        InfoBar.success(
+            title='已在浏览器打开路线编辑器',
+            content='保存或切换路线后，设置页会自动刷新启动检查。',
+            isClosable=True,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=4000,
+            parent=self.window(),
+        )
+
+    def _on_route_editor_data_changed(self) -> None:
+        """浏览器路线编辑器变更路线或开启选择后，实时刷新设置页状态。"""
+        if not self._config_loaded or self.config is None:
+            return
         self._read_rooms()
         self._refresh_target()
 

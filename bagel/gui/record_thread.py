@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
-    from PySide6.QtWidgets import QWidget
+    from PySide6.QtCore import QObject
 
     from ..route.route_model import BagelRoutePoint
     from ..route.route_recorder import BagelPointRecorder
@@ -34,7 +34,7 @@ class BagelRecordThread(QThread):
     done = Signal(bool, str)
     """(是否成功, 结论文案)。"""
 
-    def __init__(self, recorder: BagelPointRecorder, parent: QWidget | None = None) -> None:
+    def __init__(self, recorder: BagelPointRecorder, parent: QObject | None = None) -> None:
         """
         Args:
             recorder: 已配置好的打点录制器。

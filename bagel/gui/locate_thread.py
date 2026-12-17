@@ -26,7 +26,7 @@ from ..vision.map_locator import MultiMapLocator, load_map_locators
 if TYPE_CHECKING:
     from cv2.typing import MatLike
     from one_dragon.base.geometry.rectangle import Rect
-    from PySide6.QtWidgets import QWidget
+    from PySide6.QtCore import QObject
     from zzz_od.context.zzz_context import ZContext
 
 
@@ -64,7 +64,7 @@ class BagelLocateThread(QThread):
     done = Signal(bool, str, str, object)
     """(是否成功, 结论文案, 分层名, 层内坐标)；失败时分层名为空、坐标为 None。"""
 
-    def __init__(self, ctx: ZContext, parent: QWidget | None = None) -> None:
+    def __init__(self, ctx: ZContext, parent: QObject | None = None) -> None:
         """
         Args:
             ctx: 运行上下文。
@@ -154,7 +154,7 @@ class BagelTrackThread(QThread):
     done = Signal(bool, str)
     """(是否正常结束, 结论文案)。手动停止算正常结束。"""
 
-    def __init__(self, ctx: ZContext, parent: QWidget | None = None) -> None:
+    def __init__(self, ctx: ZContext, parent: QObject | None = None) -> None:
         """
         Args:
             ctx: 运行上下文。
