@@ -15,12 +15,11 @@ import http.client
 import json
 import os
 import queue
-import sys
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import quote
 
 import pytest
@@ -35,20 +34,15 @@ from PySide6.QtCore import (
     QUrl,
     Signal,
 )
-from PySide6.QtGui import QDesktopServices, QImageReader
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication
 
+# 独立运行时也先导入界面，再创建 QApplication 和启动 HTTP 线程。
+from bagel.gui.setting_interface import BagelSettingInterface
+
 REPO_DIR = Path(__file__).resolve().parents[1]
 PLUGIN_DIR = REPO_DIR / 'bagel'
-
-
-@pytest.fixture(scope='module', autouse=True)
-def _plugin_on_sys_path() -> Iterator[None]:
-    entry = str(REPO_DIR)
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
-    yield
 
 
 @pytest.fixture(autouse=True)
@@ -70,8 +64,6 @@ def qt_app() -> QApplication:
     if app is None:
         app = QApplication(['bagel-browser-editor-test', '-platform', 'offscreen'])
     assert isinstance(app, QApplication)
-    # 在启动 HTTP 线程前让 Qt 在主线程初始化图片解码插件。
-    QImageReader.supportedImageFormats()
     return app
 
 
@@ -93,6 +85,20 @@ def isolated_ctx(
         close_all_route_editors()
 
 
+class _LocalConnection(http.client.HTTPConnection):
+    """把小请求的头和正文一次发出，避免服务提前拒绝后客户端仍在发送正文。"""
+
+    def endheaders(self, message_body: bytes | None = None, *, encode_chunked: bool = False) -> None:
+        if message_body is None:
+            super().endheaders()
+            return
+        # 仍由标准库编码完整请求。Windows 上分两次发送可能在读取 403 前收到连接重置。
+        request = bytearray()
+        with patch.object(self, 'send', request.extend):
+            super().endheaders(message_body, encode_chunked=encode_chunked)
+        self.send(request)
+
+
 def _request(
     port: int,
     method: str,
@@ -102,7 +108,7 @@ def _request(
     headers: dict[str, str] | None = None,
     host_header: str | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5.0)
+    conn = _LocalConnection('127.0.0.1', port, timeout=5.0)
     try:
         req_headers = dict(headers or {})
         conn.putrequest(method, path, skip_host=host_header is not None)
@@ -990,7 +996,6 @@ def test_lifecycle_reuse_browser_open_and_setting_interface(
     """重复打开复用同一端口，集成启动器下也提供入口，调起默认浏览器，退出清理无挂起。"""
     from bagel.config import BagelConfig
     from bagel.gui.route_web_editor import acquire_route_editor
-    from bagel.gui.setting_interface import BagelSettingInterface
 
     opened_urls: list[QUrl] = []
     monkeypatch.setattr(
@@ -1095,7 +1100,7 @@ def test_http11_keepalive_chunked_negative_length_and_state_error() -> None:
     )
     try:
         # 1. 带请求体的被拒 POST 必须带 Connection: close；同连接后续请求不得触发 501 串流
-        conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=3.0)
+        conn = _LocalConnection('127.0.0.1', server.port, timeout=3.0)
         try:
             conn.request(
                 'POST',
