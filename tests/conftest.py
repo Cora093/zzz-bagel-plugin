@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from functools import cache
 from pathlib import Path
@@ -22,19 +22,8 @@ def _skip_operation_round_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Operation, '_after_round_wait', lambda self, wait=None, wait_round_time=None: None)
 
 
-@pytest.fixture
-def layer_origins() -> dict[str, tuple[int, int]]:
-    """从插件清单取图层偏移，供编辑器和真实底图的交叉检查使用。"""
-    from bagel.defs import PLUGIN_DIR
-
-    manifest = PLUGIN_DIR / 'assets/game_data/map_locator/layers.json'
-    layers = json.loads(manifest.read_text(encoding='utf-8'))['layers']
-    assert layers
-    return {f"{layer['map_id']}/{layer['name']}": tuple(layer['origin']) for layer in layers}
-
-
-@pytest.fixture
-def empty_work_dir(tmp_path: Path) -> Iterator[Path]:
+@contextmanager
+def _work_dir(tmp_path: Path) -> Iterator[Path]:
     """隔离账号配置与插件数据，退出时还原主程序工作目录。"""
     original = os_utils.get_work_dir()
     os_utils.set_work_dir(tmp_path)
@@ -42,6 +31,21 @@ def empty_work_dir(tmp_path: Path) -> Iterator[Path]:
         yield tmp_path
     finally:
         os_utils.set_work_dir(original)
+
+
+@pytest.fixture
+def empty_work_dir(tmp_path: Path) -> Iterator[Path]:
+    with _work_dir(tmp_path):
+        yield tmp_path
+
+
+@pytest.fixture(scope='session')
+def map_layers(tmp_path_factory: pytest.TempPathFactory):
+    """在空工作目录内真实加载底图一次。图层只读，各帧另建追踪器。"""
+    from bagel.vision.map_locator import load_map_locators
+
+    with _work_dir(tmp_path_factory.mktemp('maps')):
+        return tuple(load_map_locators())
 
 
 @pytest.fixture(scope='session')

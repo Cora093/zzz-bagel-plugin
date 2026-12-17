@@ -77,24 +77,20 @@ def qt_app() -> QApplication:
 
 @pytest.fixture
 def isolated_ctx(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layer_origins: dict[str, tuple[int, int]], route_yaml,
+    empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch, map_layers, route_yaml,
 ) -> Iterator[Any]:
-    """把工作目录与插件数据目录切到临时目录，并回收会话缓存。"""
-    from bagel.gui import route_web_editor
+    """每个用例独占插件数据和编辑器会话，仅读取已解码的底图。"""
+    from bagel.gui.route_web_editor import close_all_route_editors
+    from bagel.vision import map_locator
 
-    # 只需图层偏移，避免为每次会话解码所有底图。资源测试会核对真实加载结果。
-    monkeypatch.setattr(route_web_editor, '_layer_origins', layer_origins.copy)
-
-    original = os_utils.get_work_dir()
-    os_utils.set_work_dir(tmp_path)
+    monkeypatch.setattr(map_locator, 'load_map_locators', lambda: list(map_layers))
     ctx = Mock()
-    ctx.get_plugin_data_dir.return_value = tmp_path / 'plugin_data' / 'bagel'
+    ctx.get_plugin_data_dir.return_value = empty_work_dir / 'plugin_data' / 'bagel'
     ctx.controller = None
     try:
         yield ctx
     finally:
-        route_web_editor.close_all_route_editors()
-        os_utils.set_work_dir(original)
+        close_all_route_editors()
 
 
 def _request(

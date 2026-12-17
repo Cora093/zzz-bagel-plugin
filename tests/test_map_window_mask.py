@@ -19,18 +19,9 @@ from bagel.vision.map_locator import (
     MapLocator,
     MultiMapLocator,
     _valid_windows,
-    load_map_locators,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-@cache
-def _locators(map_id: str | None = None) -> tuple[MapLocator, ...]:
-    """模块内缓存各图底图定位器，避免每个用例重复读盘和构建有效窗口表。"""
-    if map_id is None:
-        return tuple(load_map_locators())
-    return tuple(layer for layer in _locators() if layer.name.startswith(f'{map_id}/'))
 
 
 @cache
@@ -49,13 +40,13 @@ def _spawn_anchors(prefix: str, difficulty: str | None = None) -> list[tuple[str
     ]
 
 
-def test_global_search_and_local_tracking() -> None:
+def test_global_search_and_local_tracking(map_layers: tuple[MapLocator, ...]) -> None:
     """雅努斯出生画面全层搜索与局部追踪回归；黑水实录多分层全图搜索命中正确分块。"""
     directory = ROOT / 'docs/materials/spawn_points'
-    janus_layers = list(_locators('雅努斯幻境'))
+    janus_layers = [layer for layer in map_layers if layer.map_id == '雅努斯幻境']
     records = json.loads((directory / 'positions.json').read_text(encoding='utf-8'))
-    # 抽代表性出生点（常规中心区 + 北侧贴边区），验证全层搜索后切入局部追踪仍一致
 
+    # 抽代表性出生点（常规中心区 + 北侧贴边区），验证全层搜索后切入局部追踪仍一致
     def check_janus(record: dict) -> None:
         expected = record['hits'][0]
         with Image.open(directory / record['frame']) as image:
@@ -67,7 +58,7 @@ def test_global_search_and_local_tracking() -> None:
             assert (hit[0].name, hit[2]) == (expected['layer'], tuple(expected['center']))
 
     # 黑水实录代表样本：覆盖 Layer01_2（高亮 live）与 Layer01_1（下水道与西南仓储 live）
-    all_layers = list(_locators())
+    all_layers = list(map_layers)
     blackwater = (
         ('maintenance_tops_live', 'Layer01_2', (298, 399)),
         ('maintenance_sewer', 'Layer01_1', (407, 193)),
@@ -91,10 +82,10 @@ def test_global_search_and_local_tracking() -> None:
             result.result()
 
 
-def test_blackwater_bright_background_keeps_tracking() -> None:
+def test_blackwater_bright_background_keeps_tracking(map_layers: tuple[MapLocator, ...]) -> None:
     """下水道出梯后镜头对着浅色钢墙，半透明背景透出大片灰色；去掉粗块后仍应在当前层追踪上。"""
     directory = ROOT / 'docs/materials/minimap_locate'
-    layer = next(item for item in _locators('黑水基地') if item.name == '黑水基地/Layer01_3')
+    layer = next(item for item in map_layers if item.name == '黑水基地/Layer01_3')
     for name, center in (
         ('blackwater_sewer_exit_bright_1', (337, 246)),
         ('blackwater_sewer_exit_bright_2', (335, 244)),
@@ -108,11 +99,11 @@ def test_blackwater_bright_background_keeps_tracking() -> None:
         assert np.linalg.norm(np.subtract(hit[1], center)) <= 3, (name, hit)
 
 
-def test_blackwater_elevator_exit_relocates_from_wrong_layer() -> None:
+def test_blackwater_elevator_exit_relocates_from_wrong_layer(map_layers: tuple[MapLocator, ...]) -> None:
     """D23 出梯后追踪锁在 Layer01_2 时仍能过追踪门槛；在下一点所在层附近限定搜索才能换回 Layer01_3。"""
     with Image.open(ROOT / 'docs/materials/minimap_locate/blackwater_d23_exit_wrong_layer.webp') as image:
         minimap = np.asarray(image.convert('RGB'))
-    locator = MultiMapLocator(list(_locators('黑水基地')))
+    locator = MultiMapLocator([layer for layer in map_layers if layer.map_id == '黑水基地'])
     wrong = locator.locate_at(minimap, [('黑水基地/Layer01_2', (365, 364), NEAR_RADIUS)])
     assert wrong is not None and wrong[0].name == '黑水基地/Layer01_2'
     tracked = locator.locate(minimap)
@@ -125,7 +116,7 @@ def test_blackwater_elevator_exit_relocates_from_wrong_layer() -> None:
     assert tracked is not None and tracked[0].name == '黑水基地/Layer01_3'
 
 
-def test_spawn_baseline_anchored_search() -> None:
+def test_spawn_baseline_anchored_search(map_layers: tuple[MapLocator, ...]) -> None:
     """三张地图全部登记出生点在锚定搜索下认回自己；异常图全层不误锁；跨地图锚点拒绝误配。"""
     directory = ROOT / 'docs/materials/spawn_points/baseline'
     spawns = {item['id']: item for item in _spawns_data()}
@@ -137,7 +128,7 @@ def test_spawn_baseline_anchored_search() -> None:
     def check_spawn(record: dict) -> None:
         spawn = spawns[record['spawn_id']]
         map_id = spawn['layer'].split('/')[0]
-        layers = list(_locators(map_id))
+        layers = [layer for layer in map_layers if layer.map_id == map_id]
         with Image.open(directory / record['file']) as image:
             minimap = np.asarray(image.convert('RGB'))
         for difficulty in (None, *(spawn.get('difficulties') or ())):
@@ -154,14 +145,13 @@ def test_spawn_baseline_anchored_search() -> None:
                 and np.linalg.norm(np.subtract(hit[2], (spawn['x'], spawn['y']))) <= 3
             ), (record['file'], hit)
 
-    _locators()  # 在主线程预热底图，避免单独跑本用例时并发重复解码。
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(check_spawn, index))
 
     # 跨地图反例：雅努斯小地图在黑水锚点下必须返回 None
     with Image.open(directory / 'janus_video_store.webp') as image:
         janus = np.asarray(image.convert('RGB'))
-    assert MultiMapLocator(list(_locators())).locate_at(janus, _spawn_anchors('黑水基地/')) is None
+    assert MultiMapLocator(list(map_layers)).locate_at(janus, _spawn_anchors('黑水基地/')) is None
 
 
 def test_valid_windows_matches_brute_force() -> None:
@@ -213,7 +203,7 @@ def test_search_matches_integral_reference(tmp_path: Path) -> None:
                 assert locator.search_with_texture(query, center, radius) == expected
 
 
-def test_center_must_stay_near_solid_map(tmp_path: Path) -> None:
+def test_center_must_stay_near_solid_map(tmp_path: Path, map_layers: tuple[MapLocator, ...]) -> None:
     """圆心超出底图不透明区外扩边界时不参与匹配，避免黑水小房间在它层空白处出假高分。"""
     rng = np.random.default_rng(7)
     pixels = np.zeros((240, 240, 4), np.uint8)
@@ -234,7 +224,7 @@ def test_center_must_stay_near_solid_map(tmp_path: Path) -> None:
     hit_edge = locator.search_with_texture(query_edge, (edge_x, void_y), radius=0)
     assert hit_edge is not None and hit_edge[1] == (edge_x, void_y)
 
-    layer13 = next(layer for layer in _locators('黑水基地') if layer.name == '黑水基地/Layer01_3')
+    layer13 = next(layer for layer in map_layers if layer.name == '黑水基地/Layer01_3')
     for gx, gy, allowed in ((102, 264, False), (141, 212, True)):
         lx = gx - layer13.origin[0] + layer13._pad
         ly = gy - layer13.origin[1] + layer13._pad

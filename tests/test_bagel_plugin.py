@@ -92,7 +92,7 @@ def test_factory_discovered(empty_work_dir: Path) -> None:
 
 
 def test_resources_and_default_routes_survive_work_dir_change(
-    empty_work_dir: Path, layer_origins: dict[str, tuple[int, int]],
+    empty_work_dir: Path, map_layers,
 ) -> None:
     """空工作目录下，出生点、默认路线、底图、角标和挂锁模板均从插件目录读取且可校验。"""
     store_module = importlib.import_module('bagel.route.route_store')
@@ -118,9 +118,12 @@ def test_resources_and_default_routes_survive_work_dir_change(
     with pytest.raises(store_module.BagelRouteConfigError, match='不存在或已损坏'):
         catalog.validate_run_selection('雅努斯幻境')
 
-    from bagel.gui.route_web_editor import _layer_origins
-
-    assert _layer_origins() == layer_origins
+    manifest = PLUGIN_DIR / 'assets/game_data/map_locator/layers.json'
+    layers = json.loads(manifest.read_text(encoding='utf-8'))['layers']
+    assert map_layers and all(layer.image_path.is_relative_to(PLUGIN_DIR) for layer in map_layers)
+    assert {layer.name: layer.origin for layer in map_layers} == {
+        f"{layer['map_id']}/{layer['name']}": tuple(layer['origin']) for layer in layers
+    }
 
     vision = importlib.import_module('bagel.vision.item_vision')
     assert Path(vision._badge_dir()).is_relative_to(PLUGIN_DIR.resolve())
