@@ -1,0 +1,44 @@
+name: Sync CNB Mirror
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      CNB_TOKEN:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已发布的 GitHub Tag（如 v1.2.0）
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-cnb-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Sync bagel.zip and verify public download
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: python .github/scripts/sync_cnb.py "$TAG"
