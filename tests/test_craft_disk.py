@@ -1,4 +1,4 @@
-"""自动合成高速迷宫存盘：纯 OCR/模板点击约定、状态流转、出售计数绑定与先买房卡后合成顺序。"""
+"""自动合成高速迷宫存盘：纯 OCR/模板点击约定、状态流转、全模式带出存盘计数、停止条件与买卡优先顺序。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from one_dragon.base.geometry.point import Point
 from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.base.operation.operation_round_result import (
     OperationRoundResult,
@@ -130,17 +131,123 @@ def test_craft_disk_skip_and_cancel_paths(monkeypatch: pytest.MonkeyPatch) -> No
     assert end4.is_success and end4.status == BagelCraftDisk.STATUS_SKIPPED_COINS
 
 
-def _make_app(tmp_path: Path, *, mode: str = 'keycard', buy: bool = True, interval: int = 1):
+def test_settle_counts_kept_s_disks_across_all_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """safe 保留计入/售出不计入、关闭自动出售只读计数、warehouse 只读计数及异常安全降级。"""
+    from bagel.defs import SELL_DISK, SELL_MODE_SAFE, SELL_MODE_WAREHOUSE
+    from bagel.operation.deposit import BagelDeposit
+    from bagel.operation.sell_safe import BagelSellSafeItems
+    from bagel.operation.settle import BagelSettleWarehouse
+    from bagel.vision.item_vision import BagelSlotMark
+
+    marks = (
+        BagelSlotMark(0, Point(100, 100), 'S', SELL_DISK),
+        BagelSlotMark(1, Point(200, 100), 'S', SELL_DISK),
+        BagelSlotMark(5, Point(100, 200), 'Z', SELL_DISK),  # Z 级不计入
+        BagelSlotMark(6, Point(200, 200), 'S', '贵重物品'),
+    )
+    fake_frame = object()
+    monkeypatch.setattr('bagel.operation.settle.scan_sale_slots', lambda _ctx, _frame: ((0, 1, 5, 6), marks))
+
+    # 1. safe + 开启自动出售且未卖 S 级存盘：仅卖贵重物品，2 张 S 级存盘计入
+    op_keep = BagelSettleWarehouse(
+        Mock(), True, sell_mode=SELL_MODE_SAFE,
+        sell_items={'贵重物品': ('S',)}, count_carried_disks=True,
+    )
+    op_keep.handle_init()
+    op_keep.last_screenshot = fake_frame
+    monkeypatch.setattr(op_keep, '_close_settle_notice', lambda: None)
+    monkeypatch.setattr(op_keep, '_warehouse_ready', lambda: True)
+    with patch('bagel.operation.settle.BagelSellSafeItems') as mock_sell:
+        mock_sell.STATUS_DONE = BagelSellSafeItems.STATUS_DONE
+        mock_sell.return_value.execute.return_value = OperationResult(
+            True, BagelSellSafeItems.STATUS_DONE, data={'sale_coins': 1000},
+        )
+        assert op_keep.sell_new_items().is_success
+    assert op_keep.carried_s_disks == 2
+
+    # 2. safe + 开启自动出售且勾中出售 S 级存盘：售出的 S 级存盘不计入
+    op_sold = BagelSettleWarehouse(
+        Mock(), True, sell_mode=SELL_MODE_SAFE,
+        sell_items={SELL_DISK: ('S',)}, count_carried_disks=True,
+    )
+    op_sold.handle_init()
+    op_sold.last_screenshot = fake_frame
+    monkeypatch.setattr(op_sold, '_close_settle_notice', lambda: None)
+    monkeypatch.setattr(op_sold, '_warehouse_ready', lambda: True)
+    with patch('bagel.operation.settle.BagelSellSafeItems') as mock_sell:
+        mock_sell.STATUS_DONE = BagelSellSafeItems.STATUS_DONE
+        mock_sell.return_value.execute.return_value = OperationResult(
+            True, BagelSellSafeItems.STATUS_DONE, data={'sale_coins': 5000},
+        )
+        assert op_sold.sell_new_items().is_success
+    assert op_sold.carried_s_disks == 0
+
+    # 3. safe + 关闭自动出售：仍做只读识别计数，不调用 BagelSellSafeItems
+    op_off = BagelSettleWarehouse(
+        Mock(), False, sell_mode=SELL_MODE_SAFE, count_carried_disks=True,
+    )
+    op_off.handle_init()
+    op_off.last_screenshot = fake_frame
+    monkeypatch.setattr(op_off, '_close_settle_notice', lambda: None)
+    monkeypatch.setattr(op_off, '_warehouse_ready', lambda: True)
+    with patch('bagel.operation.settle.BagelSellSafeItems') as mock_sell:
+        assert op_off.sell_new_items().is_success
+        mock_sell.assert_not_called()
+    assert op_off.carried_s_disks == 2
+
+    # 4. warehouse 模式：在入仓返回的入仓前截图上只读计数
+    op_wh = BagelSettleWarehouse(
+        Mock(), True, sell_mode=SELL_MODE_WAREHOUSE, count_carried_disks=True,
+    )
+    op_wh.handle_init()
+    with patch('bagel.operation.settle.BagelDeposit') as mock_dep:
+        mock_dep.STATUS_DONE = BagelDeposit.STATUS_DONE
+        mock_dep.STATUS_EMPTY = BagelDeposit.STATUS_EMPTY
+        mock_dep.STATUS_FULL = BagelDeposit.STATUS_FULL
+        mock_dep.return_value.ready_screenshot = fake_frame
+        mock_dep.return_value.execute.return_value = OperationResult(True, BagelDeposit.STATUS_DONE)
+        assert op_wh.deposit_remaining().is_success
+    assert op_wh.carried_s_disks == 2
+
+    # 5. 识别异常或返回 None 时安全降级为 0，不中断主流程
+    monkeypatch.setattr('bagel.operation.settle.scan_sale_slots', Mock(side_effect=RuntimeError('boom')))
+    op_err = BagelSettleWarehouse(Mock(), False, sell_mode=SELL_MODE_SAFE, count_carried_disks=True)
+    op_err.handle_init()
+    op_err.last_screenshot = fake_frame
+    monkeypatch.setattr(op_err, '_close_settle_notice', lambda: None)
+    monkeypatch.setattr(op_err, '_warehouse_ready', lambda: True)
+    assert op_err.sell_new_items().is_success
+    assert op_err.carried_s_disks == 0
+
+    monkeypatch.setattr('bagel.operation.settle.scan_sale_slots', lambda *_args: None)
+    op_none = BagelSettleWarehouse(Mock(), False, sell_mode=SELL_MODE_SAFE, count_carried_disks=True)
+    op_none.handle_init()
+    op_none.last_screenshot = fake_frame
+    monkeypatch.setattr(op_none, '_close_settle_notice', lambda: None)
+    monkeypatch.setattr(op_none, '_warehouse_ready', lambda: True)
+    assert op_none.sell_new_items().is_success
+    assert op_none.carried_s_disks == 0
+
+
+def _make_app(
+    tmp_path: Path,
+    *,
+    mode: str = 'keycard',
+    buy: bool = True,
+    auto_craft: bool = True,
+    auto_clean: bool = True,
+    max_rounds: int = 0,
+):
     from bagel.app import BagelApp
     from bagel.config import BagelConfig
 
-    config = BagelConfig(0, f'craft_{mode}_{interval}')
+    config = BagelConfig(0, f'craft_{mode}_{auto_craft}_{auto_clean}')
     config.mode = mode
-    config.auto_clean_warehouse = True
-    config.craft_disk_interval = interval
+    config.auto_clean_warehouse = auto_clean
+    config.auto_craft_disk = auto_craft
     config.auto_buy_keycard = buy
     config.buy_keycard_limit = 10
-    config.max_success_rounds = 0
+    config.max_success_rounds = max_rounds
     ctx = Mock()
     ctx.get_plugin_data_dir.return_value = tmp_path / 'bagel'
     ctx.run_context.is_context_stop = False
@@ -156,54 +263,102 @@ def _make_app(tmp_path: Path, *, mode: str = 'keycard', buy: bool = True, interv
     return app
 
 
-def test_app_sale_cadence_and_auto_sale_binding(empty_work_dir: Path) -> None:
-    """自动合成严格按实际出售次数计数，自动出售关闭时不累计也不触发。"""
-    app = _make_app(empty_work_dir, mode='run', buy=False, interval=2)
+def test_app_disk_trigger_decoupled_and_reset_on_skip(empty_work_dir: Path) -> None:
+    """满 3 张入仓数据存盘触发合成、与自动出售解耦、硬币不足跳过或意外异常后均清零。"""
+    from bagel.operation.craft_disk import BagelCraftDisk
+
+    app = _make_app(empty_work_dir, mode='run', buy=False, auto_craft=True, auto_clean=False)
     with (
         patch('bagel.app.BagelSettleWarehouse') as mock_settle,
         patch('bagel.app.BagelReturn') as mock_return,
         patch('bagel.app.BagelCraftDisk') as mock_craft,
     ):
         mock_settle.return_value.pre_deposit_screenshot = None
-        mock_settle.return_value.execute.return_value = OperationResult(
-            True, '已入仓', data={'sale_completed': True, 'sale_coins': 50000},
-        )
         mock_return.return_value.execute.return_value = OperationResult(True, '已返回贝果入口')
         mock_craft.return_value.last_screenshot = None
-        mock_craft.return_value.execute.return_value = OperationResult(True, '已合成高速迷宫存盘 3 个')
 
-        # 第 1 次出售：计数 1/2，不触发
+        # 第 1 局入仓 2 张：2/3 不触发（且自动出售已关闭仍计数）
+        mock_settle.return_value.execute.return_value = OperationResult(
+            True, '已入仓', data={'sale_completed': False, 'carried_s_disks': 2},
+        )
         app._settle_warehouse()
-        assert app.sales_since_craft == 1 and not app._craft_pending
+        assert mock_settle.call_args.kwargs['count_carried_disks'] is True
+        assert app.disks_since_craft == 2 and not app._craft_pending
         assert app.return_after_success().is_success
         assert app.decide_success_rounds().is_success
         assert mock_craft.call_count == 0
 
-        # 非出售入仓：不累计
+        # 第 2 局入仓 1 张：3/3 触发合成并清零
         mock_settle.return_value.execute.return_value = OperationResult(
-            True, '已入仓', data={'sale_completed': False, 'sale_coins': None},
+            True, '已入仓', data={'sale_completed': False, 'carried_s_disks': 1},
+        )
+        mock_craft.return_value.execute.return_value = OperationResult(
+            True, BagelCraftDisk.STATUS_CRAFTED,
         )
         app._settle_warehouse()
-        assert app.sales_since_craft == 1 and not app._craft_pending
-
-        # 第 2 次出售：计数 2/2，返回后执行合成并清零
-        mock_settle.return_value.execute.return_value = OperationResult(
-            True, '已入仓', data={'sale_completed': True, 'sale_coins': 50000},
-        )
-        app._settle_warehouse()
-        assert app.sales_since_craft == 2 and app._craft_pending
+        assert app.disks_since_craft == 3 and app._craft_pending
         assert app.return_after_success().is_success
         assert app.decide_success_rounds().is_success
         assert mock_craft.call_count == 1
-        assert app.sales_since_craft == 0 and not app._craft_pending
+        assert app.disks_since_craft == 0 and not app._craft_pending
 
-        # 自动出售关闭：即使配置了合成间隔也不累计、不触发
-        app.config.craft_disk_interval = 1
-        app.config.auto_clean_warehouse = False
-        app._settle_warehouse()
-        assert app.sales_since_craft == 0 and not app._craft_pending
+        # 硬币不足跳过：仍清零，防止下一局死循环切页
+        app.disks_since_craft = 3
+        app._craft_pending = True
+        mock_craft.return_value.execute.return_value = OperationResult(
+            True, BagelCraftDisk.STATUS_SKIPPED_COINS,
+        )
         assert app.decide_success_rounds().is_success
-        assert mock_craft.call_count == 1
+        assert mock_craft.call_count == 2
+        assert app.disks_since_craft == 0 and not app._craft_pending
+
+        # 意外异常：记日志、清零、不崩溃
+        app.disks_since_craft = 3
+        app._craft_pending = True
+        mock_craft.return_value.execute.side_effect = RuntimeError('unexpected')
+        assert app.decide_success_rounds().is_success
+        assert mock_craft.call_count == 3
+        assert app.disks_since_craft == 0 and not app._craft_pending
+
+
+def test_app_skips_craft_on_stop_conditions(empty_work_dir: Path) -> None:
+    """达到局数上限、时间到点、手动停止或门禁卡用完时不再额外切页合成。"""
+    with patch('bagel.app.BagelCraftDisk') as mock_craft:
+        # 1. 达到成功局数上限
+        app_limit = _make_app(empty_work_dir, mode='run', buy=False, auto_craft=True, max_rounds=1)
+        app_limit.success_rounds = 1
+        app_limit.disks_since_craft = 3
+        app_limit._craft_pending = True
+        res = app_limit.decide_success_rounds()
+        assert res.is_success and res.status == '已成功 1 局'
+        assert mock_craft.call_count == 0
+
+        # 2. 达到时间结束条件
+        app_time = _make_app(empty_work_dir, mode='run', buy=False, auto_craft=True, max_rounds=0)
+        app_time.disks_since_craft = 3
+        app_time._craft_pending = True
+        with patch.object(app_time, '_time_limit_reason', return_value='已到指定时刻'):
+            res_t = app_time.decide_success_rounds()
+        assert res_t.is_success and res_t.status == app_time.STATUS_TIME_LIMIT
+        assert mock_craft.call_count == 0
+
+        # 3. 手动停止
+        app_stop = _make_app(empty_work_dir, mode='run', buy=False, auto_craft=True, max_rounds=0)
+        app_stop.disks_since_craft = 3
+        app_stop._craft_pending = True
+        app_stop.ctx.run_context.is_context_stop = True
+        assert app_stop.decide_success_rounds().is_success
+        assert mock_craft.call_count == 0
+
+        # 4. 门禁卡用完结束
+        app_out = _make_app(empty_work_dir, mode='keycard', buy=False, auto_craft=True, max_rounds=0)
+        app_out._stock_known = True
+        app_out._card_stocks = {'r1': 0}
+        app_out.disks_since_craft = 3
+        app_out._craft_pending = True
+        res_o = app_out.decide_success_rounds()
+        assert res_o.is_success and res_o.status == app_out.STATUS_CARDS_OUT
+        assert mock_craft.call_count == 0
 
 
 def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
@@ -212,7 +367,8 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
 
     # 1. 成功局：先买卡，后合成
     events: list[str] = []
-    app = _make_app(empty_work_dir, mode='keycard', buy=True, interval=1)
+    app = _make_app(empty_work_dir, mode='keycard', buy=True, auto_craft=True)
+    app._stock_known = True
     with (
         patch('bagel.app.BagelSettleWarehouse') as mock_settle,
         patch('bagel.app.BagelReturn') as mock_return,
@@ -221,7 +377,7 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
     ):
         mock_settle.return_value.pre_deposit_screenshot = None
         mock_settle.return_value.execute.return_value = OperationResult(
-            True, '已入仓', data={'sale_completed': True, 'sale_coins': 10000},
+            True, '已入仓', data={'sale_completed': False, 'carried_s_disks': 3},
         )
         mock_return.return_value.execute.return_value = OperationResult(True, '已返回贝果入口')
         mock_buy.return_value.bought = [('房间甲', 3)]
@@ -235,12 +391,14 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
         assert decision.is_success and decision.status == BagelApp.STATUS_BUY_CARDS and events == []
         bought = app.auto_buy_cards()
         assert bought.is_success and events == ['buy', 'craft']
+        assert app.disks_since_craft == 0 and not app._craft_pending
 
     # 2. 买卡因硬币不足失败：直接停止，不再去合成盘子
     events.clear()
-    app2 = _make_app(empty_work_dir, mode='keycard', buy=True, interval=1)
+    app2 = _make_app(empty_work_dir, mode='keycard', buy=True, auto_craft=True)
+    app2._stock_known = True
     app2._craft_pending = True
-    app2.sales_since_craft = 1
+    app2.disks_since_craft = 3
     with (
         patch('bagel.app.BagelBuyKeycard') as mock_buy,
         patch('bagel.app.BagelCraftDisk') as mock_craft,
@@ -258,10 +416,11 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
 
     # 3. 失败局需补卡：同样先买卡、后合成
     events.clear()
-    app3 = _make_app(empty_work_dir, mode='keycard', buy=True, interval=1)
+    app3 = _make_app(empty_work_dir, mode='keycard', buy=True, auto_craft=True)
+    app3._stock_known = True
     app3.failure_reason = '测试失败'
     app3._craft_pending = True
-    app3.sales_since_craft = 1
+    app3.disks_since_craft = 3
     with (
         patch('bagel.app.BagelReturn') as mock_return,
         patch('bagel.app.BagelBuyKeycard') as mock_buy,

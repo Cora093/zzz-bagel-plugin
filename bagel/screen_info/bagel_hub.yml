@@ -68,3 +68,11 @@ area_list:
   - 525
   text: 解算中心
   lcs_percent: 0.7
+- area_name: 拍卖大亨
+  pc_rect:
+  - 1300
+  - 635
+  - 1480
+  - 710
+  text: 拍卖大亨
+  lcs_percent: 0.7

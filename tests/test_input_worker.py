@@ -7,7 +7,7 @@ from unittest.mock import Mock, call
 import pytest
 
 from bagel.route import input_worker
-from bagel.route.input_worker import STEP_REST_SECONDS, BagelInputWorker
+from bagel.route.input_worker import BagelInputWorker
 
 
 class _Keys:
@@ -27,6 +27,9 @@ class _Keys:
 
 @pytest.fixture
 def worker(monkeypatch: pytest.MonkeyPatch) -> tuple[BagelInputWorker, _Keys]:
+    # 缩短测试时钟下的一步，仍记录真实按键、放键时刻并检查停顿下限。
+    monkeypatch.setattr(input_worker, 'STEP_REST_SECONDS', 0.02)
+    monkeypatch.setattr(input_worker, 'SLEEP_SLICE', 0.002)
     keys = _Keys()
     ctx = Mock()
     ctx.controller.move_w = keys.move_w
@@ -48,16 +51,23 @@ def test_forward_steps_and_hold_transition_keep_rest(worker: tuple[BagelInputWor
     w, keys = worker
     w.hold_forward()
     _wait(lambda: w.forward_held_seconds() is not None)
-    for _ in range(3):
+    for _ in range(2):
         _wait(lambda: not w.forward_step_active())
-        assert w.step_forward(0.03)
+        assert w.step_forward(0.01)
     _wait(lambda: not w.forward_step_active())
-    assert [e[0] for e in keys.events] == ['down', 'up'] * 4
+    assert [e[0] for e in keys.events] == ['down', 'up'] * 3
     rests = keys.rests()
-    assert len(rests) == 3
-    assert min(rests) >= STEP_REST_SECONDS
+    assert len(rests) == 2
+    assert min(rests) >= input_worker.STEP_REST_SECONDS
 
 
+@pytest.fixture
+def independent_turns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """这些用例只提供独立采样器。主线样本的等待、回退和过期有专门的节拍测试。"""
+    monkeypatch.setattr(input_worker._HeadingFeed, 'remaining', lambda *args: 0.0)
+
+
+@pytest.mark.usefixtures('independent_turns')
 def test_trusted_initial_ratio_lifts_warmup_cap_and_chunks_large_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -104,6 +114,7 @@ def test_trusted_initial_ratio_lifts_warmup_cap_and_chunks_large_turn(
         warm.stop()
 
 
+@pytest.mark.usefixtures('independent_turns')
 def test_idle_turn_worker_finishes_calibration_and_wakes_with_fresh_frames(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -131,6 +142,7 @@ def test_idle_turn_worker_finishes_calibration_and_wakes_with_fresh_frames(
     assert not worker._thread.is_alive()
 
 
+@pytest.mark.usefixtures('independent_turns')
 def test_cancelled_turn_stops_sampling_when_minimap_is_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
     """下发后面板挡住小地图，撤销目标后只等到校准期限。"""
     monkeypatch.setattr(input_worker, 'TURN_SAMPLE_INTERVAL', 0.004)

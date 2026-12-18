@@ -17,4 +17,5 @@
 - 给玩家看的文字（README、`bagel/usage.py`、设置页、日志）只写结果，不写判定机制。
 - 改了玩家能感知的行为，在 `CHANGELOG.md` 的 `## 未发布` 下按「新增 / 变更 / 修复」加一行面向玩家的短句。
 - 发版：`bagel/plugin.json` 的 `version` 与 `versionCode` 一起递增，把 `## 未发布` 改成 `## <version> — YYYY-MM-DD`，推 tag `v<version>`，Release 由 CI 生成。
+- GitHub Release 创建后，CI 将原包 `bagel.zip` 同步到 CNB 同名版本并回下载校验 SHA256。仓库 Secret `CNB_TOKEN` 仅授予 `cora093/zzz-bagel-plugin-mirror` 的 `repo-release:rw` 权限。补同步时在 Actions 的 `Sync CNB Mirror` 选择 `main`，输入已发布的 tag。哈希冲突时先排查，禁止覆盖或重打 tag。
 - PR 用 squash 合入并删分支：`gh pr merge <PR> --squash --delete-branch --subject "<type>(bagel):<中文描述>（#<issue>）" --body ""`。
