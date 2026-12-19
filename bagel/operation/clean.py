@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import cv2
 import numpy as np
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
@@ -11,6 +12,8 @@ from one_dragon.utils.log_utils import log
 from .. import screenshot
 from ..defs import CLEAN_QUALITIES, CLEAN_TYPES
 from ..stats import parse_value
+from ..vision.name_guard import load_names
+from ..vision.protection import load_icons
 from ..vision.screen import (
     parse_capacity_pair,
     parse_filter_count,
@@ -185,6 +188,11 @@ class BagelCleanWarehouse(BagelOperation):
     @operation_node(name='打开批量出售', is_start_node=True, node_max_retry_times=8)
     def open_sell(self) -> OperationRoundResult:
         """进入出售态；已在弹窗或出售底栏则跳过。"""
+        try:
+            if load_names(self.ctx) or load_icons(self.ctx):
+                return self.round_fail('保护名单非空，已阻止仓库批量出售，请切换到仅卖本局')
+        except (OSError, ValueError, cv2.error) as exc:
+            return self.round_fail(f'物品保护名单异常，停止出售：{exc}')
         if self._sale.retried:
             if self.last_screenshot_time <= self._sale.last_frame:
                 return self.round_retry('重新筛选前等待仓库新截图', wait=0.5)
@@ -342,6 +350,11 @@ class BagelCleanWarehouse(BagelOperation):
     @operation_node(name='确认出售弹窗', timeout_seconds=15)
     def confirm_sale_dialog(self) -> OperationRoundResult:
         """只确认本次已核对筛选、有件数的出售预览。"""
+        try:
+            if load_names(self.ctx) or load_icons(self.ctx):
+                return self.round_fail('保护名单非空，禁止批量出售')
+        except (OSError, ValueError, cv2.error) as exc:
+            return self.round_fail(f'保护名单异常，禁止批量出售：{exc}')
         if self._filter_count is None or self._filter_count <= 0:
             return self.round_fail('缺少已核对的待出售件数')
         if not self._safe_was_clear and not (self.allow_safe_items and self._safe_before is not None):

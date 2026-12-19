@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING
 
+import cv2
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.utils.log_utils import log
@@ -15,6 +16,8 @@ from ..defs import (
     SELL_MODES,
 )
 from ..vision import screen
+from ..vision.name_guard import filter_named, load_names
+from ..vision.protection import is_protected, load_icons
 from ..vision.sale_preview import (
     PlannedSaleSlot,
     count_kept_s_disks,
@@ -181,14 +184,24 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
                 for mark in marks
                 if is_sellable(mark, self.sell_items)
             )
-            sold_indices = {slot.index for slot in planned}
-            self.carried_s_disks = count_kept_s_disks(marks, sold_indices)
-            self._disks_counted = True
         else:
             plan = plan_safe_sale(self.ctx, self.last_screenshot, self.sell_items)
             if plan is None:
                 return self.round_retry('出售前无法核对本局物品，等待仓库刷新', wait=0.5)
             occupied, planned = plan
+        try:
+            planned = filter_named(self.last_screenshot, planned, load_names(self.ctx))
+            icons = load_icons(self.ctx)
+            if icons:
+                planned = tuple(
+                    slot for slot in planned if not is_protected(self.last_screenshot, slot.center, icons.values())
+                )
+        except (OSError, ValueError, cv2.error) as exc:
+            return self.round_fail(f'物品保护名单异常，停止出售：{exc}')
+        if self.count_carried_disks:
+            sold_indices = {slot.index for slot in planned}
+            self.carried_s_disks = count_kept_s_disks(marks, sold_indices)
+            self._disks_counted = True
         if not planned:
             log.info('贝果结算：本局没有符合出售范围的物品，跳过出售')
             return self.round_success('跳过出售')

@@ -11,6 +11,7 @@ from one_dragon.utils.log_utils import log
 
 from .. import screenshot
 from ..stats import parse_value
+from ..vision.name_guard import check_preview
 from ..vision.sale_preview import (
     SALE_CENTERS,
     PlannedSaleSlot,
@@ -262,6 +263,11 @@ class BagelSellSafeItems(BagelOperation):
             self._save_preview('BagelSalePreviewMismatch')
             return self.round_fail(f'{verify.reason}，拒绝确认出售并保留现场')
         self._preview_mismatch_frames = 0
+        try:
+            if not check_preview(self.ctx, self.last_screenshot, self.planned):
+                return self.round_fail('物品名称核对未通过，拒绝确认出售')
+        except (ValueError, OSError) as exc:
+            return self.round_fail(f'保护名单异常，拒绝确认出售：{exc}')
         log.info('贝果本局出售核对通过：%s 格', verify.preview_count)
         result = self.round_by_find_and_click_area(
             self.last_screenshot, '贝果-仓库', '出售弹窗确认',
