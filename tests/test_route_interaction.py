@@ -670,13 +670,15 @@ def test_organize_in_panel_last_container_and_followup_pickup(
     assert defeat.is_fail and defeat.status == BagelOperation.STATUS_DEFEATED
 
 
+@pytest.mark.parametrize('capped', [False, True])
 def test_last_container_lifts_blacklist_for_collect_and_organize(
-    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, capped: bool,
 ) -> None:
     """中途容器入箱与整理套用低优先级限制；最后一个容器放开限制，中途整理不阻断终局填箱。"""
     walker = scene.walker
     walker.organize_backpack = True
-    walker.low_priority = {'材料': 'A'}
+    walker.low_priority = {} if capped else {'材料': 'A'}
+    walker.auction_card_capped = capped
     walker.routes = [BagelRoute('r', '测试', 's', points=[
         BagelRoutePoint(0, 0, '测试/L', 'box'),
         BagelRoutePoint(10, 0, '测试/L', 'box'),
@@ -689,6 +691,7 @@ def test_last_container_lifts_blacklist_for_collect_and_organize(
         store_calls.append(kwargs)
         op = Mock()
         op.last_screenshot = None
+        op.carried_auction_gold_card = True
         op.result_centers = ()
         op.execute.return_value = OperationResult(True, '已装入安全箱')
         return op
@@ -697,6 +700,7 @@ def test_last_container_lifts_blacklist_for_collect_and_organize(
         org_calls.append(kwargs)
         op = Mock()
         op.last_screenshot = None
+        op.carried_auction_gold_card = True
         op.execute.return_value = OperationResult(True, BagelOrganizeBackpack.STATUS_DONE)
         return op
 
@@ -709,15 +713,20 @@ def test_last_container_lifts_blacklist_for_collect_and_organize(
     # 第 1 个容器：入箱套低优先级限制，全部拾取后不触发整理
     walker.cursor = 0
     assert walker.collect().is_success
-    assert store_calls[-1]['low_priority'] == {'材料': 'A'}
-    walker.pickup_presses += 1
+    assert store_calls[-1]['low_priority'] == walker.low_priority
+    assert walker.carried_auction_gold_card is True
+    scene.panels.update({'搜查容器标题', '搜查完成'})
+    walker.pick_all_rest()
+    assert walker.carried_auction_gold_card is None
     assert walker.organize_in_panel().status == '无需容器内整理'
 
     # 路上地面拾取后在第 2 个（非最后）容器：整理套低优先级限制，不清平终局整理标记
+    walker.carried_auction_gold_card = True
     walker._tap_pickup('纳米纤维')
+    assert walker.carried_auction_gold_card is None
     walker.cursor = 1
     assert walker.organize_in_panel().status == '容器内背包整理完成'
-    assert org_calls[-1]['low_priority'] == {'材料': 'A'}
+    assert org_calls[-1]['low_priority'] == walker.low_priority
     assert not walker.has_unorganized_ground_pickup
     assert walker.needs_backpack_organize
     # 没再地面拾取时，非最后容器不重复整理
@@ -729,6 +738,8 @@ def test_last_container_lifts_blacklist_for_collect_and_organize(
     assert store_calls[-1]['low_priority'] is None
     assert walker.organize_in_panel().status == '容器内背包整理完成'
     assert org_calls[-1]['low_priority'] is None
+    assert all(call['auction_card_capped'] is capped for call in store_calls + org_calls)
+    assert walker.carried_auction_gold_card is True
     assert not walker.needs_backpack_organize
 
     # 路线末尾现场交互容器同样不套低优先级限制
@@ -743,7 +754,7 @@ def test_exit_after_success_fallback_organize_lifts_blacklist(
     """路线结束后的退出前兜底整理不传低优先级限制，按优先级填满安全箱。"""
     from bagel import app as bagel_app
 
-    app = object.__new__(bagel_app.BagelApp)
+    app = bagel_app.BagelApp(Mock(), Mock(), Mock())
     app.ctx = Mock()
     app.config = Mock(blueprint_priority=False, low_priority={'材料': 'A'})
     app._round_ledger = Mock()

@@ -603,6 +603,7 @@ class BagelRouteWalker(BagelOperation):
         keycard_stocks: Mapping[str, int | None] | None = None,
         rally: bool = False,
         rally_map_modes: Mapping[str, Collection[str]] | None = None,
+        auction_card_capped: bool = False,
     ) -> None:
         """加载出生点清单并准备定位。
 
@@ -621,6 +622,7 @@ class BagelRouteWalker(BagelOperation):
             map_layers: 调用方已加载的只读地图层，多局共用；None 表示本执行器自己加载。
                 每层约 6 MiB，23 层合计约 135 MiB，逐局加载会让内存随局数上涨。
             low_priority: 低优先级物品（类型 -> 选中的品质），开箱入箱与整理背包共用。
+            auction_card_capped: 本区服本周是否已达到竞拍金卡上限。
             skip_low_yield: 是否按 `LOW_YIELD_SKIP_MAX` 跳过低出货容器；路线试跑默认关闭。
             difficulty: 本局难度；出生点识别只比较该难度会出现的出生点。
                 None 表示难度未知（路线试跑），比较全部出生点。
@@ -685,6 +687,9 @@ class BagelRouteWalker(BagelOperation):
         self.spawn_streak: int = 0
         """连续得出相同出生点结论的新截图次数。"""
         self.blueprint_priority: bool = blueprint_priority
+        self.auction_card_capped = auction_card_capped
+        self.carried_auction_gold_card: bool | None = None
+        """只有最近一次可能改变安全箱的操作成功复核后才有结论。"""
         self.low_priority: Mapping[str, Collection[str]] = low_priority or {}
         self.skip_low_yield: bool = skip_low_yield
         self.locator: MultiMapLocator = MultiMapLocator(
@@ -2188,6 +2193,7 @@ class BagelRouteWalker(BagelOperation):
         self.pickup_text = text
         self.pickup_pending = True
         self.pickup_taps += 1
+        self.carried_auction_gold_card = None
         self.pickup_presses += 1
         self.ground_pickup_presses += 1
         self.pickup_tap_at = self._route_time()
@@ -2371,12 +2377,16 @@ class BagelRouteWalker(BagelOperation):
     def collect(self) -> OperationRoundResult:
         """逐件装入安全箱；最后一个容器放开低优先级物品，按优先级填满安全箱。"""
         low_priority = None if self._is_last_container() else self.low_priority
+        self.carried_auction_gold_card = None
         op = BagelStoreSafe(
             self.ctx, blueprint_priority=self.blueprint_priority, ledger=self.ledger,
             low_priority=low_priority, low_yield_max=self._low_yield_max(),
             low_yield_first_item=self._low_yield_first_item(),
+            auction_card_capped=self.auction_card_capped,
         )
         result = op.execute()
+        if result.success:
+            self.carried_auction_gold_card = op.carried_auction_gold_card
         self._adopt_screenshot(op)
         self._pick_all_sent_at = None
         self._low_yield_skipped = result.success and result.status == BagelStoreSafe.STATUS_LOW_YIELD
@@ -2433,6 +2443,7 @@ class BagelRouteWalker(BagelOperation):
         has_button = self._has('搜查完成')
         if not (has_title and has_button):
             return self.round_success('面板不可拾取，跳过', wait=0.2)
+        self.carried_auction_gold_card = None
         self.input_worker.tap_interact(INTERACT_TAP_SECONDS)
         self.pickup_presses += 1
         self._pick_all_sent_at = now
@@ -2457,6 +2468,7 @@ class BagelRouteWalker(BagelOperation):
         elif not self.has_unorganized_ground_pickup:
             return self.round_success('无需容器内整理')
         low_priority = None if is_last else self.low_priority
+        self.carried_auction_gold_card = None
         op = BagelOrganizeBackpack(
             self.ctx,
             blueprint_priority=self.blueprint_priority,
@@ -2464,8 +2476,11 @@ class BagelRouteWalker(BagelOperation):
             in_search_panel=True,
             pickup_at=self._last_pick_all_at,
             low_priority=low_priority,
+            auction_card_capped=self.auction_card_capped,
         )
         result = op.execute()
+        if result.success:
+            self.carried_auction_gold_card = op.carried_auction_gold_card
         self._adopt_screenshot(op)
         if result.status == self.STATUS_DEFEATED:
             return self.round_fail(self.STATUS_DEFEATED)
@@ -2473,7 +2488,8 @@ class BagelRouteWalker(BagelOperation):
             self.organized_at_ground_presses = self.ground_pickup_presses
             # 带低优先级限制的中途整理会把这些物品留在背包，不清平 organized_at_presses，
             # 让最后一个容器或退出前兜底仍能再做一次不带限制的整理、把空位填满。
-            if not low_priority:
+            deferred = not is_last and (bool(low_priority) or self.auction_card_capped)
+            if not deferred:
                 self.organized_at_presses = self.pickup_presses
             return self.round_success('容器内背包整理完成')
         log.warning('贝果容器内整理背包未完成：%s；留待退出前处理', result.status)

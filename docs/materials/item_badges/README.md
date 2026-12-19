@@ -96,14 +96,17 @@ git restore --source=v1.0.0 -- docs/materials/item_badges/warehouse_anticorrosio
 
 ## 模板重建
 
-下表源图已移出仓库，取回方式见[已移出仓库的源图](#已移出仓库的源图)。裁剪矩形包含左上边界，不包含右下边界。三个模板均为 24×26 像素，保留完整白色图案和接近对称的留白。
+下表前三张源图已移出仓库，取回方式见[已移出仓库的源图](#已移出仓库的源图)。裁剪矩形包含左上边界，不包含右下边界。除迷宫存盘为 24×24 像素外，其余模板均为 24×26 像素，保留完整白色图案和接近对称的留白。
 
 | 模板 | 源图 | 裁剪矩形 |
 | --- | --- | --- |
 | [blueprint.png](../../../bagel/assets/game_data/bagel/item_badges/blueprint.png) | `warehouse_anticorrosion.webp` | `[1488,360,1512,386)` |
 | [valuable_reward.png](../../../bagel/assets/game_data/bagel/item_badges/valuable_reward.png) | `search_result_valuable_reward.webp` | `[1697,272,1721,298)` |
 | [backpack.png](../../../bagel/assets/game_data/bagel/item_badges/backpack.png) | `warehouse_backpack.webp` | `[1280,605,1304,631)` |
+| [event.png](../../../bagel/assets/game_data/bagel/item_badges/event.png) | 局内电子保险箱未选中格（1920×1080 原生 PNG，竞拍金卡） | `[1305,188,1329,212)` |
 | [maze_disk.png](../../../bagel/assets/game_data/bagel/item_badges/maze_disk.png) | [maze_disk_samples.webp](maze_disk_samples.webp)（第 3 格结算仓库安全箱） | `[275,10,299,34)`（原 1080p 截图 `[633,837,657,861)`） |
+
+活动物品模板沿用 PR #219 的裁图和坐标。原始整屏图未在本仓归档。下方拼图第 4 格是独立的安全箱金卡样本，用于核对三点角标与迷宫存盘角标不会混淆。另用 69 格品质图册检查活动物品误判。
 
 重建步骤：
 
@@ -121,7 +124,7 @@ git restore --source=v1.0.0 -- docs/materials/item_badges/warehouse_anticorrosio
 1. `[0,0,130,130)`：黑水基地数据机箱结果第 4 格 S 级常规迷宫存盘（原图格心 `(1655,245)`）。
 2. `[130,0,260,130)`：同局拖入局内安全箱第 5 格后的 S 级常规迷宫存盘（原图格心 `(663,898)`，无选中黄框）。
 3. `[260,0,390,130)`：同局结算仓库安全箱第 5 格的 S 级常规迷宫存盘（原图格心 `(683,897)`，[maze_disk.png](../../../bagel/assets/game_data/bagel/item_badges/maze_disk.png) 24×24 模板裁切源）。
-4. `[390,0,520,130)`：同帧局内安全箱第 4 格的 S 级竞拍金卡（三点角标反例，原图格心 `(562,898)`）。
+4. `[390,0,520,130)`：同帧局内安全箱第 4 格的 S 级竞拍金卡（活动物品正例、迷宫存盘反例，原图格心 `(562,898)`）。
 
 迷宫存盘仅有 S（常规，局内拾取）和 Z（高速，局外由 3 个 S 合成，三合一）两种；局内拾取仅认定 S 级常规迷宫存盘，Z 级不在本素材与局内拾取范围内。
 

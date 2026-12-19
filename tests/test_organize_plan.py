@@ -97,7 +97,7 @@ def organize_op(monkeypatch: pytest.MonkeyPatch, frames: dict[int, dict[Point, i
     monkeypatch.setattr(organize_backpack, 'inspect_safe_slots',
                         lambda _screen: SimpleNamespace(occupied=(0, 1, 2, 3, 4), empty=()))
     monkeypatch.setattr(organize_backpack, 'inspect_occupied', lambda *_args: safes)
-    monkeypatch.setattr(organize_backpack, 'choose_stack_action', lambda *_args: None)
+    monkeypatch.setattr(organize_backpack, 'choose_stack_action', lambda *_args, **_kwargs: None)
     monkeypatch.setattr(organize_backpack, 'read_quantity',
                         lambda _ctx, screen, center: frames[int(screen[0, 0, 0])].get(center))
     return op
@@ -139,3 +139,17 @@ def test_quantity_swap_recheck_single_and_two_digit(monkeypatch: pytest.MonkeyPa
         else:
             assert final.is_success and final.status == op.STATUS_DONE, label
             op.ctx.controller.drag_to.assert_not_called()
+
+
+def test_quantity_swap_skips_non_stackable_at_same_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    """同档最差格不可叠放时，仍在该档可叠放的格子里比件数。"""
+    from bagel.vision.item_vision import ITEM_TYPE_TACTIC, TYPE_RANK
+
+    monkeypatch.setitem(TYPE_RANK, '不可叠放', TYPE_RANK[ITEM_TYPE_TACTIC])
+    steps, reads = plan(
+        [slot(0, 'S', item_type=ITEM_TYPE_TACTIC)],
+        [slot(0, 'S', True, '不可叠放'), slot(1, 'S', True, ITEM_TYPE_TACTIC)],
+        [], {(_BACKPACK_Y, 0): 4, (_SAFE_Y, 1): 2},
+    )
+    assert steps == [(ACTION_SWAP, 0, 1)]
+    assert reads == {(_BACKPACK_Y, 0): 1, (_SAFE_Y, 1): 1}

@@ -7,11 +7,45 @@ from one_dragon.base.operation.operation_node import operation_node
 from .operation import BagelOperation
 
 if TYPE_CHECKING:
+    from one_dragon.base.operation.operation_base import OperationResult
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
 
 
-class BagelWaitWarehouse(BagelOperation):
+class BagelWarehouseOperation(BagelOperation):
+    """跨退出、等待、出售和入仓保留转化提示，包括节点交接时只出现一帧的提示。"""
+
+    saw_auction_notice: bool = False
+
+    def handle_init(self) -> None:
+        super().handle_init()
+        self.saw_auction_notice = False
+
+    def _observe_notice(self) -> str | None:
+        notice = self._settle_notice()
+        if notice == '贝果-竞拍卡转化提示':
+            self.saw_auction_notice = True
+        return notice
+
+    def _wait_for_warehouse(self) -> OperationResult:
+        operation = BagelWaitWarehouse(self.ctx)
+        result = operation.execute()
+        self.saw_auction_notice |= operation.saw_auction_notice
+        self.last_screenshot = operation.last_screenshot
+        self.last_screenshot_time = operation.last_screenshot_time
+        return result
+
+    def _close_settle_notice(self) -> OperationRoundResult | None:
+        """节点交接时的迟到提示也要处理，已有入仓基线不在此覆盖。"""
+        if self._observe_notice() is None:
+            return None
+        result = self._wait_for_warehouse()
+        if not result.success:
+            return self.round_by_op_result(result)
+        return self.round_wait('结算提示已关闭，重新核对仓库', wait=0.5)
+
+
+class BagelWaitWarehouse(BagelWarehouseOperation):
     """处理结算后的提示（拟态单质失活、竞拍卡转化），确认仓库持续可见后交给物资操作。"""
 
     def __init__(self, ctx: ZContext) -> None:
@@ -44,7 +78,7 @@ class BagelWaitWarehouse(BagelOperation):
         if self._last_observed is not None and stamp <= self._last_observed:
             return self.round_wait('等待结算仓库的新截图', wait=0.5)
         self._last_observed = stamp
-        notice = self._settle_notice()
+        notice = self._observe_notice()
         if notice is not None:
             self._reset_warehouse()
             clicked = self.round_by_find_and_click_area(

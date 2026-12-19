@@ -123,6 +123,11 @@ class BagelApp(ZApplication):
         self.last_return_status: str | None = None
         self._stats: BagelRunStats = BagelRunStats()
         """每局收益、红色物品与用时统计；写日志，任务结束推送摘要。"""
+        self._auction_card_capped = False
+        self._carried_auction_gold_card: bool | None = None
+        self._auction_interrupted = False
+        self._auction_exit_week: str | None = None
+        self._saw_auction_notice = False
         self._round_ledger: BagelSafeLedger | None = None
         """本局路线执行器的安全箱账本；本局没跑路线时为 None。"""
         self._turn_memory: TurnRatioMemory = TurnRatioMemory()
@@ -393,6 +398,7 @@ class BagelApp(ZApplication):
 
     def handle_pause(self) -> None:
         """暂停释放按键，不打断当前拖拽，也不重置累计状态；暂停时长不计入统计用时。"""
+        self._auction_interrupted = True
         release_flow_inputs(self.ctx, release_mouse=False)
         self._stats.pause()
         super().handle_pause()
@@ -443,6 +449,10 @@ class BagelApp(ZApplication):
 
     def _reset_round_route(self) -> None:
         """新的一局开始前清空地图、出生点和路线。"""
+        self._carried_auction_gold_card = None
+        self._auction_interrupted = False
+        self._auction_exit_week = None
+        self._saw_auction_notice = False
         self._round_map_id = None
         self._round_spawn = None
         self._round_route = None
@@ -874,6 +884,7 @@ class BagelApp(ZApplication):
         self._round_ledger = None
         self._round_survey = 0
         self._reset_round_route()
+        self._auction_card_capped = self.run_record is not None and self.run_record.is_auction_card_capped()
         map_name = self._entry_map_name()
         sell_mode = self.config.sell_mode
         operation = BagelEnter(
@@ -1039,7 +1050,7 @@ class BagelApp(ZApplication):
         """
         self._stats.set_outcome(stats.OUTCOME_UNSUPPORTED)
         self._stats.set_income(0)
-        return self.round_by_op_result(BagelExit(self.ctx).execute())
+        return self.round_by_op_result(self._exit_to_warehouse())
 
     @node_from(from_name='退出非支持局')
     @node_from(from_name='判断连续失败次数', status='继续入场')
@@ -1080,6 +1091,7 @@ class BagelApp(ZApplication):
                 organize_backpack=True,
                 map_layers=self._map_layers,
                 low_priority=self.config.active_low_priority_items,
+                auction_card_capped=self._auction_card_capped,
                 skip_low_yield=self.config.skip_low_yield,
                 difficulty=self.config.run_difficulty,
                 keycard_reserve=self.config.keycard_reserve if uses_keycard else 0,
@@ -1094,6 +1106,9 @@ class BagelApp(ZApplication):
         self._round_route_seconds = round(self._stats.clock() - walker_started, 1)
         walker.remember_turn_ratio()
         self._round_ledger = walker.ledger
+        self._carried_auction_gold_card = walker.carried_auction_gold_card
+        if outcome.status == BagelOperation.STATUS_INTERRUPTED:
+            self._auction_interrupted = True
         self._round_survey = walker.survey_value
         self._round_spawn = walker.spawn
         self._round_route = walker.routes[0] if walker.routes else None
@@ -1159,7 +1174,7 @@ class BagelApp(ZApplication):
         release_flow_inputs(self.ctx)
         self._stats.set_outcome(stats.OUTCOME_FAILED)
         self._record_round_income(read_hud=True)
-        exited = BagelExit(self.ctx).execute()
+        exited = self._exit_to_warehouse()
         if not exited.success:
             return self.round_fail(f'{self.STATUS_KEYCARD_MISSING}；退出失败：{exited.status}', data=exited.data)
         stored = self._settle_warehouse()
@@ -1220,20 +1235,62 @@ class BagelApp(ZApplication):
             # 路线已结束，退出前兜底整理不再套用低优先级物品，按优先级填满安全箱空位。
             organizer = BagelOrganizeBackpack(
                 self.ctx, blueprint_priority=self.config.blueprint_priority, ledger=self._round_ledger,
+                auction_card_capped=self._auction_card_capped,
             )
+            self._carried_auction_gold_card = None
             organized = organizer.execute()
-            if not organized.success:
+            if organized.success:
+                self._carried_auction_gold_card = organizer.carried_auction_gold_card
+            else:
                 if organized.status == BagelOperation.STATUS_DEFEATED:
                     self.last_screenshot = organizer.last_screenshot
                     self.last_screenshot_time = organizer.last_screenshot_time
                     return self.round_by_op_result(organized)
                 log.warning('贝果整理背包未完成：%s；照常退出', organized.status)
         self._record_round_income(read_hud=True)
+        return self.round_by_op_result(self._exit_to_warehouse())
+
+    def _exit_to_warehouse(self) -> OperationResult:
+        """所有退出路径都保留提示。只有正常确认仓库才允许本局累计未转化次数。"""
+        week = self.run_record.current_week() if self.run_record is not None else None
         operation = BagelExit(self.ctx)
         result = operation.execute()
+        self._auction_exit_week = week if result.success and operation.warehouse_confirmed else None
+        if operation.saw_auction_notice:
+            self._record_auction_notice()
         self.last_screenshot = operation.last_screenshot
         self.last_screenshot_time = operation.last_screenshot_time
-        return self.round_by_op_result(result)
+        return result
+
+    def _record_auction_notice(self) -> None:
+        """提示是确定的正向证据，即使后续失败也恢复。"""
+        if self._saw_auction_notice or self.run_record is None:
+            return
+        self._saw_auction_notice = True
+        capped = self.run_record.is_auction_card_capped()
+        self.run_record.record_auction_card_notice_seen()
+        log.info('贝果已看到竞拍卡转化提示%s', '，已自动恢复竞拍金卡的原优先级' if capped else '')
+
+    def _record_auction_settlement(self, op: BagelSettleWarehouse, success: bool) -> None:
+        """每次退出最多计一次。暂停、中断、跨周或不完整的结算没有反向证据。"""
+        week = self._auction_exit_week
+        self._auction_exit_week = None
+        if op.starting or self.run_record is None:
+            return
+        if op.saw_auction_notice:
+            self._record_auction_notice()
+        if not success or self._saw_auction_notice or self._carried_auction_gold_card is not True:
+            return
+        run = self.ctx.run_context
+        if self._auction_interrupted or not run.is_context_running or getattr(run, 'inputs_taken', False) is True:
+            return
+        if week is None or week != self.run_record.current_week():
+            return
+        streak = self.run_record.record_auction_card_miss()
+        if streak == 1:
+            log.info('贝果竞拍金卡本周疑似已满（1/2）')
+        elif streak == 2:
+            log.info('贝果已自动判定竞拍金卡本周已满 40 张，后续仅填补空位')
 
     @node_from(from_name='正常局退出')
     @operation_node(name='结算仓库', screenshot_before_round=False)
@@ -1281,6 +1338,7 @@ class BagelApp(ZApplication):
                 sell_items=sell_items,
             )
         result = op.execute()
+        self._record_auction_settlement(op, result.success)
         if op.pre_deposit_screenshot is not None:
             self._round_settle_screenshot = op.pre_deposit_screenshot
         if not result.success:
@@ -1359,7 +1417,7 @@ class BagelApp(ZApplication):
         log.error('本局失败：%s。正在退出并结算，本局不计成功。%s。',
                   self.failure_reason, self._failure_progress())
         usage.log_screenshot(path)
-        return self._finish_failed_round(BagelExit(self.ctx).execute(), '退出')
+        return self._finish_failed_round(self._exit_to_warehouse(), '退出')
 
     def _finish_failed_round(self, result: OperationResult, phase: str) -> OperationRoundResult:
         """收尾失败同时报告原始原因，不能继续返回或开局。"""

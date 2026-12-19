@@ -19,10 +19,9 @@ from ..vision.sale_preview import plan_safe_sale, reward_occupied_indices
 from ..vision.slots import safe_occupied_indices
 from .clean import BagelCleanWarehouse
 from .deposit import BagelDeposit
-from .operation import BagelOperation
 from .sell_safe import BagelSellSafeItems
 from .store_carried import BagelStoreCarried
-from .wait_warehouse import BagelWaitWarehouse
+from .wait_warehouse import BagelWarehouseOperation
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
@@ -31,7 +30,7 @@ if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
 
 
-class BagelSettleWarehouse(BagelOperation):
+class BagelSettleWarehouse(BagelWarehouseOperation):
     """结算仓库：支持「仅卖本局（默认）」与「批量出售（旧版）」两种出售模式。
 
     - ``safe``（默认）：入仓前逐格出售本局安全箱与撤离奖励中的命中物品，仓库旧库存与启动携带物绝不出售。
@@ -107,6 +106,7 @@ class BagelSettleWarehouse(BagelOperation):
             return result
         op = BagelDeposit(self.ctx, return_on_remaining=True, click_when_empty=retry)
         result = op.execute()
+        self.saw_auction_notice |= op.saw_auction_notice
         if self.pre_deposit_screenshot is None:
             self.pre_deposit_screenshot = op.ready_screenshot
         return result
@@ -115,18 +115,6 @@ class BagelSettleWarehouse(BagelOperation):
         """启动可在备战仓库；正式结算必须在退出后的仓库。"""
         names = ('放入仓库', '批量出售' if self.starting else '返回研究站')
         return all(self.round_by_find_area(self.last_screenshot, '贝果-仓库', name).is_success for name in names)
-
-    def _close_settle_notice(self) -> OperationRoundResult | None:
-        """进入结算仓库时若出现迟到的结算提示，先复用仓库等待关闭提示。"""
-        if self._settle_notice() is None:
-            return None
-        operation = BagelWaitWarehouse(self.ctx)
-        result = operation.execute()
-        self.last_screenshot = operation.last_screenshot
-        self.last_screenshot_time = operation.last_screenshot_time
-        if not result.success:
-            return self.round_by_op_result(result)
-        return self.round_wait('结算提示已关闭，重新核对仓库', wait=0.5)
 
     @operation_node(name='出售本局物品', is_start_node=True, timeout_seconds=110)
     def sell_new_items(self) -> OperationRoundResult:
