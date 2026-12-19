@@ -740,6 +740,50 @@ def test_editor_http_route_crud_and_sse(qt_app: QApplication, isolated_ctx: Any)
         editor.close()
 
 
+def test_late_locate_result_cannot_publish_success(qt_app: QApplication, isolated_ctx: Any) -> None:
+    """超时已结束请求，迟到的定位回调不能再广播成功。"""
+    from bagel.gui.route_web_editor import BagelRouteEditor, _PendingCall
+
+    editor = BagelRouteEditor(isolated_ctx)
+    try:
+        call = _PendingCall('locate', {})
+        editor._locate_call = call
+        timeout = {'ok': False, 'message': '命令执行超时，请重试', 'data': None}
+        assert call.finish(timeout)
+        with patch.object(editor, '_set_status') as status:
+            editor._on_locate_done(True, '定位成功', '雅努斯幻境/Layer01', (123, 456))
+            status.assert_not_called()
+        assert editor._locate_call is None
+        assert call.wait(0) == timeout
+    finally:
+        editor.close()
+
+
+def test_editor_can_repair_active_route_with_foreign_point(qt_app: QApplication, isolated_ctx: Any) -> None:
+    """升级前已开启的跨图路线仍随编辑器目录下发，修正后可继续使用。"""
+    from bagel.gui.route_web_editor import BagelRouteEditor
+
+    editor = BagelRouteEditor(isolated_ctx)
+    try:
+        store = editor.store
+        spawn = store.load_spawns()[0]
+        route = store.create_custom_route('旧路线', spawn.spawn_id, activate=True)
+        data = route.to_dict()
+        data['points'].append(dict(data['points'][0], layer='其他地图/分层'))
+        path = store.custom_dir / f'{route.route_id}.route.json'
+        path.write_text(json.dumps(data), encoding='utf-8')
+
+        snapshot = editor.get_state_snapshot()
+        saved = next(r for r in snapshot['routes'] if r['route_id'] == route.route_id)
+        assert saved['points'] == data['points']
+        binding = next(s for s in snapshot['spawns'] if s['spawn_id'] == spawn.spawn_id)
+        assert '第 2 点' in binding['problem']
+        store.save_custom_route(route.route_id, route.points)
+        assert store.active_route(spawn.spawn_id).points == route.points
+    finally:
+        editor.close()
+
+
 def test_editor_locate_track_record_and_trial_flows(
     qt_app: QApplication, isolated_ctx: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
