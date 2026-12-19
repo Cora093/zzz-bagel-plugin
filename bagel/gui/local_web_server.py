@@ -142,6 +142,7 @@ class LocalWebServer:
         plugin_dir: Path,
         *,
         state_provider: Callable[[], dict[str, Any]] | None = None,
+        theme_provider: Callable[[], str] | None = None,
         command_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
         event_subscriber: Callable[[], EventSubscription | None] | None = None,
         token: str | None = None,
@@ -150,6 +151,7 @@ class LocalWebServer:
         Args:
             plugin_dir: 插件根目录；首页取其下 ``web/index.html``。
             state_provider: 返回编辑器完整状态字典的回调，供 ``/api/state`` 与 SSE 初始帧使用。
+            theme_provider: 返回首页首屏使用的亮暗主题，可由 HTTP 工作线程调用。
             command_handler: 执行 ``(cmd, args)`` 并返回 JSON 响应字典的回调。
             event_subscriber: 在状态所属线程调用 subscribe_events，串行建立订阅与快照。
             token: 可选固定会话令牌（测试用）；未传时自动生成 192 位随机令牌。
@@ -305,6 +307,10 @@ class LocalWebServer:
                     self._send_security_headers()
                     self.end_headers()
                     return
+                if theme_provider is not None and urlsplit(self.path).path == INDEX_URL_PATH:
+                    theme = theme_provider()
+                    if theme in ('light', 'dark'):
+                        data = data.replace(b'data-theme=""', f'data-theme="{theme}"'.encode(), 1)
                 content_type = (
                     mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
                 )

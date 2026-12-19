@@ -1,160 +1,209 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="">
 <head>
 <meta charset="utf-8">
 <title>贝果路线编辑器</title>
+<script>
+  // 本机服务在返回首页时填入主题，单独打开网页时才使用浏览器偏好。
+  if (!document.documentElement.dataset.theme) {
+    document.documentElement.dataset.theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+</script>
 <style>
+  :root {
+    color-scheme: light;
+    --page: #eef1f6; --surface: #fff; --panel: #f7f9fc; --bar: #e9eef6; --group: #f0f4f9;
+    --text: #202a36; --secondary: #394f67; --muted: #53667c;
+    --border: #c6d1df; --divider: #dce4ee; --hover-border: #85a9cf;
+    --hover: #eef4fd; --active: #e5f0ff; --selected: #d6e7ff;
+    --accent: #2b6cb0; --accent-hover: #245d99; --on-accent: #fff;
+    --disabled: #758397; --disabled-bg: #f2f5f9; --switch: #9eacbd;
+    --danger: #ae3030; --danger-bg: #fdeceb; --danger-border: #e3b8b8;
+    --info: #365f91; --info-bg: #e8f0fb; --info-border: #b6cce5;
+    --custom: #316c50; --custom-bg: #eef8f3; --custom-border: #b8d9c7;
+    --room: #426e0f; --room-bg: #f2f9e6; --room-border: #9cc463;
+    --warning: #795615; --warning-bg: #fff9eb; --warning-border: #eadcb6;
+    --backdrop: #182a435c; --shadow: #1b345330;
+    --canvas: #e6eaf2; --path: #24579fce; --marker: #cc222d;
+    --spawn: #d6b356; --spawn-border: #85641a; --radius: #88601094;
+    --room-marker: #9bd83f; --number: #112233;
+    --beacon: #2233b4; --electronic: #b65a00; --mechanical: #8436bc; --box: #147840;
+    --door: #146e83; --elevator: #b62556; --keycard: #507e0a; --unknown: #626e7d;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #161a20; --surface: #262d36; --panel: #1e242c; --bar: #222b36; --group: #28323e;
+    --text: #edf2fa; --secondary: #cdd9e7; --muted: #afc0d3;
+    --border: #48596c; --divider: #364252; --hover-border: #779cca;
+    --hover: #324255; --active: #293e55; --selected: #2c4868;
+    --accent: #86bdff; --accent-hover: #abd3ff; --on-accent: #0e223a;
+    --disabled: #8796a9; --disabled-bg: #232b34; --switch: #647388;
+    --danger: #ff9e9e; --danger-bg: #502b31; --danger-border: #99515a;
+    --info: #aad2ff; --info-bg: #243e5a; --info-border: #5078a1;
+    --custom: #90e0b7; --custom-bg: #1e3a32; --custom-border: #427660;
+    --room: #c1e98a; --room-bg: #304023; --room-border: #688b40;
+    --warning: #ffda86; --warning-bg: #413620; --warning-border: #8b6b30;
+    --backdrop: #050a13a8; --shadow: #0007;
+    --canvas: #11151b; --path: #8bc4ffeb; --marker: #ff6868;
+    --spawn: #e5b750; --spawn-border: #ffd378; --radius: #ffd37899;
+    --room-marker: #87c334; --number: #f5f9ff;
+    --beacon: #92a7ff; --electronic: #ffae52; --mechanical: #d597ff; --box: #65df95;
+    --door: #5dddf1; --elevator: #ff81ad; --keycard: #bbeb59; --unknown: #c3ceda;
+  }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; }
-  body { display: flex; flex-direction: column; background: #eef1f6; color: #202a36; font-size: 14px; }
+  body { display: flex; flex-direction: column; background: var(--page); color: var(--text); font-size: 14px; }
   #topBar {
     flex: 0 0 auto; min-height: 52px; display: flex; align-items: center; gap: 8px;
-    padding: 8px 16px; background: #ffffff; border-bottom: 1px solid #cfd8e3;
+    padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--border);
   }
   .top-status {
-    flex: 1 1 0; min-width: 0; margin-left: 8px; color: #304359; font-size: 13px;
+    flex: 1 1 0; min-width: 0; margin-left: 8px; color: var(--secondary); font-size: 13px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .top-status.error { color: #b83838; }
+  .top-status.error { color: var(--danger); }
   .key-hints { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
   .key-hint-item { display: inline-flex; align-items: center; gap: 4px; }
   .key-cap {
     display: inline-flex; align-items: center; justify-content: center; height: 24px;
-    padding: 0 7px; color: #3b3b3b; background: #ffffff;
-    border: 1px solid #c8ccd2; border-bottom: 2px solid #a8adb5; border-radius: 4px;
+    padding: 0 7px; color: var(--text); background: var(--surface);
+    border: 1px solid var(--border); border-bottom: 2px solid var(--hover-border); border-radius: 4px;
     font-size: 12px; line-height: 1;
   }
   .kind-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
-  .key-name { color: #4a4a4a; font-size: 12px; white-space: nowrap; }
+  .key-name { color: var(--secondary); font-size: 12px; white-space: nowrap; }
   @media (max-width: 1200px) { .key-hints { display: none; } }
   #workspace { flex: 1 1 auto; display: flex; min-height: 0; }
   button, input, select { font: inherit; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   button {
-    border: 1px solid #cfd8e3; background: #fff; color: #304359; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--secondary); border-radius: 6px;
     padding: 5px 11px; cursor: pointer; white-space: nowrap;
   }
-  button:hover { background: #eef4fd; border-color: #94b5d8; }
-  button:disabled { color: #a7b0bb; border-color: #d8dfe8; background: #f2f5f9; cursor: default; }
-  button.primary { background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
-  button.primary:hover { background: #245d99; }
-  button.primary:disabled { background: #9db7d4; border-color: #9db7d4; color: #fff; }
-  button.danger { color: #b83838; border-color: #e3b8b8; }
-  button.danger:hover { background: #fdeceb; }
+  button:hover { background: var(--hover); border-color: var(--hover-border); }
+  button:disabled { color: var(--disabled); border-color: var(--divider); background: var(--disabled-bg); cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button.primary:hover { background: var(--accent-hover); }
+  button.primary:disabled { background: var(--disabled-bg); border-color: var(--border); color: var(--disabled); }
+  button.danger { color: var(--danger); border-color: var(--danger-border); }
+  button.danger:hover { background: var(--danger-bg); }
   button.small { padding: 2px 8px; font-size: 12px; }
-  input, select { border: 1px solid #cfd8e3; border-radius: 5px; background: #fff; color: #202020; padding: 4px 6px; }
+  input, select { border: 1px solid var(--border); border-radius: 5px; background: var(--surface); color: var(--text); padding: 4px 6px; }
 
   #left { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; }
-  #mapTabs { display: flex; gap: 8px; align-items: center; padding: 10px 14px; background: #e9eef6; border-bottom: 1px solid #cfd8e3; }
+  #mapTabs { display: flex; gap: 8px; align-items: center; padding: 10px 14px; background: var(--bar); border-bottom: 1px solid var(--border); }
   .mapTab { padding: 5px 16px; border-radius: 16px; font-size: 14px; }
-  .mapTab.active { background: #2b6cb0; color: #fff; border-color: #2b6cb0; }
+  .mapTab.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
   .map-tools { margin-left: auto; display: flex; gap: 5px; }
-  #canvasWrap { flex: 1 1 auto; position: relative; overflow: hidden; background: #e6eaf2; cursor: grab; }
+  #canvasWrap { flex: 1 1 auto; position: relative; overflow: hidden; background: var(--canvas); cursor: grab; }
   #canvasWrap.dragging { cursor: grabbing; }
   canvas { display: block; image-rendering: pixelated; }
   #hud {
-    flex: 0 0 auto; padding: 6px 14px; border-top: 1px solid #cfd8e3;
-    background: #e9eef6; color: #47525f; font-size: 13px; line-height: 1.8;
+    flex: 0 0 auto; padding: 6px 14px; border-top: 1px solid var(--border);
+    background: var(--bar); color: var(--secondary); font-size: 13px; line-height: 1.8;
     pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
 
-  #right { flex: 0 0 460px; display: flex; flex-direction: column; border-left: 1px solid #cfd8e3; background: #f7f9fc; min-height: 0; }
+  #right { flex: 0 0 460px; display: flex; flex-direction: column; border-left: 1px solid var(--border); background: var(--panel); min-height: 0; }
   .section { display: flex; flex-direction: column; min-height: 0; }
-  #routeSection { flex: 0 0 42%; border-bottom: 1px solid #cfd8e3; }
+  #routeSection { flex: 0 0 42%; border-bottom: 1px solid var(--border); }
   #detailSection { flex: 1 1 auto; }
   .sectionHead {
-    padding: 10px 14px; font-size: 15px; font-weight: 600; background: #e9eef6;
-    border-bottom: 1px solid #cfd8e3; display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 10px 14px; font-size: 15px; font-weight: 600; background: var(--bar);
+    border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 8px;
   }
-  .hint { font-weight: 400; font-size: 13px; color: #6b7684; }
+  .hint { font-weight: 400; font-size: 13px; color: var(--muted); }
   #routeList, #detailList { overflow-y: auto; flex: 1 1 auto; min-height: 0; }
-  .empty { padding: 18px 14px; color: #6b7684; font-size: 14px; line-height: 1.7; }
+  .empty { padding: 18px 14px; color: var(--muted); font-size: 14px; line-height: 1.7; }
 
-  .group-head { display: flex; gap: 8px; align-items: center; padding: 9px 14px; background: #f0f4f9; border-bottom: 1px solid #dce5f0; cursor: pointer; }
-  .group-head:hover { background: #e7effa; }
-  .group-head.active { background: #dceafd; }
-  .group-head .count { margin-left: auto; color: #6f839b; font-size: 12px; }
-  .group-head .problem { color: #b83838; font-size: 12px; }
-  .group-head .rally-tag { font-size: 11px; color: #365f91; background: #e8f0fb; padding: 1px 5px; border-radius: 3px; }
-  .spawnNumber { width: 20px; height: 20px; display: grid; place-items: center; border: 1px solid #afc0d4; border-radius: 4px; font-size: 11px; color: #59718e; background: #fff; flex: none; }
-  .coord-hint { font-size: 12px; color: #6b7684; font-variant-numeric: tabular-nums; }
-  .group-route { display: flex; align-items: center; gap: 7px; padding: 8px 14px 8px 42px; border-bottom: 1px solid #e5ecf4; cursor: pointer; background: #fff; }
-  .group-route:hover { background: #f3f8ff; }
-  .group-route.active { background: #edf5ff; box-shadow: inset 3px 0 #2b6cb0; }
+  .group-head { display: flex; gap: 8px; align-items: center; padding: 9px 14px; background: var(--group); border-bottom: 1px solid var(--divider); cursor: pointer; }
+  .group-head:hover { background: var(--hover); }
+  .group-head.active { background: var(--selected); }
+  .group-head .count { margin-left: auto; color: var(--muted); font-size: 12px; }
+  .group-head .problem { color: var(--danger); font-size: 12px; }
+  .group-head .rally-tag { font-size: 11px; color: var(--info); background: var(--info-bg); padding: 1px 5px; border-radius: 3px; }
+  .spawnNumber { width: 20px; height: 20px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: 4px; font-size: 11px; color: var(--muted); background: var(--surface); flex: none; }
+  .coord-hint { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .group-route { display: flex; align-items: center; gap: 7px; padding: 8px 14px 8px 42px; border-bottom: 1px solid var(--divider); cursor: pointer; background: var(--surface); }
+  .group-route:hover { background: var(--hover); }
+  .group-route.active { background: var(--active); box-shadow: inset 3px 0 var(--accent); }
   .group-route .routeName { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .group-empty { padding: 8px 14px 8px 42px; color: #8190a3; font-size: 13px; background: #fff; border-bottom: 1px solid #e5ecf4; }
-  .badge { font-size: 11px; border-radius: 4px; line-height: 18px; padding: 0 5px; border: 1px solid #bfd2e7; background: #edf4fc; color: #446d9a; flex: none; }
-  .badge.custom { background: #eef8f3; color: #397a5c; border-color: #b8d9c7; }
-  .badge.keycard { background: #f2f9e6; color: #46760f; border-color: #c4e09a; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .spawnNumber.room { border-color: #9cc463; color: #46760f; background: #f2f9e6; }
+  .group-empty { padding: 8px 14px 8px 42px; color: var(--muted); font-size: 13px; background: var(--surface); border-bottom: 1px solid var(--divider); }
+  .badge { font-size: 11px; border-radius: 4px; line-height: 18px; padding: 0 5px; border: 1px solid var(--info-border); background: var(--info-bg); color: var(--info); flex: none; }
+  .badge.custom { background: var(--custom-bg); color: var(--custom); border-color: var(--custom-border); }
+  .badge.keycard { background: var(--room-bg); color: var(--room); border-color: var(--room-border); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .spawnNumber.room { border-color: var(--room-border); color: var(--room); background: var(--room-bg); }
   .switch { display: flex; align-items: center; cursor: pointer; flex: none; }
-  .switch input { width: 30px; height: 16px; appearance: none; padding: 0; position: relative; border-radius: 20px; background: #b3bfce; cursor: pointer; border: 0; margin: 0; }
-  .switch input:before { content: ''; position: absolute; width: 12px; height: 12px; left: 2px; top: 2px; border-radius: 50%; background: #fff; transition: left .15s; }
-  .switch input:checked { background: #2b6cb0; }
+  .switch input { width: 30px; height: 16px; appearance: none; padding: 0; position: relative; border-radius: 20px; background: var(--switch); cursor: pointer; border: 0; margin: 0; }
+  .switch input:before { content: ''; position: absolute; width: 12px; height: 12px; left: 2px; top: 2px; border-radius: 50%; background: var(--on-accent); transition: left .15s; }
+  .switch input:checked { background: var(--accent); }
   .switch input:checked:before { left: 16px; }
   .switch input:disabled { opacity: .5; cursor: default; }
 
-  .route-summary { display: flex; align-items: center; gap: 9px; padding: 9px 14px; border-bottom: 1px solid #dce4ee; background: #fff; }
+  .route-summary { display: flex; align-items: center; gap: 9px; padding: 9px 14px; border-bottom: 1px solid var(--divider); background: var(--surface); }
   .route-summary strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .route-summary .sub { font-size: 12px; color: #657b95; }
-  .row { display: flex; align-items: center; gap: 10px; padding: 7px 14px; border-bottom: 1px solid #e9eef6; cursor: pointer; }
-  .row:hover { background: #f3f8ff; }
-  .row.selected { background: #dceafd; box-shadow: inset 3px 0 #2b6cb0; }
+  .route-summary .sub { font-size: 12px; color: var(--muted); }
+  .row { display: flex; align-items: center; gap: 10px; padding: 7px 14px; border-bottom: 1px solid var(--divider); cursor: pointer; }
+  .row:hover { background: var(--hover); }
+  .row.selected { background: var(--selected); box-shadow: inset 3px 0 var(--accent); }
   .row .dot { width: 12px; height: 12px; border-radius: 50%; flex: 0 0 auto; }
-  .row .order { flex: 0 0 26px; color: #6b7684; font-size: 13px; text-align: right; }
+  .row .order { flex: 0 0 26px; color: var(--muted); font-size: 13px; text-align: right; }
   .row .kind-label { flex: 1 1 auto; font-size: 14px; }
   .row select { flex: 1 1 auto; min-width: 0; font-size: 14px; padding: 2px 4px; }
-  .row .coord { flex: 0 0 auto; color: #47525f; font-size: 14px; font-variant-numeric: tabular-nums; }
-  .row .layer-tag { flex: 0 0 auto; color: #778ba4; font-size: 12px; }
-  .row.dim { opacity: 0.45; }
-  .map-tools .located { align-self: center; font-size: 12px; color: #2f3b48; user-select: text; font-variant-numeric: tabular-nums; }
-  .map-tools button.on { background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
-  .floor-tabs { display: flex; gap: 5px; padding-left: 10px; border-left: 1px solid #cfd8e3; }
-  .floor-tabs button.on { background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
+  .row .coord { flex: 0 0 auto; color: var(--secondary); font-size: 14px; font-variant-numeric: tabular-nums; }
+  .row .layer-tag { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
+  .row.dim, .row.dim .coord, .row.dim select { color: var(--muted); }
+  .row.dim select, .row.dim button { background: var(--group); }
+  .row.dim .dot { opacity: 0.55; }
+  .map-tools .located { align-self: center; font-size: 12px; color: var(--secondary); user-select: text; font-variant-numeric: tabular-nums; }
+  .map-tools button.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  .floor-tabs { display: flex; gap: 5px; padding-left: 10px; border-left: 1px solid var(--border); }
+  .floor-tabs button.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
   #nodeForm select.layerSelect { font-size: 13px; }
-  .first-mark { font-size: 11px; color: #a07425; margin-left: 4px; }
-  .node-form { margin: 0; min-width: 0; padding: 10px 14px; border: 0; border-top: 1px solid #cfd8e3; background: #f0f5fb; display: flex; flex-direction: column; gap: 8px; }
+  .first-mark { font-size: 11px; color: var(--warning); margin-left: 4px; }
+  .node-form { margin: 0; min-width: 0; padding: 10px 14px; border: 0; border-top: 1px solid var(--border); background: var(--group); display: flex; flex-direction: column; gap: 8px; }
   .node-form:empty { display: none; }
-  .node-form .line { display: flex; gap: 8px; align-items: center; font-size: 13px; color: #47525f; }
+  .node-form .line { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--secondary); }
   .node-form input[type=number] { width: 80px; }
   .node-form .elevOption { flex: 1 1 auto; min-width: 0; }
-  .save-bar { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 8px 14px; border-top: 1px solid #dce4ee; background: #f7f9fc; }
-  .save-bar span { font-size: 13px; color: #778ba4; margin-right: auto; }
-  .save-bar span.dirty { color: #a16e16; }
+  .save-bar { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 8px 14px; border-top: 1px solid var(--divider); background: var(--panel); }
+  .save-bar span { font-size: 13px; color: var(--muted); margin-right: auto; }
+  .save-bar span.dirty { color: var(--warning); }
 
   #pointMenu {
     position: fixed; z-index: 20; display: none; min-width: 168px; padding: 6px;
-    background: #fff; border: 1px solid #cfd8e3; border-radius: 8px;
-    box-shadow: 0 8px 22px rgba(20, 40, 70, 0.18);
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    box-shadow: 0 8px 22px var(--shadow);
   }
   #pointMenu .item { padding: 8px 14px; border-radius: 6px; cursor: pointer; font-size: 14px; }
-  #pointMenu .item:hover { background: #eef4fd; }
-  #pointMenu .item.danger { color: #c0392b; }
-  #pointMenu .item.danger:hover { background: #fdeceb; }
-  #pointMenu .item.disabled { color: #a7b0bb; cursor: default; }
+  #pointMenu .item:hover { background: var(--hover); }
+  #pointMenu .item.danger { color: var(--danger); }
+  #pointMenu .item.danger:hover { background: var(--danger-bg); }
+  #pointMenu .item.disabled { color: var(--disabled); cursor: default; }
   #pointMenu .item.disabled:hover { background: transparent; }
-  #pointMenu .sep { height: 1px; margin: 5px 3px; background: #e9eef6; }
+  #pointMenu .sep { height: 1px; margin: 5px 3px; background: var(--divider); }
 
-  .modal-backdrop { position: fixed; inset: 0; z-index: 40; background: #182a435c; display: flex; align-items: center; justify-content: center; }
+  .modal-backdrop { position: fixed; inset: 0; z-index: 40; background: var(--backdrop); display: flex; align-items: center; justify-content: center; }
   .modal-backdrop[hidden] { display: none; }
-  .modal { width: 480px; max-height: 86vh; overflow: auto; background: #fff; border: 1px solid #c8d5e5; border-radius: 10px; box-shadow: 0 18px 70px #1b345344; padding: 22px 24px; }
+  .modal { width: 480px; max-height: 86vh; overflow: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 18px 70px var(--shadow); padding: 22px 24px; }
   .modal.wide { width: 900px; }
   .modal h2 { font-size: 18px; font-weight: 600; margin: 0 0 8px; }
-  .modal p { font-size: 13px; color: #5f738c; line-height: 1.8; margin: 0; }
-  .modal label.field { display: block; font-size: 13px; color: #445c79; margin-top: 16px; }
+  .modal p { font-size: 13px; color: var(--muted); line-height: 1.8; margin: 0; }
+  .modal label.field { display: block; font-size: 13px; color: var(--secondary); margin-top: 16px; }
   .modal label.field input, .modal label.field select { display: block; width: 100%; margin-top: 6px; padding: 8px; }
-  .modal label.check { display: flex; gap: 8px; align-items: center; margin-top: 14px; font-size: 13px; color: #445c79; }
-  .modal .note { padding: 10px 12px; font-size: 13px; background: #fff9eb; border: 1px solid #eadcb6; color: #8a6d2c; border-radius: 5px; margin-top: 14px; line-height: 1.7; }
+  .modal label.check { display: flex; gap: 8px; align-items: center; margin-top: 14px; font-size: 13px; color: var(--secondary); }
+  .modal .note { padding: 10px 12px; font-size: 13px; background: var(--warning-bg); border: 1px solid var(--warning-border); color: var(--warning); border-radius: 5px; margin-top: 14px; line-height: 1.7; }
   .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
-  .form-error { color: #bb4545; min-height: 18px; font-size: 13px; margin-top: 8px; }
+  .form-error { color: var(--danger); min-height: 18px; font-size: 13px; margin-top: 8px; }
   .manager-head { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-bottom: 14px; }
-  .manager-tools { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; font-size: 13px; color: #6b7684; }
+  .manager-tools { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; font-size: 13px; color: var(--muted); }
   .manager-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  .manager-table th { padding: 8px; text-align: left; background: #eef3f9; color: #70869e; font-weight: 500; white-space: nowrap; }
-  .manager-table td { padding: 8px; border-bottom: 1px solid #e0e7f0; vertical-align: middle; }
+  .manager-table th { padding: 8px; text-align: left; background: var(--group); color: var(--muted); font-weight: 500; white-space: nowrap; }
+  .manager-table td { padding: 8px; border-bottom: 1px solid var(--divider); vertical-align: middle; }
   .manager-table td.name { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .manager-table .actions { display: flex; gap: 5px; }
-  .toast { position: fixed; left: 50%; bottom: 60px; transform: translateX(-50%); background: #fff; border: 1px solid #b6cce5; color: #285b94; border-radius: 7px; padding: 9px 16px; z-index: 60; box-shadow: 0 6px 22px #24436a25; max-width: 680px; font-size: 13px; }
-  .toast.error { color: #b83838; border-color: #e3b8b8; }
+  .toast { position: fixed; left: 50%; bottom: 60px; transform: translateX(-50%); background: var(--surface); border: 1px solid var(--info-border); color: var(--info); border-radius: 7px; padding: 9px 16px; z-index: 60; box-shadow: 0 6px 22px var(--shadow); max-width: 680px; font-size: 13px; }
+  .toast.error { color: var(--danger); border-color: var(--danger-border); }
   .toast[hidden] { display: none; }
 </style>
 </head>
@@ -192,38 +241,59 @@
 <div id="modalBackdrop" class="modal-backdrop" hidden><div class="modal" id="modal" role="dialog" aria-modal="true"></div></div>
 <div id="toast" class="toast" role="status" hidden></div>
 <script>
-// 每类点一个固定色相，浅底上取深一档保证对比度。
-// 电子=橙、机械=紫、普通箱=绿，是用户指定的语义色，不要随意换。
-// 其余四类按色相环尽量拉开：途径点深蓝、门青蓝、电梯玫红、房卡门黄绿，
-// 任意两类的色相至少差 41 度，肉眼可辨。
-// 普通箱子、电子保险箱、机械保险箱的具体容器类别沿用所属类型的颜色。
-const ELECTRONIC_COLOR = '#d97400';
-const BOX_COLOR = '#1f8a4c';
-const MECHANICAL_COLOR = '#8b3fc4';
+// 节点、列表和键位提示共用 CSS 色表。具体容器沿用所属类型的颜色。
 const KIND_COLORS = {
-  beacon: '#2233b4',
-  electronic_safe: ELECTRONIC_COLOR,
-  electronic_safe_optional: ELECTRONIC_COLOR,
-  mechanical_safe: MECHANICAL_COLOR,
-  mechanical_safe_optional: MECHANICAL_COLOR,
-  data_chassis: MECHANICAL_COLOR,
-  box: BOX_COLOR,
-  cardboard_box: BOX_COLOR,
-  crate: BOX_COLOR,
-  trash_can: BOX_COLOR,
-  medical_station: BOX_COLOR,
-  suitcase: BOX_COLOR,
-  handbag: BOX_COLOR,
-  cabinet: BOX_COLOR,
-  briefcase: BOX_COLOR,
-  weapon_box: BOX_COLOR,
-  toolbox: BOX_COLOR,
-  file_cabinet: BOX_COLOR,
-  locker: BOX_COLOR,
-  door: '#238495',
-  elevator: '#bc2f5e',
-  keycard_door: '#518a10'
+  beacon: 'beacon',
+  electronic_safe: 'electronic',
+  electronic_safe_optional: 'electronic',
+  mechanical_safe: 'mechanical',
+  mechanical_safe_optional: 'mechanical',
+  data_chassis: 'mechanical',
+  box: 'box',
+  cardboard_box: 'box',
+  crate: 'box',
+  trash_can: 'box',
+  medical_station: 'box',
+  suitcase: 'box',
+  handbag: 'box',
+  cabinet: 'box',
+  briefcase: 'box',
+  weapon_box: 'box',
+  toolbox: 'box',
+  file_cabinet: 'box',
+  locker: 'box',
+  door: 'door',
+  elevator: 'elevator',
+  keycard_door: 'keycard'
 };
+
+function kindColor(kind) {
+  return KIND_COLORS[kind] || 'unknown';
+}
+
+// Canvas 不能直接解析 var()，只在首屏和切换主题时读取颜色。
+function readCanvasColors() {
+  const css = getComputedStyle(document.documentElement);
+  const names = [
+    'page', 'surface', 'canvas', 'path', 'marker', 'number', 'spawn', 'spawn-border', 'radius',
+    'room-bg', 'room-marker', 'warning', 'warning-bg', 'warning-border', 'secondary', 'border',
+    'unknown', ...new Set(Object.values(KIND_COLORS))
+  ];
+  return Object.fromEntries(names.map(name => [name, css.getPropertyValue('--' + name).trim()]));
+}
+
+let colors = readCanvasColors();
+
+function applyTheme(theme) {
+  const root = document.documentElement;
+  if ((theme !== 'light' && theme !== 'dark') || root.dataset.theme === theme) return;
+  root.dataset.theme = theme;
+  colors = readCanvasColors();
+  // 保留视野、表单焦点和编辑状态，仅替换底图缓存并重绘。
+  if (mapsReady) buildMapComposites();
+  draw();
+}
+
 const KIND_LABELS = {
   beacon: '途径点',
   electronic_safe: '电子保险箱',
@@ -314,7 +384,7 @@ const state = {
   // 只看当前层开关。当前层是选中点所在的层；取消选中后沿用上一次的层。
   followLayer: false,
   currentLayer: null,
-  // 每个分层单独反相后的画布，只看一层时用它盖在当前楼层的底图上。
+  // 只看一层时，把保留透明区域的分层画布盖在当前楼层的底图上。
   layerCanvases: {},
   // 当前楼层。分层没写楼层的地图只有一个楼层，名字为空串。
   activeFloor: '',
@@ -370,14 +440,14 @@ const CMD_ENDPOINTS = {
   copy_text: '/api/clipboard'
 };
 const DEFAULT_KEY_HINTS = [
-  { key: '1', kind: 'beacon', label: '途径点', color: KIND_COLORS.beacon },
-  { key: '2', kind: 'electronic_safe', label: '电子保险箱', color: KIND_COLORS.electronic_safe },
-  { key: '3', kind: 'mechanical_safe', label: '机械保险箱', color: KIND_COLORS.mechanical_safe },
-  { key: '4', kind: 'box', label: '普通箱子', color: KIND_COLORS.box },
-  { key: '5', kind: 'door', label: '门', color: KIND_COLORS.door },
-  { key: '6', kind: 'elevator', label: '电梯', color: KIND_COLORS.elevator },
-  { key: '7', kind: 'keycard_door', label: '房卡门', color: KIND_COLORS.keycard_door },
-  { key: '退格', kind: '', label: '删上一个点', color: '' }
+  { key: '1', kind: 'beacon', label: '途径点' },
+  { key: '2', kind: 'electronic_safe', label: '电子保险箱' },
+  { key: '3', kind: 'mechanical_safe', label: '机械保险箱' },
+  { key: '4', kind: 'box', label: '普通箱子' },
+  { key: '5', kind: 'door', label: '门' },
+  { key: '6', kind: 'elevator', label: '电梯' },
+  { key: '7', kind: 'keycard_door', label: '房卡门' },
+  { key: '退格', kind: '', label: '删上一个点' }
 ];
 
 let eventSource = null;
@@ -401,7 +471,7 @@ function renderKeyHints(hints) {
   box.innerHTML = items.map(item => (
     '<span class="key-hint-item">'
     + '<span class="key-cap">' + escapeHtml(item.key) + '</span>'
-    + (item.color ? '<span class="kind-dot" style="background:' + escapeHtml(item.color) + '"></span>' : '')
+    + (item.kind ? '<span class="kind-dot" style="background:var(--' + kindColor(item.kind) + ')"></span>' : '')
     + '<span class="key-name">' + escapeHtml(item.label) + '</span>'
     + '</span>'
   )).join('');
@@ -802,8 +872,7 @@ function floorOf(layerName) {
 
 // 把同一张地图、同一楼层的分块按 origin 贴到一块离屏画布上，每个楼层一张，
 // 不同楼层平面上重叠，不能叠在一起画。所有楼层的画布同尺寸、同原点，坐标换算不分楼层。
-// 底图是高通纹理（深灰线 + 透明底），直接叠起来会黑成一片，
-// 这里把有像素的部分反相成浅底深线，透明区留成浅灰底。
+// 每次都从 state.images 的原图生成两套缓存，避免反复处理已反相的像素。
 function buildMapComposites() {
   const groups = {};
   state.layers.forEach(l => {
@@ -811,6 +880,7 @@ function buildMapComposites() {
     groups[l.map_id].push(l);
   });
   state.maps = {};
+  state.layerCanvases = {};
   Object.keys(groups).forEach(mid => {
     const items = groups[mid];
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -844,7 +914,7 @@ function buildMapComposites() {
       b.x1 = Math.max(b.x1, l.origin[0] + img.width);
       b.y1 = Math.max(b.y1, l.origin[1] + img.height);
     });
-    Object.values(floors).forEach(c => invertToLight(c.getContext('2d'), c.width, c.height, false));
+    Object.values(floors).forEach(c => styleMap(c, false));
     // floorNames 按清单里首次出现的顺序排。
     state.maps[mid] = { mapId: mid, x0, y0, x1, y1, floors, floorBounds, floorNames: Object.keys(floors), layers: items };
     items.forEach(l => {
@@ -857,7 +927,7 @@ function buildMapComposites() {
       lcc.imageSmoothingEnabled = false;
       lcc.drawImage(img, 0, 0);
       // 透明区保持透明：盖在压淡的楼层底图上时，这一层没有底图的地方仍能看到同楼层别的分层。
-      invertToLight(lcc, lc.width, lc.height, true);
+      styleMap(lc, true);
       state.layerCanvases[layerKey(l)] = lc;
     });
   });
@@ -1001,23 +1071,24 @@ function layersOfMap(mid) {
   return state.layers.filter(l => l.map_id === mid && state.images[layerKey(l)]);
 }
 
-// 反相成浅底深线：不透明像素按亮度反相；透明像素填浅灰，keepTransparent 时保持透明。
-function invertToLight(cc, width, height, keepTransparent) {
+// 原图是深底浅线，只有亮色需要反相。楼层合图补底色，分块保留透明区。
+function styleMap(canvas, keepTransparent) {
+  const { width, height } = canvas;
   if (!width || !height) return;
-  const data = cc.getImageData(0, 0, width, height);
-  const px = data.data;
-  for (let i = 0; i < px.length; i += 4) {
-    if (px[i + 3] === 0) {
-      if (!keepTransparent) { px[i] = 238; px[i + 1] = 241; px[i + 2] = 246; px[i + 3] = 255; }
-      continue;
+  const cc = canvas.getContext('2d');
+  if (document.documentElement.dataset.theme === 'light') {
+    const data = cc.getImageData(0, 0, width, height);
+    const px = data.data;
+    for (let i = 0; i < px.length; i += 4) {
+      if (px[i + 3]) px[i] = px[i + 1] = px[i + 2] = 255 - px[i];
     }
-    const v = px[i];
-    px[i] = 255 - v;
-    px[i + 1] = 255 - v;
-    px[i + 2] = 255 - v;
-    px[i + 3] = 255;
+    cc.putImageData(data, 0, 0);
   }
-  cc.putImageData(data, 0, 0);
+  if (!keepTransparent) {
+    cc.globalCompositeOperation = 'destination-over';
+    cc.fillStyle = colors.page;
+    cc.fillRect(0, 0, width, height);
+  }
 }
 
 let mapsReady = false;
@@ -1661,7 +1732,7 @@ function renderDetail() {
     row.appendChild(order);
     const dot = document.createElement('span');
     dot.className = 'dot';
-    dot.style.background = KIND_COLORS[d.kind] || '#888';
+    dot.style.background = 'var(--' + kindColor(d.kind) + ')';
     row.appendChild(dot);
     // 首点必须是出生点附近的途径点，类型不可改。
     if (editable && index > 0) {
@@ -2030,6 +2101,18 @@ function showPointMenu(index, clientX, clientY) {
   pointMenu.style.top = Math.min(clientY, window.innerHeight - 90) + 'px';
 }
 
+// 序号加描边，避免与墙线或路径重合时看不清。
+function drawPointNumber(order, x, y) {
+  ctx.save();
+  ctx.font = '13px "Microsoft YaHei UI", sans-serif';
+  ctx.strokeStyle = colors.page;
+  ctx.lineWidth = 3;
+  ctx.strokeText(String(order), x, y);
+  ctx.fillStyle = colors.number;
+  ctx.fillText(String(order), x, y);
+  ctx.restore();
+}
+
 function drawSpawns() {
   const rect = wrap.getBoundingClientRect();
   spawnsOnMap(state.activeMap).filter(s => onShownFloor(s.layer)).forEach(s => {
@@ -2041,7 +2124,7 @@ function drawSpawns() {
     if (active) {
       ctx.beginPath();
       ctx.arc(x, y, s.radius * state.scale, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(159, 123, 36, 0.45)';
+      ctx.strokeStyle = colors.radius;
       ctx.setLineDash([5, 4]);
       ctx.lineWidth = 1.2;
       ctx.stroke();
@@ -2050,8 +2133,8 @@ function drawSpawns() {
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(Math.PI / 4);
-    ctx.fillStyle = s.isRoom ? (active ? '#9bd83f' : '#eef8dc') : (active ? '#d6b356' : '#fff');
-    ctx.strokeStyle = s.isRoom ? '#518a10' : (active ? '#9f7b24' : '#9c8650');
+    ctx.fillStyle = s.isRoom ? (active ? colors['room-marker'] : colors['room-bg']) : (active ? colors.spawn : colors.surface);
+    ctx.strokeStyle = s.isRoom ? colors.keycard : colors['spawn-border'];
     ctx.lineWidth = active ? 2 : 1.5;
     ctx.fillRect(-7, -7, 14, 14);
     ctx.strokeRect(-7, -7, 14, 14);
@@ -2061,14 +2144,14 @@ function drawSpawns() {
     const w = ctx.measureText(s.name).width + 16;
     const lx = Math.min(rect.width - w - 6, Math.max(6, x - w / 2));
     const ly = y + 14;
-    ctx.fillStyle = active ? '#fff4d4' : 'rgba(255, 255, 255, 0.93)';
-    ctx.strokeStyle = active ? '#cfb36b' : '#bfd0e4';
+    ctx.fillStyle = active ? colors['warning-bg'] : colors.surface;
+    ctx.strokeStyle = active ? colors['warning-border'] : colors.border;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.rect(lx, ly, w, 22);
     ctx.fill();
     ctx.stroke();
-    ctx.fillStyle = active ? '#8e6a20' : '#4e6887';
+    ctx.fillStyle = active ? colors.warning : colors.secondary;
     ctx.fillText(s.name, lx + 8, ly + 15);
     ctx.restore();
   });
@@ -2077,7 +2160,7 @@ function drawSpawns() {
 function draw() {
   const rect = wrap.getBoundingClientRect();
   ctx.clearRect(0, 0, rect.width, rect.height);
-  ctx.fillStyle = '#e6eaf2';
+  ctx.fillStyle = colors.canvas;
   ctx.fillRect(0, 0, rect.width, rect.height);
 
   const m = state.maps[state.activeMap];
@@ -2119,7 +2202,7 @@ function draw() {
       ctx.save();
       if (a.p.layer !== b.p.layer) ctx.setLineDash([6, 5]);
       ctx.globalAlpha = onFocusedLayer(a.p.layer) || onFocusedLayer(b.p.layer) ? 1 : 0.25;
-      ctx.strokeStyle = 'rgba(40, 90, 160, 0.7)';
+      ctx.strokeStyle = colors.path;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.moveTo(sa[0], sa[1]);
@@ -2137,17 +2220,15 @@ function draw() {
       if (it.order - 1 === state.selectedPoint) {
         ctx.beginPath();
         ctx.arc(s[0], s[1], 12, 0, Math.PI * 2);
-        ctx.strokeStyle = '#e23b3b';
+        ctx.strokeStyle = colors.marker;
         ctx.lineWidth = 2.5;
         ctx.stroke();
       }
       ctx.beginPath();
       ctx.arc(s[0], s[1], 7, 0, Math.PI * 2);
-      ctx.fillStyle = KIND_COLORS[it.p.kind] || '#888';
+      ctx.fillStyle = colors[kindColor(it.p.kind)];
       ctx.fill();
-      ctx.fillStyle = '#123';
-      ctx.font = '13px "Microsoft YaHei UI", sans-serif';
-      ctx.fillText(String(it.order), s[0] + 10, s[1] - 8);
+      drawPointNumber(it.order, s[0] + 10, s[1] - 8);
       ctx.globalAlpha = 1;
     });
   }
@@ -2164,13 +2245,13 @@ function draw() {
         ctx.beginPath();
         ctx.moveTo(sa[0], sa[1]);
         ctx.lineTo(mp[0], mp[1]);
-        ctx.strokeStyle = 'rgba(226, 59, 59, 0.9)';
+        ctx.strokeStyle = colors.marker;
         ctx.lineWidth = 2;
         ctx.stroke();
         ctx.restore();
         ctx.beginPath();
         ctx.arc(mp[0], mp[1], 4, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(226, 59, 59, 0.85)';
+        ctx.fillStyle = colors.marker;
         ctx.fill();
       }
     }
@@ -2189,19 +2270,17 @@ function draw() {
           ctx.beginPath();
           ctx.moveTo(ps[0], ps[1]);
           ctx.lineTo(s[0], s[1]);
-          ctx.strokeStyle = 'rgba(40, 90, 160, 0.85)';
+          ctx.strokeStyle = colors.path;
           ctx.lineWidth = 1.5;
           ctx.stroke();
         }
       }
       ctx.beginPath();
       ctx.arc(s[0], s[1], 7, 0, Math.PI * 2);
-      ctx.strokeStyle = KIND_COLORS[p.kind] || '#888';
+      ctx.strokeStyle = colors[kindColor(p.kind)];
       ctx.lineWidth = 2.5;
       ctx.stroke();
-      ctx.fillStyle = '#123';
-      ctx.font = '13px "Microsoft YaHei UI", sans-serif';
-      ctx.fillText(String(i + 1), s[0] + 10, s[1] - 8);
+      drawPointNumber(i + 1, s[0] + 10, s[1] - 8);
     });
     // 最后一个点到角色当前位置的引导线，跟着角色移动。
     if (state.livePoints.length && state.livePosition) {
@@ -2215,7 +2294,7 @@ function draw() {
           ctx.beginPath();
           ctx.moveTo(ls[0], ls[1]);
           ctx.lineTo(ps[0], ps[1]);
-          ctx.strokeStyle = 'rgba(226, 59, 59, 0.8)';
+          ctx.strokeStyle = colors.marker;
           ctx.lineWidth = 1.5;
           ctx.stroke();
           ctx.restore();
@@ -2226,7 +2305,7 @@ function draw() {
       const s = toScreen(state.livePosition[0], state.livePosition[1]);
       ctx.beginPath();
       ctx.arc(s[0], s[1], 5, 0, Math.PI * 2);
-      ctx.strokeStyle = '#e23b3b';
+      ctx.strokeStyle = colors.marker;
       ctx.lineWidth = 2;
       ctx.stroke();
     }
@@ -2237,7 +2316,7 @@ function draw() {
     const s = globalToScreen(state.located.x, state.located.y);
     if (s) {
       ctx.save();
-      ctx.strokeStyle = '#e23b3b';
+      ctx.strokeStyle = colors.marker;
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.arc(s[0], s[1], 9, 0, Math.PI * 2);
@@ -2629,6 +2708,7 @@ window.bagelEditor = {
 
 function applyFullState(snapshot) {
   if (!snapshot) return;
+  applyTheme(snapshot.theme);
   if (snapshot.key_hints) renderKeyHints(snapshot.key_hints);
   setTopStatus(snapshot.status || '就绪', !!snapshot.status_error);
   state.recording = !!snapshot.recording;
@@ -2688,6 +2768,9 @@ function connectEvents() {
   eventSource = new EventSource(url);
   eventSource.addEventListener('state', (ev) => {
     applyFullState(JSON.parse(ev.data));
+  });
+  eventSource.addEventListener('theme', (ev) => {
+    applyTheme(JSON.parse(ev.data).theme);
   });
   eventSource.addEventListener('data', (ev) => {
     window.bagelEditor.setData(JSON.parse(ev.data));
