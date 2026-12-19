@@ -13,6 +13,7 @@ from .defs import (
     CLEAN_MODE_CUSTOM,
     CLEAN_QUALITIES,
     CLEAN_TYPES,
+    CRAFT_DISK_TRIGGER_COUNT,
     DEFAULT_SELL_MODE,
     KEYCARD_KEEP_TYPES,
     KEYCARD_TOPUP,
@@ -145,6 +146,12 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
                 '开房卡保护',
                 '开房卡或拉力开房卡模式不卖门禁卡；两种模式下自定义范围为空时均无法启动。',
             ),
+            (
+                '自动合成高速迷宫存盘',
+                f'默认关闭，与自动出售独立。开启后，每次运行累计入仓满 {CRAFT_DISK_TRIGGER_COUNT} 张数据存盘时，'
+                '在返回入口后前往解算中心一键合成，会合并仓库存盘并消耗齿轮硬币；'
+                '同局同时需要自动买房卡时，先买房卡再合成。',
+            ),
         ),
     ),
     (
@@ -185,6 +192,46 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
 
 WARN_FROM_S: tuple[str, ...] = ('蓝图', SELL_DISK, '门禁卡')
 """这些物品从 S 级起提醒，其余物品只提醒 Z 级。"""
+
+CRAFT_DISK_SELL_INLINE_NOTICE: str = '出售范围已勾选 S 级数据存盘，卖掉的存盘不会计入合成计数。'
+CRAFT_DISK_KEYCARD_INLINE_NOTICE: str = '已同时开启自动买房卡：同局优先买房卡再合成，请预留足够齿轮硬币。'
+CRAFT_DISK_SELL_CHECK_NOTICE: str = '提醒：出售范围已勾选 S 级数据存盘，卖掉的存盘不会计入自动合成计数。'
+CRAFT_DISK_KEYCARD_CHECK_NOTICE: str = '提醒：已同时开启自动买房卡与自动合成存盘，同局优先买房卡再合成，请预留足够齿轮硬币。'
+
+
+def craft_disk_sell_conflict(config: BagelConfig) -> bool:
+    """开启自动合成时，当前自动出售配置是否会卖掉 S 级数据存盘。"""
+    if getattr(config, 'auto_craft_disk', False) is not True:
+        return False
+    if getattr(config, 'auto_clean_warehouse', False) is not True:
+        return False
+    if getattr(config, 'clean_mode', None) != CLEAN_MODE_CUSTOM:
+        return False
+    sell_mode = getattr(config, 'sell_mode', DEFAULT_SELL_MODE)
+    try:
+        items = sell_items_from_steps(config.clean_steps) if sell_mode == SELL_MODE_WAREHOUSE else config.active_sell_items
+    except ValueError:
+        return False
+    return isinstance(items, dict) and 'S' in items.get(SELL_DISK, ())
+
+
+def craft_disk_keycard_conflict(config: BagelConfig) -> bool:
+    """开启自动合成时，当前是否同时启用了自动购买房卡。"""
+    return (
+        getattr(config, 'auto_craft_disk', False) is True
+        and getattr(config, 'uses_keycard', False) is True
+        and getattr(config, 'auto_buy_keycard', False) is True
+    )
+
+
+def craft_disk_warnings(config: BagelConfig) -> list[str]:
+    """启动检查和启动日志共用的自动合成冲突提醒。"""
+    warnings: list[str] = []
+    if craft_disk_sell_conflict(config):
+        warnings.append(CRAFT_DISK_SELL_CHECK_NOTICE)
+    if craft_disk_keycard_conflict(config):
+        warnings.append(CRAFT_DISK_KEYCARD_CHECK_NOTICE)
+    return warnings
 
 
 def sale_warnings(
@@ -320,6 +367,10 @@ def log_start(
                 log.warning(warning)
     else:
         log.info('自动出售：关闭，只入仓。')
+    if getattr(config, 'auto_craft_disk', False) is True:
+        log.info('自动合成高速迷宫存盘：开启，每入仓满 %s 张数据存盘一键合成。', CRAFT_DISK_TRIGGER_COUNT)
+        for warning in craft_disk_warnings(config):
+            log.warning(warning)
     log.info('首次入场会清空携带物：背包和安全箱里的物品转存到仓库，再卸下装备。')
     if is_rally:
         log.info('抽到设为跳过的地图或未开启对应路线的出生点时，退出重开，不计成功也不计失败。')

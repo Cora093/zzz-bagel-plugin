@@ -640,6 +640,7 @@ def test_reset_buttons_restore_defaults(open_settings) -> None:
     config.max_consecutive_failures = 10
     config.sell_mode = 'warehouse'
     config.sell_interval = 3
+    config.auto_craft_disk = True
     config.low_priority_mode = 'custom'
     config.low_priority_items = {'材料': ('C', 'B')}
     app, page = open_settings(config)
@@ -650,7 +651,7 @@ def test_reset_buttons_restore_defaults(open_settings) -> None:
     app.processEvents()
     app.processEvents()
     assert config.max_consecutive_failures == STRATEGY_DEFAULTS['max_consecutive_failures']
-    assert config.sell_interval == 3 and config.low_priority_mode == 'custom'
+    assert config.sell_interval == 3 and config.auto_craft_disk is True and config.low_priority_mode == 'custom'
     assert page.failure_count.value() == STRATEGY_DEFAULTS['max_consecutive_failures']
     stop_button = next(button for button, keys in page._reset_buttons if keys == ('max_consecutive_failures',))
     assert stop_button.isHidden()
@@ -831,4 +832,111 @@ def test_warehouse_step_hint_respects_saved_boundaries_and_keycard_protection(op
     assert config.clean_filter_groups() == ()
     assert '没有可执行' in page.warehouse_sale_steps_hint.text()
     assert not page._sale_error
+    page.close()
+
+
+@pytest.mark.usefixtures('controls_only')
+def test_auto_craft_disk_config_upgrade_and_ui(open_settings) -> None:
+    """自动合成高速迷宫存盘开关默认值、老配置升级兼容、独立可见性、摘要联动与冲突提醒。"""
+    from bagel import usage
+    from bagel.config import STRATEGY_DEFAULTS, BagelCleanStep, BagelConfig
+    from bagel.gui.setting_interface import BodyLabel
+
+    # 1. 缺项与含旧字段 craft_disk_interval 的旧配置均默认保持关闭
+    legacy = BagelConfig(0, 'test_legacy_craft')
+    legacy.update('craft_disk_interval', 2)
+    assert legacy.auto_craft_disk is False == STRATEGY_DEFAULTS['auto_craft_disk']
+    legacy.validate()
+
+    for bad in (1, 0, 'true'):
+        with pytest.raises(ValueError, match='auto_craft_disk'):
+            legacy.auto_craft_disk = bad  # type: ignore[assignment]
+        legacy.update('auto_craft_disk', bad)
+        with pytest.raises(ValueError, match='auto_craft_disk'):
+            legacy.validate()
+    legacy.auto_craft_disk = False
+    legacy.validate()
+
+    # 2. UI 独立可见性、胶囊/摘要/恢复默认联动
+    config = BagelConfig(0, 'test_craft_ui')
+    app, page = open_settings(config)
+
+    def check_texts() -> list[str]:
+        return [row.findChild(BodyLabel).text() for row in page.start_check._rows]
+
+    assert not page.craft_disk_card.isHidden()
+    assert not page.auto_craft_disk.isChecked()
+    assert page.craft_disk_sell_notice.isHidden()
+    assert page.craft_disk_keycard_notice.isHidden()
+    assert '满 3 盘自动合成' not in page.sale_card.contentLabel.text()
+    assert '默认设置' in page.page_pill.text()
+
+    page.auto_craft_disk.setChecked(True)
+    app.processEvents()
+    assert config.auto_craft_disk is True
+    assert page.sale_card.contentLabel.text() == '仅卖本局 · 默认范围 · 满 3 盘自动合成'
+    assert '已修改 1' in page.sale_section.pill.text()
+    assert '已修改 1' in page.advanced_page_pill.text()
+    assert '已修改 1 项' in page.page_pill.text()
+    assert page.craft_disk_sell_notice.isHidden()
+    assert page.craft_disk_keycard_notice.isHidden()
+
+    # 关闭自动出售后，自动合成卡片仍保持可见且摘要正确追加
+    page.auto_clean_switch.setChecked(False)
+    app.processEvents()
+    assert not page.sale_disabled_card.isHidden()
+    assert not page.craft_disk_card.isHidden()
+    assert page.sale_card.contentLabel.text() == '只入仓，不出售 · 满 3 盘自动合成'
+
+    # 3. 冲突 1：safe 模式自定义勾选 S 级数据存盘
+    page.auto_clean_switch.setChecked(True)
+    page.clean_mode.setCurrentItem('custom')
+    page.sale_ladders['数据存盘'].quality_clicked.emit('S')
+    app.processEvents()
+    assert not page.craft_disk_sell_notice.isHidden()
+    assert usage.CRAFT_DISK_SELL_CHECK_NOTICE in check_texts()
+
+    # 关掉自动出售时不再报出售冲突
+    page.auto_clean_switch.setChecked(False)
+    app.processEvents()
+    assert page.craft_disk_sell_notice.isHidden()
+    assert usage.CRAFT_DISK_SELL_CHECK_NOTICE not in check_texts()
+    page.auto_clean_switch.setChecked(True)
+    app.processEvents()
+
+    # warehouse 模式自定义勾选「其他」的 S 品质同样报冲突
+    config.sell_mode = 'warehouse'
+    config.clean_steps = [BagelCleanStep(('其他',), ('S',))]
+    page.init_config()
+    app.processEvents()
+    app.processEvents()
+    assert not page.craft_disk_sell_notice.isHidden()
+    assert usage.CRAFT_DISK_SELL_CHECK_NOTICE in check_texts()
+
+    # 4. 冲突 2：开房卡模式同时开启自动买房卡
+    config.sell_mode = 'safe'
+    config.clean_mode = 'default'
+    config.mode = 'keycard'
+    config.auto_buy_keycard = True
+    page.init_config()
+    app.processEvents()
+    app.processEvents()
+    assert page.craft_disk_sell_notice.isHidden()
+    assert not page.craft_disk_keycard_notice.isHidden()
+    assert usage.CRAFT_DISK_KEYCARD_CHECK_NOTICE in check_texts()
+
+    # 切回跑刀模式时不会误报房卡冲突
+    config.mode = 'run'
+    page.init_config()
+    app.processEvents()
+    app.processEvents()
+    assert page.craft_disk_keycard_notice.isHidden()
+    assert usage.CRAFT_DISK_KEYCARD_CHECK_NOTICE not in check_texts()
+
+    # 5. 恢复默认将 auto_craft_disk 置回 False
+    page._reset_keys(('auto_craft_disk',))
+    app.processEvents()
+    app.processEvents()
+    assert config.auto_craft_disk is False and not page.auto_craft_disk.isChecked()
+    assert '满 3 盘自动合成' not in page.sale_card.contentLabel.text()
     page.close()

@@ -13,6 +13,7 @@ from zzz_od.application.zzz_application import ZApplication
 
 from . import const, notify, screenshot, stats, time_limit, usage
 from .defs import (
+    CRAFT_DISK_TRIGGER_COUNT,
     KEYCARD_TOPUP,
     MAP_RALLY,
     MAPS,
@@ -20,6 +21,7 @@ from .defs import (
 )
 from .operation.buy_keycard import BagelBuyKeycard, plan_keycard_orders
 from .operation.check_keycard import BagelCheckKeycard, KeycardStock
+from .operation.craft_disk import BagelCraftDisk
 from .operation.enter import BagelEnter
 from .operation.exit import BagelExit
 from .operation.go_back import BagelReturn
@@ -113,6 +115,9 @@ class BagelApp(ZApplication):
         self.defeat_rounds: int = 0
         self.rounds_since_sell: int = 0
         """批量出售模式：距上次批量出售后累计有物品入仓的局数。"""
+        self.disks_since_craft: int = 0
+        """本次运行会话内存计数：累计实际入仓的 S 级数据存盘张数（不跨会话持久化）。"""
+        self._craft_pending: bool = False
         self.consecutive_failures: int = 0
         """连续失败局数，不分路线和出生点；任一局成功后清零。"""
         self.failure_retry_pending: bool = False
@@ -409,6 +414,8 @@ class BagelApp(ZApplication):
         self.attempts = 0
         self.success_rounds = 0
         self.rounds_since_sell = 0
+        self.disks_since_craft = 0
+        self._craft_pending = False
         self.defeat_rounds = 0
         self.consecutive_failures = 0
         self.failure_retry_pending = False
@@ -1005,7 +1012,12 @@ class BagelApp(ZApplication):
         if not result.success:
             log.error('贝果自动购买门禁卡失败：%s (%s)', result.status, result.data)
             return self.round_fail(f'自动购买门禁卡失败：{result.status}')
-        log.info('贝果自动购买门禁卡成功，继续入场')
+        log.info('贝果自动购买门禁卡成功')
+        if self._time_limit_reason() is None and not self.ctx.run_context.is_context_stop:
+            craft_failure = self._run_pending_craft(failed_round=self.failure_retry_pending)
+            if craft_failure is not None:
+                return craft_failure
+        log.info('贝果自动购买门禁卡流程完成，继续入场')
         return self.round_success('购买房卡成功')
 
     @node_from(from_name='零携带入场')
@@ -1061,6 +1073,10 @@ class BagelApp(ZApplication):
         if reason is not None:
             log.info('贝果结束条件满足：%s，不再入场。', reason)
             return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
+        if not self.ctx.run_context.is_context_stop:
+            craft_failure = self._run_pending_craft(failed_round=self.failure_retry_pending)
+            if craft_failure is not None:
+                return craft_failure
         return self.round_by_op_result(result)
 
     @node_from(from_name='识别出生点', status=STATUS_A)
@@ -1198,6 +1214,12 @@ class BagelApp(ZApplication):
             if reason is not None:
                 log.info('贝果结束条件满足：%s，不再买卡、不再入场。', reason)
                 return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
+            if decision != self.STATUS_BUY_CARDS and not self.ctx.run_context.is_context_stop:
+                craft_failure = self._run_pending_craft(
+                    prefix=f'{self.STATUS_KEYCARD_MISSING}（{detail}），已退出并把安全箱入仓',
+                )
+                if craft_failure is not None:
+                    return craft_failure
         return self.round_success(decision)
 
     @node_from(from_name='执行局内流程', status=BagelRouteWalker.STATUS_DONE)
@@ -1260,6 +1282,8 @@ class BagelApp(ZApplication):
     def _settle_warehouse(self, finishing: bool = False) -> OperationResult:
         """默认仅卖本局安全箱物品和撤离奖励，批量出售模式按间隔清理仓库。"""
         sell_mode = self.config.sell_mode
+        count_disks = self._auto_craft_disk()
+        extra_kwargs: dict[str, object] = {'count_carried_disks': True} if count_disks else {}
         if sell_mode == SELL_MODE_WAREHOUSE:
             due = self.rounds_since_sell + 1 >= self.config.sell_interval
             log.info('贝果出售计划：批量出售，自动出售 %s，出售间隔 %s/%s，本局到期 %s，结束补卖 %s',
@@ -1270,6 +1294,7 @@ class BagelApp(ZApplication):
                 sell_mode=SELL_MODE_WAREHOUSE,
                 filter_groups=self.config.clean_filter_groups() if self.config.auto_clean_warehouse else (),
                 sell_due=due or finishing,
+                **extra_kwargs,
             )
         else:
             sell_items = self.config.active_sell_items if self.config.auto_clean_warehouse else {}
@@ -1279,6 +1304,7 @@ class BagelApp(ZApplication):
                 self.ctx, self.config.auto_clean_warehouse,
                 sell_mode=sell_mode,
                 sell_items=sell_items,
+                **extra_kwargs,
             )
         result = op.execute()
         if op.pre_deposit_screenshot is not None:
@@ -1295,7 +1321,73 @@ class BagelApp(ZApplication):
             self._stats.record_sale(data.get('sale_coins'))
         elif sell_mode == SELL_MODE_WAREHOUSE and result.status == BagelSettleWarehouse.STATUS_DONE:
             self.rounds_since_sell += 1
+        carried_disks = data.get('carried_s_disks', 0)
+        if count_disks and type(carried_disks) is int and carried_disks > 0:
+            self.disks_since_craft += carried_disks
+            if self.disks_since_craft >= CRAFT_DISK_TRIGGER_COUNT:
+                self._craft_pending = True
+            log.info(
+                '贝果自动合成高速存盘：本局入仓 %s 张数据存盘，累计 %s/%s%s',
+                carried_disks,
+                self.disks_since_craft,
+                CRAFT_DISK_TRIGGER_COUNT,
+                '，返回入口后执行' if self._craft_pending else '',
+            )
         return result
+
+    def _auto_craft_disk(self) -> bool:
+        """读取是否开启自动合成高速迷宫存盘；兼容单测未配置该字段的情况。"""
+        return getattr(self.config, 'auto_craft_disk', False) is True
+
+    def _maybe_craft_disk(self) -> OperationResult | None:
+        """累计入仓数据存盘满 3 张后，从入口前往解算中心一键合成高速迷宫存盘并返回主页面。"""
+        if not self._craft_pending and self.disks_since_craft < CRAFT_DISK_TRIGGER_COUNT:
+            return None
+        if not self._auto_craft_disk():
+            self._craft_pending = False
+            self.disks_since_craft = 0
+            return None
+        if self.ctx.run_context.is_context_stop:
+            log.info('贝果自动合成高速存盘：任务已停止，跳过本次合成')
+            return None
+        log.info(
+            '贝果自动合成高速存盘：已累计入仓 %s/%s 张数据存盘，前往解算中心一键合成',
+            self.disks_since_craft, CRAFT_DISK_TRIGGER_COUNT,
+        )
+        # 无论成功、硬币不足跳过或意外失败，均立即清零，防止下一局重复切页死循环。
+        self._craft_pending = False
+        self.disks_since_craft = 0
+        try:
+            op = BagelCraftDisk(self.ctx)
+            result = op.execute()
+            if op.last_screenshot is not None:
+                self.last_screenshot = op.last_screenshot
+                self.last_screenshot_time = op.last_screenshot_time
+        except Exception as error:
+            log.error('贝果自动合成高速存盘出现意外异常，已跳过并继续任务：%s', error, exc_info=True)
+            return None
+        if not result.success:
+            log.error('贝果自动合成高速存盘失败：%s (%s)', result.status, result.data)
+        else:
+            self.last_return_status = '已返回贝果入口'
+            log.info('贝果自动合成高速存盘完成：%s', result.status)
+        return result
+
+    def _run_pending_craft(
+        self, prefix: str | None = None, *, failed_round: bool = False,
+    ) -> OperationRoundResult | None:
+        """执行待触发的自动合成；未触发或成功时返回 None，失败时返回对应的失败节点结果。"""
+        craft_result = self._maybe_craft_disk()
+        if craft_result is None or craft_result.success:
+            return None
+        if craft_result.status == '人工结束':
+            return self.round_fail('人工结束')
+        if failed_round:
+            return self._finish_failed_round(craft_result, '自动合成高速迷宫存盘')
+        reason = f'自动合成高速迷宫存盘失败：{craft_result.status}'
+        if prefix:
+            reason = f'{prefix}；{reason}'
+        return self.round_fail(reason, data=craft_result.data)
 
     @node_from(from_name='结算仓库')
     @operation_node(name='成功局返回入口', screenshot_before_round=False)
@@ -1309,7 +1401,7 @@ class BagelApp(ZApplication):
     @node_from(from_name='成功局返回入口')
     @operation_node(name='判断成功局数', screenshot_before_round=False)
     def decide_success_rounds(self) -> OperationRoundResult:
-        """只有正常走完并通过结算核验的局数计入上限；启用时间条件时不判成功局数。"""
+        """只有正常走完并通过结算核验的局数计入上限；达到停止条件时不额外切页合成。"""
         if (
             self._success_limit_enabled()
             and self.config.max_success_rounds > 0
@@ -1320,9 +1412,13 @@ class BagelApp(ZApplication):
         if not ok:
             return self.round_fail(decision)
         if decision != self.STATUS_CARDS_OUT and (reason := self._time_limit_reason()) is not None:
-            # 现有停止条件都没触发、本来要下一局或买卡时才看时间，到点就不买了。
+            # 现有停止条件都没触发、本来要下一局或买卡时才看时间，到点就不买了也不合成。
             log.info('贝果结束条件满足：%s，不再买卡、不再入场。', reason)
             return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
+        if decision == self.STATUS_CONTINUE and not self.ctx.run_context.is_context_stop:
+            craft_failure = self._run_pending_craft()
+            if craft_failure is not None:
+                return craft_failure
         return self.round_success(decision)
 
     @node_from(from_name='识别出生点', success=False, status=BagelOperation.STATUS_DEFEATED)

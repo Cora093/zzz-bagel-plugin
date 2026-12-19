@@ -120,6 +120,38 @@ def sale_occupied_indices(ctx: ZContext, screen: MatLike) -> tuple[int, ...] | N
     return None if rewards is None else safe + rewards
 
 
+def is_s_maze_disk(mark: BagelSlotMark) -> bool:
+    """判断一格物品是否为局内带出的 S 级常规「数据存盘」。"""
+    return mark.item_type == SELL_DISK and mark.quality == 'S'
+
+
+def count_kept_s_disks(
+    marks: Sequence[BagelSlotMark],
+    sold_indices: Collection[int] = (),
+) -> int:
+    """统计未被出售（将实际入仓）的 S 级数据存盘格数。"""
+    sold = set(sold_indices)
+    return sum(1 for mark in marks if mark.index not in sold and is_s_maze_disk(mark))
+
+
+def scan_sale_slots(
+    ctx: ZContext,
+    screen: MatLike,
+) -> tuple[tuple[int, ...], tuple[BagelSlotMark, ...]] | None:
+    """只读扫描结算仓库两栏已占用槽位的品质与类型，不执行任何出售点击；状态不明返回 None。"""
+    occupied = sale_occupied_indices(ctx, screen)
+    if occupied is None:
+        return None
+    marks: list[BagelSlotMark] = []
+    for index in occupied:
+        center = SALE_CENTERS[index]
+        # 出售设置的「数据存盘」对应迷宫存盘角标。此处按结算品质筛选，不改变局内拾取优先级。
+        badge = identify_badge(screen, center)
+        item_type = SELL_DISK if badge == ITEM_TYPE_MAZE_DISK else badge
+        marks.append(BagelSlotMark(index, center, identify_quality(screen, center), item_type))
+    return occupied, tuple(marks)
+
+
 def plan_safe_sale(
     ctx: ZContext,
     screen: MatLike,
@@ -132,20 +164,16 @@ def plan_safe_sale(
         screen: 结算仓库整屏截图，RGB 1080p。
         sell_items: 允许出售的 ``{物品类型: 品质集合}``。
     """
-    occupied = sale_occupied_indices(ctx, screen)
-    if occupied is None:
+    scanned = scan_sale_slots(ctx, screen)
+    if scanned is None:
         return None
-    planned: list[PlannedSaleSlot] = []
-    for index in occupied:
-        center = SALE_CENTERS[index]
-        # 出售设置的「数据存盘」对应迷宫存盘角标。此处按结算品质筛选，不改变局内拾取优先级。
-        badge = identify_badge(screen, center)
-        item_type = SELL_DISK if badge == ITEM_TYPE_MAZE_DISK else badge
-        mark = BagelSlotMark(index, center, identify_quality(screen, center), item_type)
-        if not is_sellable(mark, sell_items):
-            continue
-        planned.append(PlannedSaleSlot(index, center, mark.quality, mark.item_type))
-    return occupied, tuple(planned)
+    occupied, marks = scanned
+    planned = tuple(
+        PlannedSaleSlot(mark.index, mark.center, mark.quality, mark.item_type)
+        for mark in marks
+        if is_sellable(mark, sell_items)
+    )
+    return occupied, planned
 
 
 def safe_slot_select_patch(screen: MatLike, center: Point) -> MatLike | None:

@@ -15,7 +15,14 @@ from ..defs import (
     SELL_MODES,
 )
 from ..vision import screen
-from ..vision.sale_preview import plan_safe_sale, reward_occupied_indices
+from ..vision.sale_preview import (
+    PlannedSaleSlot,
+    count_kept_s_disks,
+    is_sellable,
+    plan_safe_sale,
+    reward_occupied_indices,
+    scan_sale_slots,
+)
 from ..vision.slots import safe_occupied_indices
 from .clean import BagelCleanWarehouse
 from .deposit import BagelDeposit
@@ -51,6 +58,7 @@ class BagelSettleWarehouse(BagelOperation):
         sell_items: Mapping[str, Collection[str]] | None = None,
         sell_due: bool = True,
         filter_groups: tuple[tuple[str, ...], ...] | None = None,
+        count_carried_disks: bool = False,
     ) -> None:
         """
         Args:
@@ -62,6 +70,7 @@ class BagelSettleWarehouse(BagelOperation):
             sell_items: ``safe`` 模式下允许出售的 ``{物品类型: 品质集合}``；None 使用 ``DEFAULT_SELL_ITEMS``。
             sell_due: ``warehouse`` 模式下是否已到出售间隔或正常结束补卖；满仓残留允许提前出售。
             filter_groups: ``warehouse`` 模式下每步快速选择筛选区域；None 使用 ``DEFAULT_CLEAN_FILTER_GROUPS``。
+            count_carried_disks: 是否在入仓前只读统计本局实际入仓的 S 级数据存盘数（与自动出售解耦）。
         """
         super().__init__(ctx, op_name='贝果-结算仓库', timeout_seconds=180)
         if sell_mode not in SELL_MODES:
@@ -79,6 +88,10 @@ class BagelSettleWarehouse(BagelOperation):
             filter_groups if filter_groups is not None else DEFAULT_CLEAN_FILTER_GROUPS
         )
         self.sell_due: bool = sell_due
+        self.count_carried_disks: bool = count_carried_disks and not starting
+        self.carried_s_disks: int = 0
+        """本局实际入仓的 S 级数据存盘数量；未开启计数或识别失败时为 0。"""
+        self._disks_counted: bool = False
         self.deposit_status: str = BagelDeposit.STATUS_EMPTY
         self.sale_completed: bool = False
         self.sale_confirmed: bool = False  # 至少有一笔已核验成交，后续入仓失败也要统计。
@@ -97,6 +110,29 @@ class BagelSettleWarehouse(BagelOperation):
         self.retry_deposit = False
         self.sale_coins = None
         self.pre_deposit_screenshot = None
+        self.carried_s_disks = 0
+        self._disks_counted = False
+
+    def _record_carried_disks(self, frame: MatLike | None) -> None:
+        """只读扫描安全箱与撤离奖励中的 S 级数据存盘数；识别异常或状态不明时记日志并按 0 降级。"""
+        if not self.count_carried_disks or self._disks_counted:
+            return
+        self._disks_counted = True
+        if frame is None:
+            log.warning('贝果自动合成高速存盘：缺少入仓前仓库截图，本局存盘计数按 0 处理')
+            return
+        try:
+            scanned = scan_sale_slots(self.ctx, frame)
+        except Exception:
+            log.warning('贝果自动合成高速存盘：只读识别本局存盘异常，本局存盘计数按 0 处理', exc_info=True)
+            return
+        if scanned is None:
+            log.warning('贝果自动合成高速存盘：无法确认安全箱或撤离奖励状态，本局存盘计数按 0 处理')
+            return
+        _occupied, marks = scanned
+        self.carried_s_disks = count_kept_s_disks(marks)
+        if self.carried_s_disks > 0:
+            log.info('贝果自动合成高速存盘：入仓前只读识别到 %s 张 S 级数据存盘', self.carried_s_disks)
 
     def _deposit(self, retry: bool = False) -> OperationResult:
         """启动转存核对全部携带物，正式结算核对安全箱剩余物品。"""
@@ -141,14 +177,30 @@ class BagelSettleWarehouse(BagelOperation):
         if self.pre_deposit_screenshot is None:
             self.pre_deposit_screenshot = self.last_screenshot
         if not self.auto_clean:
+            self._record_carried_disks(self.last_screenshot)
             return self.round_success('跳过出售')
         if not self.sell_items:
             log.info('贝果结算：当前模式没有可出售的物品范围，跳过出售，全部入仓')
+            self._record_carried_disks(self.last_screenshot)
             return self.round_success('跳过出售')
-        plan = plan_safe_sale(self.ctx, self.last_screenshot, self.sell_items)
-        if plan is None:
-            return self.round_retry('出售前无法核对本局物品，等待仓库刷新', wait=0.5)
-        occupied, planned = plan
+        if self.count_carried_disks:
+            scanned = scan_sale_slots(self.ctx, self.last_screenshot)
+            if scanned is None:
+                return self.round_retry('出售前无法核对本局物品，等待仓库刷新', wait=0.5)
+            occupied, marks = scanned
+            planned = tuple(
+                PlannedSaleSlot(mark.index, mark.center, mark.quality, mark.item_type)
+                for mark in marks
+                if is_sellable(mark, self.sell_items)
+            )
+            sold_indices = {slot.index for slot in planned}
+            self.carried_s_disks = count_kept_s_disks(marks, sold_indices)
+            self._disks_counted = True
+        else:
+            plan = plan_safe_sale(self.ctx, self.last_screenshot, self.sell_items)
+            if plan is None:
+                return self.round_retry('出售前无法核对本局物品，等待仓库刷新', wait=0.5)
+            occupied, planned = plan
         if not planned:
             log.info('贝果结算：本局没有符合出售范围的物品，跳过出售')
             return self.round_success('跳过出售')
@@ -175,10 +227,14 @@ class BagelSettleWarehouse(BagelOperation):
         result = self._deposit()
         if not result.success:
             return self.round_by_op_result(result)
+        if self.count_carried_disks and not self._disks_counted:
+            self._record_carried_disks(self.pre_deposit_screenshot)
         if result.status == BagelDeposit.STATUS_FULL:
             if self.sell_mode == SELL_MODE_WAREHOUSE:
                 if not self.auto_clean:
                     return self.round_fail('安全箱里仍有物品且自动出售关闭，停止并保留现场')
+                if self.count_carried_disks and self.carried_s_disks > 0:
+                    log.info('贝果自动合成高速存盘：仓库已满触发批量清理，存盘计数按入仓前画面记录')
                 self.retry_deposit = True
                 self.deposit_status = result.status
                 return self.round_success('已入仓')
@@ -286,9 +342,12 @@ class BagelSettleWarehouse(BagelOperation):
                 full_capacity = (pair[0] + reward_reserve, pair[1])
                 log.info('贝果结算：已为撤离奖励预留 %s 格仓库空位', len(rewards))
         log.info('贝果结算核验：安全箱已空，仓库 %s/%s，允许结束结算', pair[0], pair[1])
-        return self.round_success(self.deposit_status, data={
+        data: dict[str, object] = {
             'sale_completed': self.sale_completed,
             'sale_coins': self.sale_coins,
             'warehouse_capacity': full_capacity,
             'reward_reserve': reward_reserve,
-        })
+        }
+        if self.count_carried_disks:
+            data['carried_s_disks'] = self.carried_s_disks
+        return self.round_success(self.deposit_status, data=data)

@@ -69,6 +69,7 @@ STRATEGY_DEFAULTS: dict[str, object] = {
     'sell_mode': DEFAULT_SELL_MODE,
     'sell_interval': 5,
     'clean_mode': CLEAN_MODE_DEFAULT,
+    'auto_craft_disk': False,
 }
 """折叠在设置页策略分组里的设置的默认值；键同时是配置键和 ``BagelConfig`` 的属性名。
 
@@ -527,6 +528,18 @@ class BagelConfig(ApplicationConfig):
         self.update('sell_interval', value)
 
     @property
+    def auto_craft_disk(self) -> bool:
+        """是否自动合成高速迷宫存盘：本次运行累计带出并入仓满 3 张数据存盘后一键合成；旧配置缺项默认关闭。"""
+        return self.get('auto_craft_disk', STRATEGY_DEFAULTS['auto_craft_disk'])
+
+    @auto_craft_disk.setter
+    def auto_craft_disk(self, value: bool) -> None:
+        """保存自动合成高速迷宫存盘开关。"""
+        if type(value) is not bool:
+            raise ValueError('auto_craft_disk 必须是布尔值')
+        self.update('auto_craft_disk', value)
+
+    @property
     def clean_mode(self) -> str:
         """default 用当前出售模式的默认范围；custom 按当前模式的自定义范围出售。"""
         return self._text_mode('clean_mode', str(STRATEGY_DEFAULTS['clean_mode']))
@@ -703,6 +716,8 @@ class BagelConfig(ApplicationConfig):
             raise ValueError('skip_low_yield 必须是布尔值')
         if type(self.auto_clean_warehouse) is not bool:
             raise ValueError('auto_clean_warehouse 必须是布尔值')
+        if type(self.auto_craft_disk) is not bool:
+            raise ValueError('auto_craft_disk 必须是布尔值')
         if self.sell_mode not in SELL_MODES:
             raise ValueError(f'sell_mode 只能是 {" 或 ".join(SELL_MODES)}')
         if self.clean_mode not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):

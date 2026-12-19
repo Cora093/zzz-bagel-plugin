@@ -70,6 +70,7 @@ from ..defs import (
     CLEAN_QUALITIES,
     CLEAN_TYPE_NOTES,
     CLEAN_TYPES,
+    CRAFT_DISK_TRIGGER_COUNT,
     DEFAULT_CLEAN_STEPS,
     DEFAULT_LOW_PRIORITY_ITEMS,
     DEFAULT_MAX_RUN_HOURS,
@@ -302,7 +303,7 @@ _CHECK_STYLES: dict[str, tuple[InfoBarIcon, str, str]] = {
 """启动检查各级别的图标与文字颜色（亮色、暗色）。"""
 
 _PICKUP_KEYS: tuple[str, ...] = ('blueprint_priority', 'low_priority_mode', 'skip_low_yield')
-_SALE_KEYS: tuple[str, ...] = ('sell_mode', 'sell_interval', 'clean_mode')
+_SALE_KEYS: tuple[str, ...] = ('sell_mode', 'sell_interval', 'clean_mode', 'auto_craft_disk')
 _STOP_KEYS: tuple[str, ...] = ('max_consecutive_failures',)
 """高级设置里各分组对照 ``STRATEGY_DEFAULTS`` 判断「已修改」的配置键。"""
 _ADVANCED_KEYS: tuple[str, ...] = (*_PICKUP_KEYS, *_SALE_KEYS, *_STOP_KEYS)
@@ -317,6 +318,7 @@ _KEY_NAMES: dict[str, str] = {
     'sell_mode': '出售方式',
     'sell_interval': '出售间隔',
     'clean_mode': '出售范围',
+    'auto_craft_disk': '自动合成高速迷宫存盘',
     'max_consecutive_failures': '连续失败上限',
 }
 """恢复默认确认框里各配置键的显示名。"""
@@ -1082,7 +1084,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             parent, [self.keycard_reserve, BodyLabel('张', parent)],
         )
         self.auto_buy_keycard: CardsOutSelector = CardsOutSelector(parent)
-        self.auto_buy_keycard.state_changed.connect(self._refresh_buy_keycard_options)
+        self.auto_buy_keycard.state_changed.connect(self._on_buy_keycard_changed)
         self.buy_card: SettingCardBase = _row_card(
             FluentIcon.SHOPPING_CART, '可用卡用完后', '', parent, [self.auto_buy_keycard],
         )
@@ -1097,6 +1099,13 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         ]
         """只在开房卡模式显示的行。"""
         return self.keycard_cards
+
+    def _on_buy_keycard_changed(self) -> None:
+        """切换「可用卡用完后」选项时同步购买上限、冲突提示与启动检查。"""
+        self._refresh_buy_keycard_options()
+        if self._init and hasattr(self, 'craft_disk_card'):
+            self._refresh_craft_disk_notices()
+            self._refresh_status()
 
     def _refresh_buy_keycard_options(self) -> None:
         """用到开房卡且选了自动购买时才显示「本次最多买」，说明随选项变。"""
@@ -1216,6 +1225,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             if validation:
                 items.append(('error', f'自动出售：{validation}'))
             items.extend(('warn', f'自动出售：{text}') for text in warnings)
+        items.extend(('warn', text) for text in usage.craft_disk_warnings(self.config))
         time_item = self._time_limit_check_item()
         if time_item is not None:
             items.append(time_item)
@@ -1648,7 +1658,75 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.sale_disabled_card: SettingCardBase = _row_card(
             FluentIcon.TAG, '自动出售已关闭', '在主设置页「运行设置」中开启后可配置出售方式与范围', parent, [],
         )
-        return [self.sale_mode_card, self.sale_interval_card, self.sale_scope_card, self.sale_disabled_card]
+        self.craft_disk_card: SimpleCardWidget = self._make_craft_disk_card(parent)
+        return [
+            self.sale_mode_card,
+            self.sale_interval_card,
+            self.sale_scope_card,
+            self.sale_disabled_card,
+            self.craft_disk_card,
+        ]
+
+    def _make_inline_notice(self, parent: QWidget, text: str) -> QWidget:
+        """卡片内联单行警告条，仅冲突时显示。"""
+        row = QWidget(parent)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(_ROW_TEXT_LEFT, 8, 16, 8)
+        layout.setSpacing(8)
+        icon = IconWidget(InfoBarIcon.WARNING, row)
+        icon.setFixedSize(14, 14)
+        layout.addWidget(icon, 0, Qt.AlignmentFlag.AlignTop)
+        label = CaptionLabel(text, row)
+        label.setWordWrap(True)
+        label.setTextColor('#805000', '#e9c986')
+        layout.addWidget(label, 1)
+        row.setVisible(False)
+        return row
+
+    def _make_craft_disk_card(self, parent: QWidget) -> SimpleCardWidget:
+        """卖什么分组底部的自动合成卡片（与自动出售解耦，关闭自动出售时仍可独立开关）。"""
+        card = SimpleCardWidget(parent)
+        card.setBorderRadius(6)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.auto_craft_disk: SettingSwitch = SettingSwitch('自动合成高速迷宫存盘', card)
+        self.auto_craft_disk.state_changed.connect(self._refresh_craft_disk_state)
+        header = _row_card(
+            FluentIcon.TILES,
+            '自动合成高速迷宫存盘',
+            f'每带出 {CRAFT_DISK_TRIGGER_COUNT} 张数据存盘一键合成，会合并仓库存盘并消耗齿轮硬币',
+            card,
+            [self.auto_craft_disk],
+        )
+        header.paintEvent = lambda _event: None
+        layout.addWidget(header)
+        self.craft_disk_notice_sep: GroupSeparator = GroupSeparator(card)
+        self.craft_disk_notice_sep.setVisible(False)
+        layout.addWidget(self.craft_disk_notice_sep)
+        self.craft_disk_sell_notice: QWidget = self._make_inline_notice(
+            card, usage.CRAFT_DISK_SELL_INLINE_NOTICE,
+        )
+        self.craft_disk_keycard_notice: QWidget = self._make_inline_notice(
+            card, usage.CRAFT_DISK_KEYCARD_INLINE_NOTICE,
+        )
+        layout.addWidget(self.craft_disk_sell_notice)
+        layout.addWidget(self.craft_disk_keycard_notice)
+        return card
+
+    def _refresh_craft_disk_notices(self) -> None:
+        """按当前配置刷新自动合成卡片的两条冲突提醒；无冲突时隐藏。"""
+        sell_conflict = self.config is not None and usage.craft_disk_sell_conflict(self.config)
+        keycard_conflict = self.config is not None and usage.craft_disk_keycard_conflict(self.config)
+        self.craft_disk_sell_notice.setVisible(sell_conflict)
+        self.craft_disk_keycard_notice.setVisible(keycard_conflict)
+        self.craft_disk_notice_sep.setVisible(sell_conflict or keycard_conflict)
+
+    def _refresh_craft_disk_state(self) -> None:
+        """自动合成开关切换后刷新冲突提醒、摘要胶囊与启动检查。"""
+        self._refresh_craft_disk_notices()
+        self._refresh_summaries()
+        self._refresh_status()
 
     def _make_default_scope(self, parent: QWidget) -> QWidget:
         """仅卖本局默认方案：展示默认出售的本局物品与明确不卖的范围。"""
@@ -1837,6 +1915,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.sale_interval_card.setVisible(enabled and warehouse)
         self.sale_scope_card.setVisible(enabled)
         self.sale_disabled_card.setVisible(not enabled)
+        self.craft_disk_card.setVisible(True)
         self.default_scope.setVisible(not warehouse and not custom)
         self.custom_scope.setVisible(not warehouse and custom)
         self.warehouse_default_scope.setVisible(warehouse and not custom)
@@ -1886,6 +1965,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.warehouse_sale_warning.setVisible(bool(w_warnings))
         previous_error = self._sale_error
         self._sale_error = enabled and custom and bool(w_validation if warehouse else validation)
+        self._refresh_craft_disk_notices()
         self._refresh_summaries()
         self._refresh_status()
         if self._sale_error and not previous_error:
@@ -1909,14 +1989,15 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             return
         config = self.config
         enabled = config.auto_clean_warehouse is True
+        craft_tag = f' · 满 {CRAFT_DISK_TRIGGER_COUNT} 盘自动合成' if config.auto_craft_disk is True else ''
         if enabled:
             scope = '自定义范围' if config.clean_mode == CLEAN_MODE_CUSTOM else '默认范围'
             if config.is_warehouse_sell:
-                sale_summary = f'每入仓 {config.sell_interval} 次批量出售 · {scope}'
+                sale_summary = f'每入仓 {config.sell_interval} 次批量出售 · {scope}{craft_tag}'
             else:
-                sale_summary = f'仅卖本局 · {scope}'
+                sale_summary = f'仅卖本局 · {scope}{craft_tag}'
         else:
-            sale_summary = '只入仓，不出售'
+            sale_summary = f'只入仓，不出售{craft_tag}'
         self.sale_card.setContent(sale_summary)
         self.sale_section.set_summary('出售范围未设置完整，无法启动' if self._sale_error else sale_summary)
         blueprint = '开' if config.blueprint_priority else '关'
@@ -2050,6 +2131,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             (self.skip_low_yield, 'skip_low_yield'),
             (self.failure_count, 'max_consecutive_failures'),
             (self.sell_interval, 'sell_interval'),
+            (self.auto_craft_disk, 'auto_craft_disk'),
             (self.auto_clean_switch, 'auto_clean_warehouse'),
             (self.clean_mode, 'clean_mode'),
             (self.low_priority_selector, 'low_priority_mode'),

@@ -185,6 +185,8 @@ KEYCARD_TOPUP: int = 3
 #: 自动买卡「本次最多买」的默认张数与上限。
 KEYCARD_BUY_LIMIT_DEFAULT: int = 10
 KEYCARD_BUY_LIMIT_MAX: int = 999
+#: 自动合成「高速迷宫存盘」的触发门槛：累计带出实际入仓的数据存盘达到此张数后触发合成。
+CRAFT_DISK_TRIGGER_COUNT: int = 3
 
 # 结束条件：空串表示按局数（默认）、clock 指定时刻、duration 运行时长，三选一互斥。
 STOP_MODE_OFF: str = ''
