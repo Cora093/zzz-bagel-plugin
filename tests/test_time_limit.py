@@ -153,6 +153,9 @@ def test_app_time_limit_edges_conclusions_and_end_sale(monkeypatch: pytest.Monke
     captured: dict[str, object] = {}
 
     class _StubSettle:
+        starting = False
+        saw_auction_notice = False
+
         def __init__(self, _ctx, _auto_clean, **kwargs) -> None:
             captured.update(kwargs)
             self.pre_deposit_screenshot = None

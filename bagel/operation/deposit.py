@@ -8,8 +8,7 @@ from one_dragon.utils.log_utils import log
 
 from ..vision.screen import parse_capacity_pair, read_area
 from ..vision.slots import safe_occupied_indices
-from .operation import BagelOperation
-from .wait_warehouse import BagelWaitWarehouse
+from .wait_warehouse import BagelWarehouseOperation
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
@@ -17,7 +16,7 @@ if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
 
 
-class BagelDeposit(BagelOperation):
+class BagelDeposit(BagelWarehouseOperation):
     """结算仓库中点击放入仓库，并核对安全箱清空与仓库数量变化。"""
 
     STATUS_EMPTY: str = '安全箱已空'
@@ -71,22 +70,10 @@ class BagelDeposit(BagelOperation):
         pair = self._warehouse_pair()
         return None if pair is None else pair[0]
 
-    def _close_mimic_notice(self) -> OperationRoundResult | None:
-        """节点交接时出现提示则复用仓库等待；已有入仓基线不在此覆盖。"""
-        if self._settle_notice() is None:
-            return None
-        operation = BagelWaitWarehouse(self.ctx)
-        result = operation.execute()
-        self.last_screenshot = operation.last_screenshot
-        self.last_screenshot_time = operation.last_screenshot_time
-        if not result.success:
-            return self.round_by_op_result(result)
-        return self.round_wait('结算提示已关闭，重新核对仓库', wait=0.5)
-
     @operation_node(name='核对安全箱并入仓', is_start_node=True, timeout_seconds=20)
     def prepare_and_click(self) -> OperationRoundResult:
         """安全箱原本 0 件直接成功结束；有物则记录基线后点击放入仓库。"""
-        notice = self._close_mimic_notice()
+        notice = self._close_settle_notice()
         if notice is not None:
             return notice
         if not self._warehouse_ready():
@@ -114,7 +101,7 @@ class BagelDeposit(BagelOperation):
     @operation_node(name='确认安全箱清空', timeout_seconds=20)
     def confirm_cleared(self) -> OperationRoundResult:
         """点击入仓后安全箱必须清空；堆叠可不增仓库格数，但不能减少。"""
-        notice = self._close_mimic_notice()
+        notice = self._close_settle_notice()
         if notice is not None:
             self._full_waits = 0
             return notice

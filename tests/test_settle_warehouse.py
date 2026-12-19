@@ -467,6 +467,9 @@ def test_app_settle_warehouse_tracks_interval_only_in_warehouse_mode(monkeypatch
     ])
 
     class _StubSettle:
+        starting = False
+        saw_auction_notice = False
+
         STATUS_DONE = BagelDeposit.STATUS_DONE
 
         def __init__(self, _ctx, _auto_clean, **kwargs) -> None:
@@ -554,6 +557,6 @@ def test_confirmed_sale_counted_when_deposit_fails(
     assert app.success_rounds == 0 and app._stats.sale_count == 1
     assert app._stats.sale_coins == (coins or 0) and app._stats.sale_unknown == int(coins is None)
     assert app._stats.sale_summary()
-    monkeypatch.setattr(settle.BagelOperation, 'handle_init', Mock())
+    monkeypatch.setattr(settle.BagelWarehouseOperation, 'handle_init', Mock())
     reward_only.handle_init()
     assert not reward_only.sale_confirmed

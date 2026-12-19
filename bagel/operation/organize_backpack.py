@@ -124,6 +124,7 @@ class BagelOrganizeBackpack(BagelOperation):
         in_search_panel: bool = False,
         pickup_at: float | None = None,
         low_priority: Mapping[str, Collection[str]] | None = None,
+        auction_card_capped: bool = False,
     ) -> None:
         """
         Args:
@@ -133,11 +134,14 @@ class BagelOrganizeBackpack(BagelOperation):
             in_search_panel: 是否直接在已打开的容器搜查面板左栏整理；为 True 时不按 B 打开，
                 也不按 esc 关闭面板，由调用方继续关闭搜查面板。
             pickup_at: 若刚在搜查面板执行过「全部拾取」，传入点按时刻（monotonic），用于空包复核。
+            auction_card_capped: 达到周上限后，中途跳过竞拍金卡，收尾只填空位。
             low_priority: 低优先级物品（类型 -> 选中的品质），与开箱入箱同一份；名单内的背包物品不换入。
         """
         super().__init__(ctx, op_name='贝果-整理背包', timeout_seconds=60)
         self.blueprint_priority: bool = blueprint_priority
-        self.low_priority: Mapping[str, Collection[str]] = low_priority or {}
+        self.low_priority = low_priority
+        self.auction_card_capped = auction_card_capped
+        self.carried_auction_gold_card: bool | None = None
         self.ledger: BagelSafeLedger | None = ledger
         self.in_search_panel: bool = in_search_panel
         self._pickup_at: float | None = pickup_at
@@ -170,6 +174,7 @@ class BagelOrganizeBackpack(BagelOperation):
     def handle_init(self) -> None:
         """每次执行清空计数与待核对拖拽。"""
         super().handle_init()
+        self.carried_auction_gold_card = None
         self.moved = 0
         self.swapped = 0
         self.stacked = 0
@@ -317,11 +322,13 @@ class BagelOrganizeBackpack(BagelOperation):
             choice = choose_stack_action(
                 backpack, self.blueprint_priority,
                 lambda mark: find_stack_target(screen, mark, safes, self._stack_blocked),
+                auction_card_capped=self.auction_card_capped,
             )
             if choice is None and self._plan is None:
                 self._plan = plan_store_moves(
                     backpack, safes, safe.empty, self.blueprint_priority,
                     lambda mark: read_quantity(self.ctx, screen, mark.center),
+                    auction_card_capped=self.auction_card_capped,
                 )
                 self._log_plan(self._plan)
                 planned_now = True
@@ -482,7 +489,7 @@ class BagelOrganizeBackpack(BagelOperation):
             if previous is not None and not previous.is_success:
                 return self.round_fail(previous.status or '容器内整理背包失败', data=previous.data)
             if self._backpack_open():
-                record_safe_items(self.ctx, self.last_screenshot, self.ledger)
+                self._record_safe_items()
             log.info('贝果整理背包（容器内）：填入安全箱 %s 件，对换 %s 件，叠放 %s 件，跳过 %s 格',
                      self.moved, self.swapped, self.stacked, len(self._skipped))
             return self.round_success(
@@ -501,11 +508,18 @@ class BagelOrganizeBackpack(BagelOperation):
         if self._esc_at is not None and now - self._esc_at < _CLOSE_WAIT_SECONDS:
             return self.round_wait('等待背包页关闭', wait=_PAGE_POLL_SECONDS)
         if self._backpack_open():
-            record_safe_items(self.ctx, self.last_screenshot, self.ledger)
+            self._record_safe_items()
             self.ctx.controller.btn_press('esc', press_time=0.1)
             self._esc_at = now
             return self.round_wait('关闭背包页', wait=_PAGE_POLL_SECONDS)
         return self.round_retry('等待回到局内画面', wait=0.5)
+
+    def _record_safe_items(self) -> None:
+        """失败也可能经关闭背包回到局内，仅正常完成且没有待核对拖拽时采信。"""
+        carried = record_safe_items(self.ctx, self.last_screenshot, self.ledger)
+        previous = self._previous_round_result
+        completed = previous is not None and previous.is_success and previous.status == self.STATUS_DONE
+        self.carried_auction_gold_card = carried if completed and self._pending_source is None else None
 
     def _log_plan(self, plan: list[StoreChoice]) -> None:
         """把算出的计划整份写进日志，便于和后续逐步执行的日志对照。"""
@@ -565,7 +579,7 @@ class BagelOrganizeBackpack(BagelOperation):
         for mark in inspect_occupied(self.last_screenshot, self._centers):
             if mark.index in self._skipped:
                 continue
-            if mark.quality == QUALITY_UNKNOWN or is_low_priority(mark, self.low_priority):
+            if mark.quality == QUALITY_UNKNOWN or is_low_priority(mark, self.low_priority, self.auction_card_capped):
                 if mark.index not in self._logged_excluded:
                     self._logged_excluded.add(mark.index)
                     reason = '品质认不出' if mark.quality == QUALITY_UNKNOWN else f'{mark.quality} 品质在低优先级物品范围'
