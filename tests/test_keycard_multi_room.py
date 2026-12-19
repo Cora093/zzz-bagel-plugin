@@ -2,34 +2,15 @@
 
 from __future__ import annotations
 
-import sys
-from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from one_dragon.base.operation.operation_base import OperationResult
-from one_dragon.utils import os_utils
 
 from bagel import app as bagel_app
 from bagel.operation.check_keycard import KeycardStock
 from bagel.route.route_store import BagelRouteCatalog, BagelRouteConfigError
-
-REPO_DIR = Path(__file__).resolve().parents[1]
-
-
-@pytest.fixture
-def empty_work_dir(tmp_path: Path) -> Iterator[Path]:
-    """配置文件写进临时工作目录，不碰本机配置。"""
-    entry = str(REPO_DIR)
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
-    original = os_utils.get_work_dir()
-    os_utils.set_work_dir(tmp_path)
-    try:
-        yield tmp_path
-    finally:
-        os_utils.set_work_dir(original)
 
 
 def test_keycard_rooms_config_migration_and_validation(empty_work_dir: Path) -> None:
@@ -89,7 +70,8 @@ def _app(reserve: int = 0, auto_buy: bool = True) -> bagel_app.BagelApp:
     app._room_names = {'a': '房间甲', 'b': '房间乙', 'c': '房间丙'}
     app._spawn_rooms = {'x': ['a', 'b'], 'y': ['c']}
     app._spawn_names = {'x': '出生点X', 'y': '出生点Y'}
-    app._card_stocks = dict.fromkeys(app._room_names)
+    # 这些用例从入场核对完成后开始，房间张数可未知，卡包页已读完。
+    app._apply_stock(KeycardStock(dict.fromkeys(app._room_names), None))
     return app
 
 
@@ -274,7 +256,7 @@ def test_room_check_list_toggles_rooms() -> None:
     widget = RoomCheckList(None)  # type: ignore[arg-type]
     emitted: list[list[str]] = []
     widget.changed.connect(emitted.append)
-    widget.set_rooms(rooms, ['b', 'a', 'x'], {'a': '东、西'})
+    widget.set_rooms({'城郊幻境': rooms}, ['b', 'a', 'x'], {'a': '东、西'})
     assert widget.selected() == ['a', 'b'] and emitted == []
     assert widget._layout.count() == 3
     widget.set_checked('c', True)
@@ -397,3 +379,35 @@ def test_keycard_missing_refreshes_warehouse_capacity_and_fallback_pack_read(mon
     assert app3._warehouse_capacity == (279, 280)
     assert app3._card_stocks['a'] == 0 and 'a' in app3._swipe_disabled
     assert app3._purchase_orders() == [('a', 1)]
+
+
+@pytest.mark.parametrize('failed', [True, False])
+@pytest.mark.parametrize(('reserved', 'used', 'capacity', 'orders'), [
+    (1, 279, (279, 280), []),
+    (5, 275, None, []),
+    (5, 274, (274, 280), [('a', 1)]),
+    (1, 278, (279, 280), []),
+])
+def test_card_refresh_respects_pending_rewards(
+    monkeypatch: pytest.MonkeyPatch, failed: bool, reserved: int, used: int, capacity, orders,
+) -> None:
+    app = _app()
+    app.config.sell_mode = 'safe'
+    app.config.max_success_rounds = 0
+    app._round_room = 'a'
+    app._stats.start_round(1)
+    monkeypatch.setattr(app, 'screenshot', Mock())
+    op = Mock()
+    op.return_value.execute.return_value = OperationResult(True, '已入仓', data={
+        'warehouse_capacity': (used + reserved, 280), 'reward_reserve': reserved,
+    })
+    monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', op)
+    check = Mock()
+    counts = {'a': 0, 'b': 0, 'c': 3}
+    check.return_value.execute.return_value = OperationResult(True, '已核对', data=KeycardStock(counts, capacity))
+    monkeypatch.setattr(bagel_app, 'BagelCheckKeycard', check)
+    result = app.settle_after_defeat() if failed else app.settle()
+    assert result.is_success and app._card_stocks == counts
+    assert app._purchase_orders() == orders
+    app._apply_stock(KeycardStock(counts, (279, 280)))
+    assert app._purchase_orders() == [('a', 1)]

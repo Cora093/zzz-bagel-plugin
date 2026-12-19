@@ -44,4 +44,6 @@ body:
     id: screenshots
     attributes:
       label: 截图
-      description: 日志里提示的现场截图，以及设置页截图。有就附上，可直接拖入。
+      description: 请粘贴或拖入问题现场截图和设置页截图。无法提供截图时，请用文字描述当时的画面。
+    validations:
+      required: true

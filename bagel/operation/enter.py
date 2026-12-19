@@ -12,11 +12,13 @@ from zzz_od.operation.transport import Transport
 from ..defs import (
     DEFAULT_CLEAN_FILTER_GROUPS,
     DEFAULT_DIFFICULTY,
+    DEFAULT_SELL_MODE,
     DIFFICULTY_HAZARD,
     DIFFICULTY_RECOMMENDED_VALUES,
     MAP_JANUS,
     RECOMMENDED_VALUE,
     SELECT_PAGE_MAPS,
+    SELL_MODE_WAREHOUSE,
 )
 from ..vision.screen import (
     complete_containers,
@@ -30,6 +32,7 @@ from ..vision.screen import (
     zero_containers,
 )
 from .check_keycard import BagelCheckKeycard, KeycardStock
+from .claim_auction_coin import BagelClaimAuctionCoin, in_auction_lobby
 from .clear_loadout import LOADOUT_CENTERS, BagelClearLoadout
 from .exit import BagelExit
 from .go_back import BagelReturn
@@ -49,6 +52,7 @@ if TYPE_CHECKING:
 _ENTRY_RECLICK_SECONDS: float = 3
 #: 同一入场提示点击后仍未消失、零投资点击后投资页仍未消失的等待上限。
 _ENTRY_DIALOG_TIMEOUT_SECONDS: float = 15
+_AUCTION_RECOVERY_SECONDS: float = 8
 
 
 class BagelEnter(BagelOperation):
@@ -59,31 +63,50 @@ class BagelEnter(BagelOperation):
     """
 
     STATUS_NEED_STOCK_CHECK: str = '需要核对房卡库存'
+    STATUS_RECOVER_AUCTION: str = '每日领币未完成，尝试返回贝果主页面'
 
     def __init__(
         self, ctx: ZContext, *, allow_clear_loadout: bool = False,
         allow_world_recovery: bool = False, prepare_shortcut_entry: bool = False,
         recovery_auto_clean: bool = False,
+        recovery_sell_mode: str = DEFAULT_SELL_MODE,
         recovery_filter_groups: tuple[tuple[str, ...], ...] | None = None,
         difficulty: str = DEFAULT_DIFFICULTY, map_name: str = MAP_JANUS,
-        check_card_stock: bool = False, card_rooms: Sequence[tuple[str, str]] = (), card_reserve: int = 0,
+        check_card_stock: bool = False, card_rooms: Sequence[tuple[str, str]] = (),
+        card_rooms_by_map: Sequence[tuple[str, Sequence[tuple[str, str]]]] = (),
+        card_reserve: int = 0,
         card_unavailable: Collection[str] = (), card_need_groups: Sequence[Collection[str]] = (),
         card_buy_pending: Mapping[str, int] | None = None,
+        claim_daily_auction_coin: bool = False,
     ) -> None:
         """正式应用首次入场允许清空并重建快捷手册入口；独立工具默认复用现有贝果页。
 
         Args:
-            map_name: 进入的跑刀或开房卡地图。
-            check_card_stock: 开房卡模式：入场前核对已选房间门禁卡的持有张数；不核对时只做零携带。
-            card_rooms: 开房卡已选房间 ``(标识, 显示名称)``，按房间清单顺序。
+            map_name: 选图页要选择的入口名称（单张地图或「拉力调查模式」）。
+            check_card_stock: 是否在入场前核对已选房间门禁卡的持有张数；不核对时只做零携带。
+            card_rooms: 单图开房卡已选房间 ``(标识, 显示名称)``，按房间清单顺序。
+            card_rooms_by_map: 按真实地图分组的已选房间 ``[(地图名, ((标识, 显示名称), ...)), ...]``；
+                拉力模式等选图页入口与卡包地图页签不同名时传入。为空时沿用 ``(map_name, card_rooms)``。
             card_reserve: 保留张数；持有张数不多于它就按没有可用的卡处理。全部房间都没有可用的卡时不入场。
             card_unavailable: 照常读张数、但不算作可用的房间。
             card_need_groups: 各出生点能去的房间；某组都没有可用的卡时不入场，由调用方先买卡。
             card_buy_pending: 已自动买卡、尚未核验到账的房间 -> 买前张数；入场前必须读清并确认增加。
+            claim_daily_auction_coin: 首次来到贝果计划-主页面时是否先进入拍卖大亨领取每日竞拍硬币。
         """
         timeout = 660 if allow_clear_loadout else 240
-        super().__init__(ctx, op_name='贝果-入场', timeout_seconds=timeout + (120 if check_card_stock else 0))
+        if check_card_stock:
+            timeout += 120
+        if claim_daily_auction_coin:
+            timeout += BagelClaimAuctionCoin.TIMEOUT_SECONDS + _AUCTION_RECOVERY_SECONDS
+        super().__init__(ctx, op_name='贝果-入场', timeout_seconds=timeout)
+        self.claim_daily_auction_coin: bool = claim_daily_auction_coin
+        self.auction_coin_claimed: bool = False
         self.card_rooms: tuple[tuple[str, str], ...] = tuple(card_rooms)
+        self.card_rooms_by_map: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = tuple(
+            (group_map, tuple(group_rooms))
+            for group_map, group_rooms in card_rooms_by_map
+            if group_rooms
+        )
         self.card_reserve: int = card_reserve
         self.card_unavailable: frozenset[str] = frozenset(card_unavailable)
         self.card_need_groups: tuple[frozenset[str], ...] = tuple(frozenset(group) for group in card_need_groups)
@@ -99,6 +122,7 @@ class BagelEnter(BagelOperation):
         """目标难度的推荐价值；三张地图共用同一张表。"""
         self.need_investment: bool = (self.difficulty == DIFFICULTY_HAZARD)
         self.recovery_auto_clean: bool = recovery_auto_clean
+        self.recovery_sell_mode: str = recovery_sell_mode
         self.recovery_filter_groups: tuple[tuple[str, ...], ...] = (
             recovery_filter_groups if recovery_filter_groups is not None else DEFAULT_CLEAN_FILTER_GROUPS
         )
@@ -139,6 +163,7 @@ class BagelEnter(BagelOperation):
         self._resume_check = False
         self.card_stock = None
         self.stock_checked = False
+        self.auction_coin_claimed = False
 
     def _map_state(self) -> str:
         """读选图页：``ok`` 地图与难度都对，``wrong`` 明确选错，``unknown`` 读数不明。"""
@@ -239,11 +264,18 @@ class BagelEnter(BagelOperation):
                 or parse_capacity_pair(read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量')) is None):
             return self.round_retry('无法核对启动仓库数量', wait=0.5)
         settlement = self._has('返回研究站', '贝果-仓库')
-        stored = BagelSettleWarehouse(
-            self.ctx, self.recovery_auto_clean,
-            filter_groups=self.recovery_filter_groups,
-            sell_due=False, starting=True,
-        ).execute()
+        if self.recovery_sell_mode == SELL_MODE_WAREHOUSE:
+            stored = BagelSettleWarehouse(
+                self.ctx, self.recovery_auto_clean,
+                sell_mode=SELL_MODE_WAREHOUSE,
+                filter_groups=self.recovery_filter_groups,
+                sell_due=False, starting=True,
+            ).execute()
+        else:
+            # 仅卖本局模式下启动遗留携带物只入仓、绝不出售，保护用户进入前携带或库存物品。
+            stored = BagelSettleWarehouse(
+                self.ctx, False, starting=True, starting_settlement=settlement,
+            ).execute()
         self.screenshot()
         if not stored.success:
             return self.round_by_op_result(stored)
@@ -344,6 +376,39 @@ class BagelEnter(BagelOperation):
 
     @node_from(from_name='从快捷手册进入贝果')
     @node_from(from_name='打开贝果主页面')
+    @operation_node(name='领取每日竞拍硬币', screenshot_before_round=False)
+    def claim_daily_auction_coin_step(self) -> OperationRoundResult:
+        """每日首次进入贝果主页面时，进拍卖大亨领取每日竞拍硬币后返回主页面。"""
+        if not self.claim_daily_auction_coin or self.auction_coin_claimed:
+            return self.round_success()
+        self.screenshot()
+        if not self._at_main_page():
+            return self.round_success()
+        result = BagelClaimAuctionCoin(self.ctx).execute()
+        if result.success:
+            self.auction_coin_claimed = result.status in (
+                BagelClaimAuctionCoin.STATUS_CLAIMED, BagelClaimAuctionCoin.STATUS_ALREADY_CLAIMED,
+            )
+            return self.round_success(result.status)
+        if result.status in ('人工结束', '异常', '初始化失败') or self.ctx.run_context.is_context_stop:
+            return self.round_by_op_result(result)
+        return self.round_fail(self.STATUS_RECOVER_AUCTION, data=result.status)
+
+    @node_from(from_name='领取每日竞拍硬币', success=False, status=STATUS_RECOVER_AUCTION)
+    @operation_node(name='领币异常返回主页面', timeout_seconds=_AUCTION_RECOVERY_SECONDS)
+    def recover_auction(self) -> OperationRoundResult:
+        """领币失败后只从已知大厅返回，不在未知页面或弹窗上发送输入。"""
+        if self._at_main_page():
+            return self.round_success('已返回贝果主页面，跳过本次领币')
+        if not self.node_clicked and in_auction_lobby(self):
+            result = self.round_by_click_area('贝果-拍卖大亨', '返回', pre_delay=0.15)
+            if not result.is_success:
+                return result
+            self.node_clicked = True
+        return self.round_wait('等待返回贝果主页面', wait=0.5)
+
+    @node_from(from_name='领取每日竞拍硬币')
+    @node_from(from_name='领币异常返回主页面')
     @operation_node(name='打开贝果选图', timeout_seconds=20)
     def open_map(self) -> OperationRoundResult:
         """只接受主页面或选图页，不从未知备战直接进局。"""
@@ -466,16 +531,51 @@ class BagelEnter(BagelOperation):
         以停止状态结束，``data`` 为读数，由调用方买卡或结束任务。
         """
         self.stock_checked = True
-        result = BagelCheckKeycard(
-            self.ctx, self.map_name, self.card_rooms, from_prepare=True,
-            reserve=self.card_reserve, unavailable=self.card_unavailable, need_groups=self.card_need_groups,
-            buy_pending=self.card_buy_pending,
-        ).execute()
-        self.screenshot()
-        if isinstance(result.data, KeycardStock):
-            self.card_stock = result.data
-        if not result.success:
-            return self.round_fail(result.status, data=result.data)
+        groups = self.card_rooms_by_map or ((self.map_name, self.card_rooms),)
+        if len(groups) == 1:
+            stock_map, stock_rooms = groups[0]
+            result = BagelCheckKeycard(
+                self.ctx, stock_map, stock_rooms, from_prepare=True,
+                reserve=self.card_reserve, unavailable=self.card_unavailable, need_groups=self.card_need_groups,
+                buy_pending=self.card_buy_pending,
+            ).execute()
+            self.screenshot()
+            if isinstance(result.data, KeycardStock):
+                self.card_stock = result.data
+            if not result.success:
+                return self.round_fail(result.status, data=result.data)
+            return self.round_success(wait=0.5)
+
+        merged_counts: dict[str, int | None] = {}
+        capacity: tuple[int, int] | None = None
+        for stock_map, stock_rooms in groups:
+            room_ids = {room_id for room_id, _name in stock_rooms}
+            pending = {room_id: before for room_id, before in self.card_buy_pending.items() if room_id in room_ids}
+            result = BagelCheckKeycard(
+                self.ctx, stock_map, stock_rooms, from_prepare=True,
+                reserve=self.card_reserve, unavailable=self.card_unavailable, need_groups=(),
+                buy_pending=pending,
+            ).execute()
+            self.screenshot()
+            if isinstance(result.data, KeycardStock):
+                merged_counts.update(result.data.counts)
+                if result.data.capacity is not None:
+                    capacity = result.data.capacity
+            if not result.success and result.status not in BagelCheckKeycard.STOP_STATUSES:
+                self.card_stock = KeycardStock(merged_counts, capacity) if merged_counts else None
+                return self.round_fail(result.status, data=self.card_stock)
+        self.card_stock = KeycardStock(merged_counts, capacity)
+
+        def _usable(room_id: str) -> bool:
+            if room_id in self.card_unavailable:
+                return False
+            count = merged_counts.get(room_id)
+            return count is None or count > self.card_reserve
+
+        if not any(_usable(room_id) for room_id in merged_counts):
+            return self.round_fail(BagelCheckKeycard.STATUS_NONE_AVAILABLE, data=self.card_stock)
+        if any(not any(_usable(room_id) for room_id in group) for group in self.card_need_groups):
+            return self.round_fail(BagelCheckKeycard.STATUS_NEED_BUY, data=self.card_stock)
         return self.round_success(wait=0.5)
 
     @node_from(from_name='核对零携带', status='需要清空启动战备')

@@ -60,13 +60,20 @@ RECOMMENDED_VALUE: str = DIFFICULTY_RECOMMENDED_VALUES[DIFFICULTY_HAZARD]
 # 电子保险箱界面显示的点按参考次数，只写进日志，不决定解锁是否完成（以进度条满为准）。
 SAFE_UNLOCK_HITS: int = 4
 
-# 仓库清理：default 按下面的两步出售；custom 按 clean_steps 顺序出售。
+# 仓库清理：default 按默认方案出售；custom 按自定义范围出售。
 CLEAN_MODE_DEFAULT: str = 'default'
 CLEAN_MODE_CUSTOM: str = 'custom'
+# 出售模式：safe 仅卖本局安全箱物品和撤离奖励，warehouse 保留旧版批量出售（按间隔清整个仓库）。
+SELL_MODE_SAFE: str = 'safe'
+SELL_MODE_WAREHOUSE: str = 'warehouse'
+SELL_MODES: tuple[str, ...] = (SELL_MODE_SAFE, SELL_MODE_WAREHOUSE)
+DEFAULT_SELL_MODE: str = SELL_MODE_SAFE
 # 类型名与游戏仓库「快速选择」的类型筛选一致；顺序与 LOW_PRIORITY_TYPES 的同名类型对齐。
 CLEAN_TYPES: tuple[str, ...] = ('贵重物品', '战术棱镜', '装备', '战术道具', '门禁卡', '其他')
-CLEAN_TYPE_NOTES: dict[str, str] = {'其他': '材料、蓝图等'}
-"""设置页在类型名旁补充的说明。「其他」的完整内容尚未实机确认，已知含材料和蓝图。"""
+SELL_DISK: str = '数据存盘'
+CLEAN_OTHER_TYPES: tuple[str, ...] = ('材料', '蓝图', SELL_DISK)
+"""仓库「其他」合并筛选的物品类型。"""
+CLEAN_TYPE_NOTES: dict[str, str] = {'其他': '、'.join(CLEAN_OTHER_TYPES)}
 CLEAN_QUALITIES: tuple[str, ...] = ('C', 'B', 'A', 'S', 'Z')
 # 每步分别保存类型和品质，不能合并成一组，否则会卖掉 S 品质其他物品。
 DEFAULT_CLEAN_STEPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
@@ -83,9 +90,6 @@ DEFAULT_CLEAN_FILTER_GROUPS: tuple[tuple[str, ...], ...] = tuple(
 # 特殊奖励（菲林、零号业绩）不可选，始终按原优先级入箱。
 LOW_PRIORITY_BLUEPRINT: str = '蓝图'
 """蓝图优先开启时，这一类不参与低优先级物品。"""
-LOW_PRIORITY_TYPES: tuple[str, ...] = (
-    '贵重物品', '战术棱镜', '装备', '战术道具', '门禁卡', '材料', LOW_PRIORITY_BLUEPRINT,
-)
 LOW_PRIORITY_QUALITIES: tuple[str, ...] = ('C', 'B', 'A', 'S', 'Z')
 DEFAULT_LOW_PRIORITY_ITEMS: dict[str, tuple[str, ...]] = {
     '装备': ('C', 'B', 'A'),
@@ -94,19 +98,32 @@ DEFAULT_LOW_PRIORITY_ITEMS: dict[str, tuple[str, ...]] = {
 }
 """低优先级物品的默认方案：A 及以下的装备、战术道具和材料。首次切到自定义时也从这里开始。"""
 
-# 竞拍金卡优先级调整：off 按原优先级，skip 仅安全箱有空位时放入，purple_material 与紫色材料同优先级。
-AUCTION_CARD_OFF: str = 'off'
-AUCTION_CARD_SKIP: str = 'skip'
-AUCTION_CARD_PURPLE_MATERIAL: str = 'purple_material'
-AUCTION_CARD_MODES: tuple[str, ...] = (
-    AUCTION_CARD_OFF,
-    AUCTION_CARD_SKIP,
-    AUCTION_CARD_PURPLE_MATERIAL,
-)
+ITEM_QUALITIES: dict[str, tuple[str, ...]] = {
+    '贵重物品': CLEAN_QUALITIES,
+    '战术棱镜': CLEAN_QUALITIES,
+    '装备': CLEAN_QUALITIES,
+    '战术道具': CLEAN_QUALITIES,
+    '材料': CLEAN_QUALITIES,
+    LOW_PRIORITY_BLUEPRINT: CLEAN_QUALITIES,
+    '门禁卡': ('S', 'Z'),
+    SELL_DISK: ('S', 'Z'),
+}
+"""游戏物品实际存在的品质。仓库「其他」是合并筛选项，不是单独的物品类型。"""
+SELL_TYPES: tuple[str, ...] = tuple(ITEM_QUALITIES)
+"""仅卖本局允许按类型选择的物品。"""
+LOW_PRIORITY_TYPES: tuple[str, ...] = tuple(name for name in SELL_TYPES if name != SELL_DISK)
+"""低优先级物品与仅卖本局共用显示顺序，末尾的数据存盘仅在出售范围中显示。"""
+DEFAULT_SELL_ITEMS: dict[str, tuple[str, ...]] = {
+    '贵重物品': ('C', 'B', 'A', 'S'),
+    '战术棱镜': ('C', 'B', 'A', 'S'),
+    '材料': ('C', 'B', 'A', 'S'),
+}
+"""仅卖本局默认出售 C 至 S 级贵重物品、战术棱镜和材料。"""
 
 # 低出货跳过：路线点类型 -> 出货格数上限，不超过上限就直接关面板，不搬运也不全部拾取。
 LOW_YIELD_SKIP_MAX: dict[str, int] = {
     'mechanical_safe': 3,
+    'mechanical_safe_optional': 3,
     'data_chassis': 3,
     'briefcase': 1,
 }
@@ -118,25 +135,46 @@ LOW_YIELD_FIRST_ITEM_SKIP: dict[str, tuple[int, str, str]] = {
 # 按第 1 格判断时，从数清格数起最多等这么久让第 1 格确认；超时就放弃这条规则照常搜查。
 LOW_YIELD_FIRST_ITEM_WAIT_SECONDS: float = 3.0
 
-# 运行模式：跑刀零携带进雅努斯幻境；开房卡零携带进城郊幻境高危，刷仓库里的门禁卡，只搜一个房间。
+# 运行模式：跑刀零携带进单图；开房卡刷仓库门禁卡；拉力模式三图随机高危，按各图策略执行跑刀、开房卡或跳过。
 MODE_RUN: str = 'run'
 MODE_KEYCARD: str = 'keycard'
-MODES: tuple[str, ...] = (MODE_RUN, MODE_KEYCARD)
+MODE_RALLY: str = 'rally'
+MODES: tuple[str, ...] = (MODE_RUN, MODE_KEYCARD, MODE_RALLY)
 DEFAULT_MODE: str = MODE_RUN
 
 MAP_JANUS: str = '雅努斯幻境'
 MAP_OUTSKIRTS: str = '城郊幻境'
 MAP_BLACKWATER: str = '黑水基地'
+MAP_RALLY: str = '拉力调查模式'
+"""选图页最下方的拉力调查模式入口名称；实际局内会随机进入三张地图之一。"""
 MAPS: tuple[str, ...] = (MAP_JANUS, MAP_OUTSKIRTS, MAP_BLACKWATER)
-SELECT_PAGE_MAPS: tuple[str, ...] = (MAP_OUTSKIRTS, MAP_JANUS, MAP_BLACKWATER)
-"""选图页左栏的地图，按页面从上到下排列，每张在 ``贝果-选图`` 有同名区域。"""
-#: 开房卡模式固定的难度。
+SELECT_PAGE_MAPS: tuple[str, ...] = (MAP_OUTSKIRTS, MAP_JANUS, MAP_BLACKWATER, MAP_RALLY)
+"""选图页左栏的地图与模式入口，按页面从上到下排列，每项在 ``贝果-选图`` 有同名区域。"""
+#: 开房卡与拉力模式固定的难度。
 KEYCARD_DIFFICULTY: str = DIFFICULTY_HAZARD
+RALLY_DIFFICULTY: str = DIFFICULTY_HAZARD
+#: 拉力模式单张地图可选的执行方式；空元组表示跳过，同时开启跑刀与开房卡时同出生点优先跑刀。
+RALLY_ACTION_RUN: str = 'run'
+RALLY_ACTION_KEYCARD: str = 'keycard'
+RALLY_ACTIONS: tuple[str, ...] = (RALLY_ACTION_RUN, RALLY_ACTION_KEYCARD)
+DEFAULT_RALLY_MAP_MODES: dict[str, tuple[str, ...]] = {
+    MAP_JANUS: (RALLY_ACTION_RUN,),
+    MAP_OUTSKIRTS: (RALLY_ACTION_RUN, RALLY_ACTION_KEYCARD),
+    MAP_BLACKWATER: (RALLY_ACTION_RUN,),
+}
 #: 每种模式的默认地图：配置缺 ``map`` 时用。跑刀可选全部地图；开房卡的地图跟着房间走，
 #: 只能选登记了房间的地图，由启动检查和设置页对照房间清单确认。
-MODE_DEFAULT_MAPS: dict[str, str] = {MODE_RUN: MAP_JANUS, MODE_KEYCARD: MAP_OUTSKIRTS}
+MODE_DEFAULT_MAPS: dict[str, str] = {
+    MODE_RUN: MAP_JANUS,
+    MODE_KEYCARD: MAP_OUTSKIRTS,
+    MODE_RALLY: MAP_JANUS,
+}
 #: 每种模式当前可选的难度。
-MODE_DIFFICULTIES: dict[str, tuple[str, ...]] = {MODE_RUN: DIFFICULTIES, MODE_KEYCARD: (KEYCARD_DIFFICULTY,)}
+MODE_DIFFICULTIES: dict[str, tuple[str, ...]] = {
+    MODE_RUN: DIFFICULTIES,
+    MODE_KEYCARD: (KEYCARD_DIFFICULTY,),
+    MODE_RALLY: (RALLY_DIFFICULTY,),
+}
 #: 点按交互键 F 的按住时长（秒）：拾取、普通箱、门、全部拾取、电子保险箱都用它。
 #: 点按期间输入通道忙，按得越短越早能做下一个动作；碎步前进短按 0.08 秒也能被识别。
 INTERACT_TAP_SECONDS: float = 0.05
@@ -147,3 +185,19 @@ KEYCARD_TOPUP: int = 3
 #: 自动买卡「本次最多买」的默认张数与上限。
 KEYCARD_BUY_LIMIT_DEFAULT: int = 10
 KEYCARD_BUY_LIMIT_MAX: int = 999
+#: 自动合成「高速迷宫存盘」的触发门槛：累计带出实际入仓的数据存盘达到此张数后触发合成。
+CRAFT_DISK_TRIGGER_COUNT: int = 3
+
+# 结束条件：空串表示按局数（默认）、clock 指定时刻、duration 运行时长，三选一互斥。
+STOP_MODE_OFF: str = ''
+STOP_MODE_CLOCK: str = 'clock'
+STOP_MODE_DURATION: str = 'duration'
+STOP_MODES: tuple[str, ...] = (STOP_MODE_OFF, STOP_MODE_CLOCK, STOP_MODE_DURATION)
+#: 预计运行超过 12 小时提醒确认（不拒绝启动，兼容通宵与跨日挂机）。
+LONG_RUN_WARN_SECONDS: int = 12 * 60 * 60
+#: 指定时刻距启动不足 5 分钟时提醒可能只跑 1 局就结束。
+SOON_STOP_WARN_SECONDS: int = 5 * 60
+#: 运行时长默认小时数与允许范围（0.1 小时 = 6 分钟，上限 24 小时与指定时刻窗口对齐）。
+DEFAULT_MAX_RUN_HOURS: float = 2.0
+MIN_RUN_HOURS: float = 0.1
+MAX_RUN_HOURS: float = 24.0

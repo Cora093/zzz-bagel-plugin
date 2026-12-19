@@ -11,12 +11,7 @@ import numpy as np
 from one_dragon.base.geometry.point import Point
 from one_dragon.utils import cv2_utils
 
-from ..defs import (
-    AUCTION_CARD_OFF,
-    AUCTION_CARD_PURPLE_MATERIAL,
-    AUCTION_CARD_SKIP,
-    PLUGIN_DIR,
-)
+from ..defs import PLUGIN_DIR
 from .slots import slot_occupied
 
 if TYPE_CHECKING:
@@ -25,27 +20,32 @@ if TYPE_CHECKING:
 # 品质从高到低；未对上的底色为未知，最低，有空格时仍可装入。
 QUALITY_RANK: dict[str, int] = {'Z': 5, 'S': 4, 'A': 3, 'B': 2, 'C': 1, '?': 0}
 ITEM_TYPE_OTHER: str = '其他'
-ITEM_TYPE_EVENT: str = '活动物品'
 ITEM_TYPE_CURRENCY: str = '金币'
 ITEM_TYPE_BLUEPRINT: str = '蓝图'
 ITEM_TYPE_MATERIAL: str = '材料'
 ITEM_TYPE_TACTIC: str = '战术道具'
 # 特殊奖励专指使用切面钻石角标的菲林、零号业绩，不代表全部撤离奖励。
 ITEM_TYPE_SPECIAL_REWARD: str = '特殊奖励'
+# 迷宫存盘仅有 S（常规，局内拾取）和 Z（高速，局外由 3 个 S 合成，三合一）两种；
+# 局内拾取仅认 S 级，非 S 品质回退为「其他」不提权；游戏内明确不允许叠放，不纳入 STACKABLE_TYPES。
+ITEM_TYPE_MAZE_DISK: str = '迷宫存盘'
+MAZE_DISK_PICKUP_QUALITIES: frozenset[str] = frozenset({'S'})
+"""局内拾取认定的迷宫存盘品质：仅 S 级常规迷宫存盘（Z 级由局外 3 个 S 合成）。"""
 QUALITY_UNKNOWN: str = '?'
 STACKABLE_TYPES: frozenset[str] = frozenset({ITEM_TYPE_MATERIAL, ITEM_TYPE_TACTIC})
-"""允许叠放的类型；其他类型游戏是否允许叠放尚未确认，一律不叠。"""
+"""允许叠放的类型；迷宫存盘明确不允许叠放，其余类型游戏是否允许叠放尚未确认，一律不叠。"""
 
 # 同组、同品质时的类型顺序；两种蓝图开关状态共用。
+# 开启蓝图优先时蓝图独立最高组；同品质普通物品中 特殊奖励 > 迷宫存盘 > 贵重物品。
 TYPE_RANK: dict[str, int] = {
-    ITEM_TYPE_SPECIAL_REWARD: 7,
+    ITEM_TYPE_SPECIAL_REWARD: 8,
+    ITEM_TYPE_MAZE_DISK: 7,
     '贵重物品': 6,
     ITEM_TYPE_BLUEPRINT: 5,
     '门禁卡': 4,
     '战术棱镜': 3,
     '装备': 2,
     ITEM_TYPE_TACTIC: 1,
-    ITEM_TYPE_EVENT: 0,
     ITEM_TYPE_OTHER: 0,
     ITEM_TYPE_MATERIAL: -1,
     ITEM_TYPE_CURRENCY: -2,
@@ -84,17 +84,12 @@ _BADGE_FILES: tuple[tuple[str, str], ...] = (
     ('装备', 'backpack'),
     ('贵重物品', 'valuable'),
     (ITEM_TYPE_SPECIAL_REWARD, 'valuable_reward'),
+    (ITEM_TYPE_MAZE_DISK, 'maze_disk'),
     ('门禁卡', 'keycard'),
-    (ITEM_TYPE_EVENT, 'event'),
     # 历史文件 other 也是白色箱子材料角标，不能因匹配到不同实拍而改变优先级。
     ('材料', 'other'),
     ('材料', 'material'),
 )
-
-
-def is_auction_gold_card(mark: BagelSlotMark) -> bool:
-    """是否为竞拍金卡：活动物品角标且为 S（金色）品质。"""
-    return mark.item_type == ITEM_TYPE_EVENT and mark.quality == 'S'
 
 
 @dataclass(frozen=True)
@@ -113,22 +108,15 @@ class BagelSlotMark:
 
     @property
     def type_rank(self) -> int:
-        """类型排序值；未识别按其他。"""
+        """类型排序值；未识别按其他。迷宫存盘仅 S/Z 两种且仅 S 局内拾取（Z 为局外三合一），非 S 回退其他不提权。"""
+        if self.item_type == ITEM_TYPE_MAZE_DISK and self.quality not in MAZE_DISK_PICKUP_QUALITIES:
+            return TYPE_RANK[ITEM_TYPE_OTHER]
         return TYPE_RANK.get(self.item_type, 0)
 
-    def priority(
-        self,
-        blueprint_priority: bool = True,
-        auction_card_priority: str = AUCTION_CARD_OFF,
-    ) -> tuple[int, int, int]:
+    def priority(self, blueprint_priority: bool = True) -> tuple[int, int, int]:
         """先分组，再比品质和类型；开启时蓝图独立分组且只比品质。"""
         if self.item_type == ITEM_TYPE_CURRENCY:
             return -1, -1, self.type_rank
-        if is_auction_gold_card(self):
-            if auction_card_priority == AUCTION_CARD_SKIP:
-                return -1, 0, 0
-            if auction_card_priority == AUCTION_CARD_PURPLE_MATERIAL:
-                return 0, QUALITY_RANK['A'], TYPE_RANK[ITEM_TYPE_MATERIAL]
         if blueprint_priority and self.item_type == ITEM_TYPE_BLUEPRINT:
             return 2, self.quality_rank, 0
         if self.item_type == ITEM_TYPE_MATERIAL:
@@ -160,38 +148,22 @@ def is_strictly_better(
     left: BagelSlotMark,
     right: BagelSlotMark,
     blueprint_priority: bool = True,
-    auction_card_priority: str = AUCTION_CARD_OFF,
 ) -> bool:
     """按同一开关比较两件物品，优先级相等则不替换。"""
-    return left.priority(blueprint_priority, auction_card_priority) > right.priority(
-        blueprint_priority, auction_card_priority,
-    )
+    return left.priority(blueprint_priority) > right.priority(blueprint_priority)
 
 
-def is_low_priority(
-    mark: BagelSlotMark,
-    low_priority: Mapping[str, Collection[str]],
-    auction_card_priority: str = AUCTION_CARD_OFF,
-) -> bool:
+def is_low_priority(mark: BagelSlotMark, low_priority: Mapping[str, Collection[str]]) -> bool:
     """是否属于低优先级物品：该类型选中了这一格的品质。
 
     品质未知时不拦：认不出品质的可能是高品质物品，交给原有规则处理。
-    竞拍金卡优先级调整开启时：
-    - ``skip``（不拾取）：中途视为低优先级物品，不抢占安全箱，最后有空位才放入；
-    - ``purple_material``（与紫色材料相同优先级）：跟随「材料」的 A 品质设置。
 
     Args:
         mark: 一格物品。
         low_priority: 类型 -> 选中的品质。
-        auction_card_priority: 竞拍金卡优先级调整方案。
     """
     if mark.quality == QUALITY_UNKNOWN:
         return False
-    if is_auction_gold_card(mark):
-        if auction_card_priority == AUCTION_CARD_SKIP:
-            return True
-        if auction_card_priority == AUCTION_CARD_PURPLE_MATERIAL:
-            return 'A' in low_priority.get(ITEM_TYPE_MATERIAL, ())
     return mark.quality in low_priority.get(mark.item_type, ())
 
 
@@ -226,13 +198,27 @@ def identify_quality(screen: MatLike, center: Point) -> str:
     return QUALITY_UNKNOWN
 
 
-def identify_type(screen: MatLike, center: Point) -> str:
+def identify_type(screen: MatLike, center: Point, quality: str | None = None) -> str:
     """在格心左上搜索角标模板；低于阈值视为其他。
+
+    命中迷宫存盘角标时仅对 S 级常规迷宫存盘返回「迷宫存盘」；迷宫存盘仅有 S/Z 两种，
+    Z 级高速迷宫存盘为局外由 3 个 S 合成（三合一）、局内不掉落，非 S 品质按「其他」回退。
 
     Args:
         screen: 整屏 RGB。
         center: 格子中心。
+        quality: 已识别的品质；为 None 且命中迷宫存盘角标时自动读取底色品质。
     """
+    item_type = identify_badge(screen, center)
+    if item_type == ITEM_TYPE_MAZE_DISK:
+        actual_quality = identify_quality(screen, center) if quality is None else quality
+        if actual_quality not in MAZE_DISK_PICKUP_QUALITIES:
+            return ITEM_TYPE_OTHER
+    return item_type
+
+
+def identify_badge(screen: MatLike, center: Point) -> str:
+    """根据 RGB 截图的格子角标返回类型，未命中返回其他。结算不套用局内拾取的品质限制。"""
     crop = _badge_search_crop(screen, center)
     if crop is None:
         return ITEM_TYPE_OTHER
@@ -269,12 +255,13 @@ def inspect_occupied(
                 continue
         elif not slot_occupied(screen, center):
             continue
+        quality = identify_quality(screen, center)
         marks.append(
             BagelSlotMark(
                 index=index,
                 center=center,
-                quality=identify_quality(screen, center),
-                item_type=identify_type(screen, center),
+                quality=quality,
+                item_type=identify_type(screen, center, quality=quality),
             ),
         )
     return marks
@@ -287,7 +274,6 @@ def choose_store_action(
     blueprint_priority: bool = True,
     stack_target: Callable[[BagelSlotMark], int | None] | None = None,
     quantity: Callable[[BagelSlotMark], int | None] | None = None,
-    auction_card_priority: str = AUCTION_CARD_OFF,
 ) -> StoreChoice | None:
     """用同一优先级选择非金币候选和箱内目标；满箱时仅严格更优才对换。
 
@@ -297,11 +283,11 @@ def choose_store_action(
     传了 ``quantity`` 时，满箱且最好的候选与箱内最差的一格优先级相同，再比件数：
     见 `_swap_by_quantity`。只有走到这一步才读数量，平时不多做 OCR。
     """
-    ordered = _ordered_candidates(results, blueprint_priority, auction_card_priority)
+    ordered = _ordered_candidates(results, blueprint_priority)
     if not ordered:
         return None
     if stack_target is not None:
-        stack = choose_stack_action(ordered, blueprint_priority, stack_target, auction_card_priority)
+        stack = choose_stack_action(ordered, blueprint_priority, stack_target)
         if stack is not None:
             return stack
     candidate = ordered[0]
@@ -310,31 +296,20 @@ def choose_store_action(
     if safes:
         worst = min(
             safes,
-            key=lambda mark: (*mark.priority(blueprint_priority, auction_card_priority), mark.index),
+            key=lambda mark: (*mark.priority(blueprint_priority), mark.index),
         )
-        if is_strictly_better(candidate, worst, blueprint_priority, auction_card_priority):
+        if is_strictly_better(candidate, worst, blueprint_priority):
             return StoreChoice(ACTION_SWAP, candidate.index, worst.index, candidate)
         if quantity is not None:
-            return _swap_by_quantity(
-                ordered,
-                safes,
-                worst.priority(blueprint_priority, auction_card_priority),
-                blueprint_priority,
-                quantity,
-                auction_card_priority,
-            )
+            return _swap_by_quantity(ordered, safes, worst.priority(blueprint_priority), blueprint_priority, quantity)
     return None
 
 
-def _ordered_candidates(
-    results: Sequence[BagelSlotMark],
-    blueprint_priority: bool,
-    auction_card_priority: str = AUCTION_CARD_OFF,
-) -> list[BagelSlotMark]:
+def _ordered_candidates(results: Sequence[BagelSlotMark], blueprint_priority: bool) -> list[BagelSlotMark]:
     """去掉金币，按优先级从高到低排；同优先级时下标小的在前。"""
     return sorted(
         (mark for mark in results if mark.item_type != ITEM_TYPE_CURRENCY),
-        key=lambda mark: (*mark.priority(blueprint_priority, auction_card_priority), -mark.index),
+        key=lambda mark: (*mark.priority(blueprint_priority), -mark.index),
         reverse=True,
     )
 
@@ -343,7 +318,6 @@ def choose_stack_action(
     results: Sequence[BagelSlotMark],
     blueprint_priority: bool,
     stack_target: Callable[[BagelSlotMark], int | None],
-    auction_card_priority: str = AUCTION_CARD_OFF,
 ) -> StoreChoice | None:
     """按优先级从高到低找第一件能叠到安全箱里的候选；没有返回 None。
 
@@ -351,9 +325,8 @@ def choose_stack_action(
         results: 候选格。
         blueprint_priority: 蓝图优先开关。
         stack_target: 给一件候选找安全箱里可叠放的格子，找不到为 None。
-        auction_card_priority: 竞拍金卡优先级调整方案。
     """
-    for mark in _ordered_candidates(results, blueprint_priority, auction_card_priority):
+    for mark in _ordered_candidates(results, blueprint_priority):
         destination = stack_target(mark)
         if destination is not None:
             return StoreChoice(ACTION_STACK, mark.index, destination, mark)
@@ -376,7 +349,6 @@ def plan_store_moves(
     safe_empty: Sequence[int],
     blueprint_priority: bool,
     quantity: Callable[[BagelSlotMark], int | None],
-    auction_card_priority: str = AUCTION_CARD_OFF,
 ) -> list[StoreChoice]:
     """整理背包用：一次算出全部填空和对换，执行时不再重读件数、不再重算。
 
@@ -397,7 +369,6 @@ def plan_store_moves(
         safe_empty: 安全箱空格下标。
         blueprint_priority: 蓝图优先开关。
         quantity: 读一格件数，读不出为 None。
-        auction_card_priority: 竞拍金卡优先级调整方案。
     """
     counts: dict[tuple[bool, int], int | None] = {}
 
@@ -411,11 +382,7 @@ def plan_store_moves(
 
     candidates = sorted(
         (mark for mark in backpack if mark.item_type != ITEM_TYPE_CURRENCY),
-        key=lambda mark: (
-            mark.priority(blueprint_priority, auction_card_priority),
-            _count_key(count(mark, False)),
-            -mark.index,
-        ),
+        key=lambda mark: (mark.priority(blueprint_priority), _count_key(count(mark, False)), -mark.index),
         reverse=True,
     )
     empty = sorted(safe_empty)
@@ -430,34 +397,20 @@ def plan_store_moves(
             break
         worst = min(
             unlocked,
-            key=lambda safe: (
-                safe.priority(blueprint_priority, auction_card_priority),
-                _safe_count_key(count(safe, True)),
-                safe.index,
-            ),
+            key=lambda safe: (safe.priority(blueprint_priority), _safe_count_key(count(safe, True)), safe.index),
         )
-        level = mark.priority(blueprint_priority, auction_card_priority)
-        worst_level = worst.priority(blueprint_priority, auction_card_priority)
+        level = mark.priority(blueprint_priority)
+        worst_level = worst.priority(blueprint_priority)
         if level > worst_level:
             swaps.append(StoreChoice(ACTION_SWAP, mark.index, worst.index, mark))
-            unlocked = [safe for safe in unlocked if safe.index != worst.index]
-            continue
-        if level == worst_level and mark.item_type in STACKABLE_TYPES:
-            stackable_same = [
-                safe for safe in unlocked
-                if safe.item_type in STACKABLE_TYPES
-                and safe.priority(blueprint_priority, auction_card_priority) == level
-            ]
-            if not stackable_same:
-                break
-            target = min(stackable_same, key=lambda safe: (_safe_count_key(count(safe, True)), safe.index))
-            mine, theirs = count(mark, False), count(target, True)
+        elif level == worst_level and mark.item_type in STACKABLE_TYPES and worst.item_type in STACKABLE_TYPES:
+            mine, theirs = count(mark, False), count(worst, True)
             if mine is None or theirs is None or mine <= theirs:
                 break
-            swaps.append(StoreChoice(ACTION_SWAP, mark.index, target.index, mark, mine, theirs))
-            unlocked = [safe for safe in unlocked if safe.index != target.index]
-            continue
-        break
+            swaps.append(StoreChoice(ACTION_SWAP, mark.index, worst.index, mark, mine, theirs))
+        else:
+            break
+        unlocked = [safe for safe in unlocked if safe.index != worst.index]
     return swaps + sorted(fills, key=lambda choice: choice.source_index, reverse=True)
 
 
@@ -467,7 +420,6 @@ def _swap_by_quantity(
     level: tuple[int, int, int],
     blueprint_priority: bool,
     quantity: Callable[[BagelSlotMark], int | None],
-    auction_card_priority: str = AUCTION_CARD_OFF,
 ) -> StoreChoice | None:
     """同优先级比件数：候选里件数最多的一格，换掉箱内同优先级件数最少的一格。
 
@@ -484,19 +436,16 @@ def _swap_by_quantity(
         level: 箱内最差一格的优先级。
         blueprint_priority: 蓝图优先开关。
         quantity: 读一格件数，读不出为 None。
-        auction_card_priority: 竞拍金卡优先级调整方案。
     """
     tied_results = [
         mark for mark in ordered
-        if mark.item_type in STACKABLE_TYPES
-        and mark.priority(blueprint_priority, auction_card_priority) == level
+        if mark.item_type in STACKABLE_TYPES and mark.priority(blueprint_priority) == level
     ]
     if not tied_results:
         return None
     tied_safes = [
         mark for mark in safes
-        if mark.item_type in STACKABLE_TYPES
-        and mark.priority(blueprint_priority, auction_card_priority) == level
+        if mark.item_type in STACKABLE_TYPES and mark.priority(blueprint_priority) == level
     ]
     known_safes = [(count, mark) for mark in tied_safes if (count := quantity(mark)) is not None]
     if not known_safes:

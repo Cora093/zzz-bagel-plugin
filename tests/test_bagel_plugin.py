@@ -40,17 +40,6 @@ def _plugin_on_sys_path() -> Iterator[None]:
     yield
 
 
-@pytest.fixture
-def empty_work_dir(tmp_path: Path) -> Iterator[Path]:
-    """把工作目录换成一个空目录，用来验证资源不依赖工作目录。"""
-    original = os_utils.get_work_dir()
-    os_utils.set_work_dir(tmp_path)
-    try:
-        yield tmp_path
-    finally:
-        os_utils.set_work_dir(original)
-
-
 class _StubContext:
     """最小上下文：只实现插件用到的主程序接口 ``get_plugin_data_dir``，规则照主程序来。"""
 
@@ -102,7 +91,9 @@ def test_factory_discovered(empty_work_dir: Path) -> None:
     assert Path(info.plugin_dir).resolve() == PLUGIN_DIR.resolve()
 
 
-def test_resources_and_default_routes_survive_work_dir_change(empty_work_dir: Path) -> None:
+def test_resources_and_default_routes_survive_work_dir_change(
+    empty_work_dir: Path, map_layers,
+) -> None:
     """空工作目录下，出生点、默认路线、底图、角标和挂锁模板均从插件目录读取且可校验。"""
     store_module = importlib.import_module('bagel.route.route_store')
     store = store_module.BagelRouteStore(_StubContext())
@@ -114,7 +105,11 @@ def test_resources_and_default_routes_survive_work_dir_change(empty_work_dir: Pa
     assert spawns
     hard = [spawn.spawn_id for spawn in spawns if spawn.map_id == '黑水基地' and spawn.appears_in('困难')]
     assert hard == ['blackwater_maintenance_tops', 'blackwater_maintenance_sewer', 'blackwater_maintenance_d23']
-    assert all(spawn.appears_in(None) for spawn in spawns)
+    normal = [spawn for spawn in spawns if not spawn.rally_only]
+    rally = [spawn for spawn in spawns if spawn.rally_only]
+    assert {spawn.spawn_id for spawn in rally} == {'suburb_rally_south', 'janus_commercial_walk'}
+    assert all(spawn.appears_in(None) for spawn in normal)
+    assert all(not spawn.appears_in('高危') and spawn.appears_in('高危', rally=True) for spawn in rally)
 
     catalog = store.load_catalog()
     assert catalog.routes and catalog.validate_run_selection('雅努斯幻境') > 0
@@ -123,8 +118,12 @@ def test_resources_and_default_routes_survive_work_dir_change(empty_work_dir: Pa
     with pytest.raises(store_module.BagelRouteConfigError, match='不存在或已损坏'):
         catalog.validate_run_selection('雅努斯幻境')
 
-    locator = importlib.import_module('bagel.vision.map_locator')
-    assert locator.load_map_locators()
+    manifest = PLUGIN_DIR / 'assets/game_data/map_locator/layers.json'
+    layers = json.loads(manifest.read_text(encoding='utf-8'))['layers']
+    assert map_layers and all(layer.image_path.is_relative_to(PLUGIN_DIR) for layer in map_layers)
+    assert {layer.name: layer.origin for layer in map_layers} == {
+        f"{layer['map_id']}/{layer['name']}": tuple(layer['origin']) for layer in layers
+    }
 
     vision = importlib.import_module('bagel.vision.item_vision')
     assert Path(vision._badge_dir()).is_relative_to(PLUGIN_DIR.resolve())
@@ -151,7 +150,7 @@ def test_load_only_requested_map(tmp_path: Path) -> None:
 
 def _zip_plugin(target_zip: Path) -> Path:
     """把插件目录打成商店风格的 zip：包根就是插件目录名。"""
-    with zipfile.ZipFile(target_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(target_zip, 'w') as zf:
         for path in sorted(PLUGIN_DIR.rglob('*')):
             if not path.is_file() or '__pycache__' in path.parts:
                 continue

@@ -8,22 +8,23 @@ from one_dragon.base.operation.application.application_config import Application
 
 from .const import APP_ID
 from .defs import (
-    AUCTION_CARD_MODES,
-    AUCTION_CARD_OFF,
-    AUCTION_CARD_PURPLE_MATERIAL,
-    AUCTION_CARD_SKIP,
     CLEAN_MODE_CUSTOM,
     CLEAN_MODE_DEFAULT,
+    CLEAN_OTHER_TYPES,
     CLEAN_QUALITIES,
     CLEAN_TYPES,
     DEFAULT_CLEAN_FILTER_GROUPS,
     DEFAULT_DIFFICULTY,
     DEFAULT_LOW_PRIORITY_ITEMS,
     DEFAULT_MODE,
+    DEFAULT_RALLY_MAP_MODES,
+    DEFAULT_SELL_ITEMS,
+    DEFAULT_SELL_MODE,
     DIFFICULTIES,
     DIFFICULTY_HARD,
     DIFFICULTY_HAZARD,
     DIFFICULTY_NORMAL,
+    ITEM_QUALITIES,
     KEYCARD_BUY_LIMIT_DEFAULT,
     KEYCARD_BUY_LIMIT_MAX,
     KEYCARD_DIFFICULTY,
@@ -34,23 +35,41 @@ from .defs import (
     MAP_BLACKWATER,
     MAP_JANUS,
     MAP_OUTSKIRTS,
+    MAP_RALLY,
     MAPS,
+    MAX_RUN_HOURS,
+    MIN_RUN_HOURS,
     MODE_DEFAULT_MAPS,
     MODE_KEYCARD,
+    MODE_RALLY,
     MODE_RUN,
     MODES,
+    RALLY_ACTION_KEYCARD,
+    RALLY_ACTION_RUN,
+    RALLY_ACTIONS,
+    RALLY_DIFFICULTY,
+    SELL_MODE_SAFE,
+    SELL_MODE_WAREHOUSE,
+    SELL_MODES,
+    SELL_TYPES,
+    STOP_MODE_CLOCK,
+    STOP_MODE_DURATION,
+    STOP_MODE_OFF,
+    STOP_MODES,
 )
+from .time_limit import format_clock, parse_clock
 
 STRATEGY_DEFAULTS: dict[str, object] = {
     'max_consecutive_failures': 5,
     'blueprint_priority': True,
     'low_priority_items': {},
     'low_priority_mode': CLEAN_MODE_DEFAULT,
-    'auction_card_priority': AUCTION_CARD_OFF,
     'skip_low_yield': False,
     'auto_clean_warehouse': True,
+    'sell_mode': DEFAULT_SELL_MODE,
     'sell_interval': 5,
     'clean_mode': CLEAN_MODE_DEFAULT,
+    'auto_craft_disk': False,
 }
 """折叠在设置页策略分组里的设置的默认值；键同时是配置键和 ``BagelConfig`` 的属性名。
 
@@ -66,6 +85,43 @@ class BagelCleanStep:
     qualities: tuple[str, ...]
 
 
+def scope_groups(steps: list[BagelCleanStep]) -> list[BagelCleanStep]:
+    """合并已填完整步骤的范围，不产生跨步骤的额外类型与品质组合。"""
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for item_type in CLEAN_TYPES:
+        qualities = tuple(
+            quality
+            for quality in ITEM_QUALITIES.get(item_type, CLEAN_QUALITIES)
+            if any(
+                item_type in step.types and quality in step.qualities for step in steps
+            )
+        )
+        if qualities:
+            groups.setdefault(qualities, []).append(item_type)
+    return [
+        BagelCleanStep(tuple(types), qualities) for qualities, types in groups.items()
+    ]
+
+
+def sell_items_from_steps(steps: list[BagelCleanStep]) -> dict[str, tuple[str, ...]]:
+    """把仓库「其他」拆成独立类型，每种物品只保留支持的品质。"""
+    result: dict[str, tuple[str, ...]] = {}
+    for item_type in SELL_TYPES:
+        warehouse_type = '其他' if item_type in CLEAN_OTHER_TYPES else item_type
+        qualities = tuple(
+            quality
+            for quality in ITEM_QUALITIES[item_type]
+            if any(warehouse_type in step.types and quality in step.qualities for step in steps)
+        )
+        if qualities:
+            result[item_type] = qualities
+    return result
+
+
+class EmptySaleScopeError(ValueError):
+    """自定义出售范围内没有可选品质。"""
+
+
 class BagelConfig(ApplicationConfig):
     """贝果运行上限、入箱和仓库清理设置；按账号、应用组隔离。"""
 
@@ -75,7 +131,7 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def mode(self) -> str:
-        """运行模式：run 跑刀，keycard 开房卡；默认跑刀，旧配置缺项也按跑刀。"""
+        """运行模式：run 跑刀，keycard 开房卡，rally 拉力模式；默认跑刀，旧配置缺项也按跑刀。"""
         value = self.get('mode', DEFAULT_MODE)
         if value not in MODES:
             return DEFAULT_MODE
@@ -92,6 +148,59 @@ class BagelConfig(ApplicationConfig):
     def is_keycard(self) -> bool:
         """当前是否为开房卡模式。"""
         return self.mode == MODE_KEYCARD
+
+    @property
+    def is_rally(self) -> bool:
+        """当前是否为拉力模式。"""
+        return self.mode == MODE_RALLY
+
+    @property
+    def rally_map_modes(self) -> dict[str, tuple[str, ...]]:
+        """拉力模式每张地图的执行策略：含 ``run``／``keycard``，空元组表示跳过。"""
+        raw = self.get('rally_map_modes', None)
+        if raw is None:
+            return {map_id: DEFAULT_RALLY_MAP_MODES[map_id] for map_id in MAPS}
+        if type(raw) is not dict:
+            return dict.fromkeys(MAPS, ())
+        result: dict[str, tuple[str, ...]] = {}
+        for map_id in MAPS:
+            actions = raw.get(map_id, ())
+            if type(actions) in (list, tuple):
+                result[map_id] = tuple(action for action in RALLY_ACTIONS if action in actions)
+            else:
+                result[map_id] = ()
+        return result
+
+    @rally_map_modes.setter
+    def rally_map_modes(self, value: dict[str, tuple[str, ...] | list[str]]) -> None:
+        """保存拉力模式各图策略；允许每图同时开启跑刀与开房卡，空列表表示跳过。"""
+        _check_rally_map_modes(value)
+        self.update('rally_map_modes', {
+            map_id: [action for action in RALLY_ACTIONS if action in value.get(map_id, ())]
+            for map_id in MAPS
+        })
+
+    @property
+    def rally_run_maps(self) -> tuple[str, ...]:
+        """拉力模式下启用了跑刀的地图。"""
+        modes = self.rally_map_modes
+        return tuple(map_id for map_id in MAPS if RALLY_ACTION_RUN in modes[map_id])
+
+    @property
+    def rally_keycard_maps(self) -> tuple[str, ...]:
+        """拉力模式下启用了开房卡的地图。"""
+        modes = self.rally_map_modes
+        return tuple(map_id for map_id in MAPS if RALLY_ACTION_KEYCARD in modes[map_id])
+
+    @property
+    def uses_keycard(self) -> bool:
+        """当前配置是否会用到开房卡（开房卡模式，或拉力模式中至少一张图启用了开房卡）。"""
+        return self.is_keycard or (self.is_rally and bool(self.rally_keycard_maps))
+
+    @property
+    def entry_map_name(self) -> str:
+        """选图页要点击并核对的入口名称：拉力模式为「拉力调查模式」，其余为所选地图。"""
+        return MAP_RALLY if self.is_rally else self.map_name
 
     @property
     def map_name(self) -> str:
@@ -197,7 +306,9 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def run_difficulty(self) -> str:
-        """本次实际进入的难度：开房卡固定高危，跑刀按 ``difficulty``。"""
+        """本次实际进入的难度：开房卡与拉力模式固定高危，跑刀按 ``difficulty``。"""
+        if self.is_rally:
+            return RALLY_DIFFICULTY
         return KEYCARD_DIFFICULTY if self.is_keycard else self.difficulty
 
     @property
@@ -224,15 +335,63 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def max_success_rounds(self) -> int:
-        """成功多少局后结束；0 不限制成功局数。"""
+        """成功多少局后结束；0 不限制成功局数。启用时间结束条件时这一项不参与判定。"""
         return self.get('max_success_rounds', 1)
 
     @max_success_rounds.setter
     def max_success_rounds(self, value: int) -> None:
         """保存成功局数上限。"""
+        self.check_success_rounds(value)
+        self.update('max_success_rounds', value)
+
+    @staticmethod
+    def check_success_rounds(value: object) -> None:
+        """设置页加载、保存和正式启动使用同一局数范围。"""
         if type(value) is not int or not 0 <= value <= 1000:
             raise ValueError('max_success_rounds 必须是 0 至 1000 的整数')
-        self.update('max_success_rounds', value)
+
+    @property
+    def stop_mode(self) -> str:
+        """时间结束条件：``''`` 不启用、``clock`` 指定时刻、``duration`` 运行时长；缺项按不启用。
+
+        两种条件互斥，单一取值就是唯一真源；两张卡都关时存 ``''``，旧配置缺项行为完全不变。
+        """
+        return self._text_mode('stop_mode', STOP_MODE_OFF)
+
+    @stop_mode.setter
+    def stop_mode(self, value: str) -> None:
+        """保存时间结束条件，打开一张卡自动关另一张也走这里。"""
+        if value not in STOP_MODES:
+            raise ValueError(f'stop_mode 只能是不启用、{"、".join(STOP_MODES[1:])}')
+        self.update('stop_mode', value)
+
+    @property
+    def stop_at_time(self) -> str:
+        """指定时刻模式的 ``HH:mm``；不启用时也保存，方便切回卡片时恢复上次输入。"""
+        return self._text_mode('stop_at_time', '')
+
+    @stop_at_time.setter
+    def stop_at_time(self, value: str) -> None:
+        """只接受 ``HH:mm``，写入前归一化成两位时刻。"""
+        clock = parse_clock(value)
+        if clock is None:
+            raise ValueError('stop_at_time 必须是 HH:mm')
+        self.update('stop_at_time', format_clock(*clock))
+
+    @property
+    def max_run_hours(self) -> float:
+        """运行时长模式的小时数；0 表示还没填过，启用时页面填 ``DEFAULT_MAX_RUN_HOURS``。"""
+        value = self.get('max_run_hours', 0.0)
+        if type(value) is bool or type(value) not in (int, float):
+            raise ValueError('max_run_hours 必须是数字')
+        return float(value)
+
+    @max_run_hours.setter
+    def max_run_hours(self, value: float) -> None:
+        """保存运行时长，精确到分钟对应的两位小数。"""
+        if type(value) is bool or not MIN_RUN_HOURS <= value <= MAX_RUN_HOURS:
+            raise ValueError(f'max_run_hours 必须是 {MIN_RUN_HOURS:g} 至 {MAX_RUN_HOURS:g} 小时')
+        self.update('max_run_hours', round(float(value), 2))
 
     @property
     def max_consecutive_failures(self) -> int:
@@ -268,16 +427,18 @@ class BagelConfig(ApplicationConfig):
         value = self.get('low_priority_items', {})
         if type(value) is not dict:
             return value
-        return {name: _low_priority_qualities(raw) for name, raw in value.items()}
+        return {name: _low_priority_qualities(name, raw) for name, raw in value.items()}
 
     @low_priority_items.setter
     def low_priority_items(self, value: dict[str, tuple[str, ...]]) -> None:
         """保存低优先级物品；只接受已知类型和品质，品质为空的类型不保存。"""
         _check_low_priority_items(value)
-        self.update('low_priority_items', {
-            name: [quality for quality in LOW_PRIORITY_QUALITIES if quality in qualities]
-            for name, qualities in value.items() if qualities
-        })
+        items = {}
+        for name, qualities in value.items():
+            valid = [quality for quality in ITEM_QUALITIES[name] if quality in qualities]
+            if valid:
+                items[name] = valid
+        self.update('low_priority_items', items)
 
     @property
     def low_priority_mode(self) -> str:
@@ -314,18 +475,6 @@ class BagelConfig(ApplicationConfig):
         return items
 
     @property
-    def auction_card_priority(self) -> str:
-        """竞拍金卡优先级调整：off 按原优先级，skip 仅安全箱有空位时放入，purple_material 与紫色材料同优先级。"""
-        return self._text_mode('auction_card_priority', str(STRATEGY_DEFAULTS['auction_card_priority']))
-
-    @auction_card_priority.setter
-    def auction_card_priority(self, value: str) -> None:
-        """保存竞拍金卡优先级调整方案。"""
-        if value not in AUCTION_CARD_MODES:
-            raise ValueError(f'auction_card_priority 只能是 {"、".join(AUCTION_CARD_MODES)}')
-        self.update('auction_card_priority', value)
-
-    @property
     def skip_low_yield(self) -> bool:
         """是否跳过低出货容器：机械保险箱和数据机箱不超过 3 格、公文包不超过 1 格；缺项关闭。"""
         return self.get('skip_low_yield', STRATEGY_DEFAULTS['skip_low_yield'])
@@ -350,8 +499,25 @@ class BagelConfig(ApplicationConfig):
         self.update('auto_clean_warehouse', value)
 
     @property
+    def sell_mode(self) -> str:
+        """出售模式：safe 仅卖本局安全箱物品和撤离奖励，warehouse 保留旧版批量出售。"""
+        return self._text_mode('sell_mode', str(STRATEGY_DEFAULTS['sell_mode']))
+
+    @sell_mode.setter
+    def sell_mode(self, value: str) -> None:
+        """保存出售模式。"""
+        if value not in SELL_MODES:
+            raise ValueError(f'sell_mode 只能是 {" 或 ".join(SELL_MODES)}')
+        self.update('sell_mode', value)
+
+    @property
+    def is_warehouse_sell(self) -> bool:
+        """当前是否使用「批量出售」。"""
+        return self.sell_mode == SELL_MODE_WAREHOUSE
+
+    @property
     def sell_interval(self) -> int:
-        """本任务多少次非空入仓后出售；失败局带回物资也计入。"""
+        """批量出售模式：每入仓多少次批量出售一次；仅 sell_mode == warehouse 时生效。"""
         return self.get('sell_interval', STRATEGY_DEFAULTS['sell_interval'])
 
     @sell_interval.setter
@@ -362,8 +528,20 @@ class BagelConfig(ApplicationConfig):
         self.update('sell_interval', value)
 
     @property
+    def auto_craft_disk(self) -> bool:
+        """是否自动合成高速迷宫存盘：本次运行累计带出并入仓满 3 张数据存盘后一键合成；旧配置缺项默认关闭。"""
+        return self.get('auto_craft_disk', STRATEGY_DEFAULTS['auto_craft_disk'])
+
+    @auto_craft_disk.setter
+    def auto_craft_disk(self, value: bool) -> None:
+        """保存自动合成高速迷宫存盘开关。"""
+        if type(value) is not bool:
+            raise ValueError('auto_craft_disk 必须是布尔值')
+        self.update('auto_craft_disk', value)
+
+    @property
     def clean_mode(self) -> str:
-        """default 用两步默认方案；custom 按 clean_steps 顺序多次出售。"""
+        """default 用当前出售模式的默认范围；custom 按当前模式的自定义范围出售。"""
         return self._text_mode('clean_mode', str(STRATEGY_DEFAULTS['clean_mode']))
 
     @clean_mode.setter
@@ -372,6 +550,48 @@ class BagelConfig(ApplicationConfig):
         if value not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
             raise ValueError('clean_mode 只能是 default 或 custom')
         self.update('clean_mode', value)
+
+    @property
+    def sell_items(self) -> dict[str, tuple[str, ...]]:
+        """自定义出售范围：类型 -> 选中的品质，按 C B A S Z 排序；只卖本局带出物品。
+
+        未保存 ``sell_items`` 时沿用旧 ``clean_steps`` 中各类型已选的品质。
+        手改成非对象时原样返回，启动校验会拦下。
+        """
+        raw = self.get('sell_items', None)
+        if raw is None:
+            try:
+                return sell_items_from_steps(self.clean_steps)
+            except ValueError:
+                return {}
+        if type(raw) is not dict:
+            return raw
+        return {name: _item_qualities(name, raw_q) for name, raw_q in raw.items()}
+
+    @sell_items.setter
+    def sell_items(self, value: dict[str, tuple[str, ...]]) -> None:
+        """按类型校验并保存本局出售范围，品质为空的类型不保存。"""
+        _check_sell_items(value)
+        self.update('sell_items', {
+            name: [quality for quality in ITEM_QUALITIES[name] if quality in qualities]
+            for name, qualities in value.items() if qualities
+        })
+
+    @property
+    def active_sell_items(self) -> dict[str, tuple[str, ...]]:
+        """运行时实际使用的本局出售范围：默认方案为 ``DEFAULT_SELL_ITEMS``，自定义方案为 ``sell_items``。
+
+        用到开房卡的模式去掉 ``KEYCARD_KEEP_TYPES``（门禁卡），防止卖掉要用的卡。
+        """
+        if self.clean_mode == CLEAN_MODE_CUSTOM:
+            raw = self.sell_items
+            items = dict(raw) if type(raw) is dict else {}
+        else:
+            items = dict(DEFAULT_SELL_ITEMS)
+        if self.uses_keycard:
+            for name in KEYCARD_KEEP_TYPES:
+                items.pop(name, None)
+        return items
 
     @property
     def clean_steps(self) -> list[BagelCleanStep]:
@@ -391,17 +611,18 @@ class BagelConfig(ApplicationConfig):
     def clean_filter_groups(self) -> tuple[tuple[str, ...], ...]:
         """每步快速选择要点中的区域名，默认与自定义都保留步骤边界。
 
-        开房卡模式去掉 ``KEYCARD_KEEP_TYPES`` 里的类型；去掉后一步不剩任何类型时整步跳过，
+        用到门禁卡的模式去掉 ``KEYCARD_KEEP_TYPES`` 里的类型；去掉后一步不剩任何类型时整步跳过，
         不能只留品质，否则会卖掉该品质的全部类型。
         """
         if self.clean_mode != CLEAN_MODE_CUSTOM:
             return DEFAULT_CLEAN_FILTER_GROUPS
-        steps = self.clean_steps
-        if self.is_keycard:
+        # 按原顺序逐步过滤，混合步骤中的门禁卡只保留实际存在的品质。
+        steps = [group for step in self.clean_steps for group in scope_groups([step])]
+        if self.uses_keycard:
             steps = [
                 BagelCleanStep(tuple(name for name in step.types if name not in KEYCARD_KEEP_TYPES), step.qualities)
                 for step in steps
-                if not step.types or any(name not in KEYCARD_KEEP_TYPES for name in step.types)
+                if any(name not in KEYCARD_KEEP_TYPES for name in step.types)
             ]
         return tuple(
             tuple(f'筛选-{name}' for name in (*step.types, *step.qualities))
@@ -409,12 +630,12 @@ class BagelConfig(ApplicationConfig):
         )
 
     def keycard_skipped_steps(self) -> list[int]:
-        """开房卡模式下因只含门禁卡而整步跳过的自定义步骤序号（从 1 起）。"""
-        if not self.is_keycard or self.clean_mode != CLEAN_MODE_CUSTOM:
+        """用到门禁卡的模式下因只含门禁卡而整步跳过的自定义步骤序号（从 1 起）。"""
+        if not self.uses_keycard or self.clean_mode != CLEAN_MODE_CUSTOM:
             return []
         return [
             index for index, step in enumerate(self.clean_steps, start=1)
-            if step.types and all(name in KEYCARD_KEEP_TYPES for name in step.types)
+            if all(name in KEYCARD_KEEP_TYPES for name in step.types) and scope_groups([step])
         ]
 
     def _parse_step(self, value: object) -> BagelCleanStep:
@@ -456,7 +677,13 @@ class BagelConfig(ApplicationConfig):
         problem = self.stored_mode_map_problem()
         if problem is not None:
             raise ValueError(f'{problem}；打开设置页会改回默认值，确认后再运行')
-        if self.is_keycard:
+        if self.is_rally:
+            stored_rally = self.get('rally_map_modes', None)
+            if stored_rally is not None:
+                _check_rally_map_modes(stored_rally)
+            if not self.rally_run_maps and not self.rally_keycard_maps:
+                raise ValueError('拉力模式至少要为一张地图开启跑刀或开房卡')
+        if self.uses_keycard:
             stored = self.get('keycard_rooms', None)
             if stored is not None and (
                 type(stored) is not list or any(type(item) is not str or not item for item in stored)
@@ -465,7 +692,7 @@ class BagelConfig(ApplicationConfig):
             if stored is not None and len(set(stored)) != len(stored):
                 raise ValueError('keycard_rooms 不能重复')
             if not self.keycard_rooms:
-                raise ValueError('开房卡模式还没有选择房间')
+                raise ValueError('开房卡模式还没有选择房间' if self.is_keycard else '拉力模式开启了开房卡，但还没有选择房间')
         reserve = self.get('keycard_reserve', 0)
         if type(reserve) is not int or not 0 <= reserve <= 999:
             raise ValueError('keycard_reserve 必须是 0 至 999 的整数')
@@ -476,12 +703,7 @@ class BagelConfig(ApplicationConfig):
             raise ValueError(f'buy_keycard_limit 必须是 1 至 {KEYCARD_BUY_LIMIT_MAX} 的整数')
         if self.difficulty not in DIFFICULTIES:
             raise ValueError(f'difficulty 只能是 {"、".join(DIFFICULTIES)}')
-        interval = self.sell_interval
-        if type(interval) is not int or not 1 <= interval <= 999:
-            raise ValueError('sell_interval 必须是 1 至 999 的整数')
-        value = self.max_success_rounds
-        if type(value) is not int or not 0 <= value <= 1000:
-            raise ValueError('max_success_rounds 必须是 0 至 1000 的整数')
+        self.check_success_rounds(self.max_success_rounds)
         failures = self.max_consecutive_failures
         if type(failures) is not int or not 1 <= failures <= 10:
             raise ValueError('max_consecutive_failures 必须是 1 至 10 的整数')
@@ -490,28 +712,54 @@ class BagelConfig(ApplicationConfig):
         _check_low_priority_items(self.get('low_priority_items', {}))
         if self.low_priority_mode not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
             raise ValueError('low_priority_mode 只能是 default 或 custom')
-        if self.auction_card_priority not in AUCTION_CARD_MODES:
-            raise ValueError(f'auction_card_priority 只能是 {"、".join(AUCTION_CARD_MODES)}')
         if type(self.skip_low_yield) is not bool:
             raise ValueError('skip_low_yield 必须是布尔值')
         if type(self.auto_clean_warehouse) is not bool:
             raise ValueError('auto_clean_warehouse 必须是布尔值')
+        if type(self.auto_craft_disk) is not bool:
+            raise ValueError('auto_craft_disk 必须是布尔值')
+        if self.sell_mode not in SELL_MODES:
+            raise ValueError(f'sell_mode 只能是 {" 或 ".join(SELL_MODES)}')
         if self.clean_mode not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
             raise ValueError('clean_mode 只能是 default 或 custom')
-        steps = self.clean_steps
-        for step in steps:
-            if any(name not in CLEAN_TYPES for name in step.types):
-                raise ValueError('清理类型不在快速选择里')
-            if any(name not in CLEAN_QUALITIES for name in step.qualities):
-                raise ValueError('清理品质不在快速选择里')
-            if len(set(step.types)) != len(step.types) or len(set(step.qualities)) != len(step.qualities):
-                raise ValueError('清理筛选不能重复')
-        if (
-            self.auto_clean_warehouse
-            and self.clean_mode == CLEAN_MODE_CUSTOM
-            and (not steps or any(not step.types or not step.qualities for step in steps))
-        ):
-            raise ValueError('自定义出售每一步都要同时选择类型和品质')
+        if self.is_warehouse_sell and (type(self.sell_interval) is not int or not 1 <= self.sell_interval <= 999):
+            raise ValueError('sell_interval 必须是 1 至 999 的整数')
+        self._validate_stop_condition()
+        if self.auto_clean_warehouse and self.clean_mode == CLEAN_MODE_CUSTOM:
+            self.validate_sale_scope(warehouse=self.is_warehouse_sell)
+
+    def validate_sale_scope(self, *, warehouse: bool) -> None:
+        """仅在从旧步骤推导本局范围时校验旧格式，独立保存后两个范围互不影响。"""
+        if warehouse or (self.get('sell_items', None) is None and self.get('clean_steps', None) is not None):
+            steps = self.clean_steps
+            if not steps or any(not step.types or not step.qualities for step in steps):
+                raise ValueError('自定义出售每一步都要同时选择类型和品质')
+            for step in steps:
+                self._step_dict(step)
+            scope = scope_groups(steps) if warehouse else self.sell_items
+            if not scope:
+                raise EmptySaleScopeError('自定义出售还没选要卖的品质')
+        else:
+            _check_sell_items(self.get('sell_items', {}), allow_legacy_keycard=True)
+            if not any(self.sell_items.values()):
+                raise EmptySaleScopeError('自定义出售还没选要卖的品质')
+
+    def _validate_stop_condition(self) -> None:
+        """结束条件只校验当前选中的那一种；未选中模式下保留的输入不参与校验。"""
+        mode = self.get('stop_mode', STOP_MODE_OFF)
+        if type(mode) is not str or mode not in STOP_MODES:
+            raise ValueError('stop_mode 只能是不启用、clock、duration')
+        if mode == STOP_MODE_CLOCK:
+            stored = self.get('stop_at_time', '')
+            if type(stored) is not str or parse_clock(stored) is None:
+                raise ValueError('指定时刻结束要填 HH:mm 的停止时刻，例如 22:00')
+        elif mode == STOP_MODE_DURATION:
+            stored = self.get('max_run_hours', 0.0)
+            if (
+                type(stored) is bool or type(stored) not in (int, float)
+                or not MIN_RUN_HOURS <= stored <= MAX_RUN_HOURS
+            ):
+                raise ValueError(f'运行时长结束要填 {MIN_RUN_HOURS:g} 至 {MAX_RUN_HOURS:g} 小时')
 
 
 class BagelMode(Enum):
@@ -519,6 +767,7 @@ class BagelMode(Enum):
 
     RUN = ConfigItem('跑刀', MODE_RUN, '按路线开箱，把物品带出来卖钱')
     KEYCARD = ConfigItem('开房卡', MODE_KEYCARD, '用仓库里的门禁卡开房间，适合补图鉴')
+    RALLY = ConfigItem('拉力模式', MODE_RALLY, '三图随机入场，按各图配置跑刀或开房卡')
 
 
 class BagelMap(Enum):
@@ -537,23 +786,31 @@ class BagelDifficulty(Enum):
     NORMAL = ConfigItem('常规', DIFFICULTY_NORMAL)
 
 
-class BagelCleanMode(Enum):
-    """清理方案。默认分两步保留金色蓝图，自定义按已保存的步骤出售。"""
+class BagelSellMode(Enum):
+    """自动出售方式：默认仅卖本局，同时保留旧版批量出售模式。"""
 
-    DEFAULT = ConfigItem('默认', CLEAN_MODE_DEFAULT, '贵重物品、战术棱镜卖 C/B/A/S；其他只卖 C/B/A')
+    SAFE = ConfigItem('仅卖本局', SELL_MODE_SAFE, '入仓前只卖本局安全箱物品和撤离奖励')
+    WAREHOUSE = ConfigItem('批量出售', SELL_MODE_WAREHOUSE, '入仓后按间隔出售仓库中符合条件的物品')
+
+
+class BagelCleanMode(Enum):
+    """出售范围方案。"""
+
+    DEFAULT = ConfigItem('默认', CLEAN_MODE_DEFAULT, '按当前出售方式的默认范围出售')
     CUSTOM = ConfigItem('自定义', CLEAN_MODE_CUSTOM, '按每种类型点选的品质出售')
 
 
-class BagelAuctionCardPriority(Enum):
-    """竞拍金卡优先级调整方案。"""
-
-    OFF = ConfigItem('关闭', AUCTION_CARD_OFF, '按原金色品质优先级入箱')
-    SKIP = ConfigItem('不拾取', AUCTION_CARD_SKIP, '仅在安全箱有空位时放入，不替换箱内物品')
-    PURPLE_MATERIAL = ConfigItem(
-        '与紫色材料相同优先级',
-        AUCTION_CARD_PURPLE_MATERIAL,
-        '与紫色材料同等优先级，并沿用低优先级设置',
-    )
+def _check_rally_map_modes(value: object) -> None:
+    """拉力模式各图配置必须是「已知地图 -> 已知执行方式列表」的对象。"""
+    if type(value) is not dict:
+        raise ValueError('rally_map_modes 必须是对象')
+    for map_id, actions in value.items():
+        if map_id not in MAPS:
+            raise ValueError(f'拉力模式包含未知地图：{map_id}')
+        if type(actions) not in (list, tuple) or any(action not in RALLY_ACTIONS for action in actions):
+            raise ValueError(f'拉力模式 {map_id} 的策略只能包含 {"、".join(RALLY_ACTIONS)}')
+        if len(set(actions)) != len(actions):
+            raise ValueError(f'拉力模式 {map_id} 的策略不能重复')
 
 
 def _check_low_priority_items(value: object) -> None:
@@ -569,7 +826,7 @@ def _check_low_priority_items(value: object) -> None:
             raise ValueError(f'低优先级物品品质不在可选范围：{qualities}')
 
 
-def _low_priority_qualities(raw: object) -> tuple[str, ...]:
+def _low_priority_qualities(item_type: str, raw: object) -> tuple[str, ...]:
     """把一种类型存下的品质读成有序元组：旧配置的单个上限展开成该档及以下，列表按 C B A S Z 排序。
 
     不认识的值读成空，启动校验看原值会拦下。
@@ -577,7 +834,25 @@ def _low_priority_qualities(raw: object) -> tuple[str, ...]:
     if type(raw) is str:
         if raw not in LOW_PRIORITY_QUALITIES:
             return ()
-        return LOW_PRIORITY_QUALITIES[:LOW_PRIORITY_QUALITIES.index(raw) + 1]
+        raw = LOW_PRIORITY_QUALITIES[:LOW_PRIORITY_QUALITIES.index(raw) + 1]
+    return _item_qualities(item_type, raw)
+
+
+def _check_sell_items(value: object, *, allow_legacy_keycard: bool = False) -> None:
+    """出售范围配置必须是「已知类型 -> 已知品质列表」的对象。"""
+    if type(value) is not dict:
+        raise ValueError('sell_items 必须是对象')
+    for item_type, qualities in value.items():
+        if item_type not in SELL_TYPES:
+            raise ValueError(f'出售物品类型不在可选范围：{item_type}')
+        # 旧设置可能保存门禁卡 C/B/A。读取时只取有效交集，不因过时选项阻断其他有效类型。
+        allowed = CLEAN_QUALITIES if allow_legacy_keycard and item_type == '门禁卡' else ITEM_QUALITIES[item_type]
+        if type(qualities) not in (list, tuple) or any(quality not in allowed for quality in qualities):
+            raise ValueError(f'{item_type}出售品质不在可选范围：{qualities}')
+
+
+def _item_qualities(item_type: str, raw: object) -> tuple[str, ...]:
+    """低优先级与本局出售都只读取该物品实际存在的品质，不把旧配置的低品质升档。"""
     if type(raw) in (list, tuple):
-        return tuple(quality for quality in LOW_PRIORITY_QUALITIES if quality in raw)
+        return tuple(quality for quality in ITEM_QUALITIES.get(item_type, ()) if quality in raw)
     return ()

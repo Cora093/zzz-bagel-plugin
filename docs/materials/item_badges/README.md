@@ -14,7 +14,7 @@ git restore --source=v1.0.0 -- docs/materials/item_badges/warehouse_anticorrosio
 
 不要用 `git show v1.0.0:<路径> > 文件` 导出：PowerShell 的重定向会改写二进制内容。
 
-仓内保留的是局部裁图（`search_result_badge_top.webp`、`result_panel_y245.webp`、`result_panel_y256.webp`）和品质取样图册（`quality_samples.webp`）。
+仓内保留的是局部裁图（`search_result_badge_top.webp`、`result_panel_y245.webp`、`result_panel_y256.webp`、`maze_disk_samples.webp`）和品质取样图册（`quality_samples.webp`）。
 
 ## 仓库源图
 
@@ -103,7 +103,7 @@ git restore --source=v1.0.0 -- docs/materials/item_badges/warehouse_anticorrosio
 | [blueprint.png](../../../bagel/assets/game_data/bagel/item_badges/blueprint.png) | `warehouse_anticorrosion.webp` | `[1488,360,1512,386)` |
 | [valuable_reward.png](../../../bagel/assets/game_data/bagel/item_badges/valuable_reward.png) | `search_result_valuable_reward.webp` | `[1697,272,1721,298)` |
 | [backpack.png](../../../bagel/assets/game_data/bagel/item_badges/backpack.png) | `warehouse_backpack.webp` | `[1280,605,1304,631)` |
-| [event.png](../../../bagel/assets/game_data/bagel/item_badges/event.png) | 局内电子保险箱未选中格（1920×1080 原生 PNG，竞拍金卡） | `[1305,188,1329,212)` |
+| [maze_disk.png](../../../bagel/assets/game_data/bagel/item_badges/maze_disk.png) | [maze_disk_samples.webp](maze_disk_samples.webp)（第 3 格结算仓库安全箱） | `[275,10,299,34)`（原 1080p 截图 `[633,837,657,861)`） |
 
 重建步骤：
 
@@ -115,6 +115,15 @@ git restore --source=v1.0.0 -- docs/materials/item_badges/warehouse_anticorrosio
 不缩放、不掩码、不补边、不锐化、不重新居中。模板均来自真实物品格，不使用详情栏或筛选按钮图标。
 
 蓝图模板取自仓库右侧第二可见行第五格。背包模板选择仓库未选中格，避开黄色边框。两者像素均与上传 PNG 的相同矩形一致，不从录像帧裁取。第二种钻石模板使用录像解码像素，保留其压缩限制，不能称为原始截图模板。
+
+用途：[maze_disk_samples.webp](maze_disk_samples.webp) 作为 `tests/test_maze_disk.py` 的离线正反例回归夹具与 [maze_disk.png](../../../bagel/assets/game_data/bagel/item_badges/maze_disk.png)（24×24）的逐像素裁切源，与同目录 `quality_samples.webp` 定位一致。该图为 520×130 无损 WebP 横向拼图，包含从原生 1920×1080 实机截图无缩放裁出的 4 个 130×130 物品格（每格局部格心 `(65,70)`，不含账号标识）：
+
+1. `[0,0,130,130)`：黑水基地数据机箱结果第 4 格 S 级常规迷宫存盘（原图格心 `(1655,245)`）。
+2. `[130,0,260,130)`：同局拖入局内安全箱第 5 格后的 S 级常规迷宫存盘（原图格心 `(663,898)`，无选中黄框）。
+3. `[260,0,390,130)`：同局结算仓库安全箱第 5 格的 S 级常规迷宫存盘（原图格心 `(683,897)`，[maze_disk.png](../../../bagel/assets/game_data/bagel/item_badges/maze_disk.png) 24×24 模板裁切源）。
+4. `[390,0,520,130)`：同帧局内安全箱第 4 格的 S 级竞拍金卡（三点角标反例，原图格心 `(562,898)`）。
+
+迷宫存盘仅有 S（常规，局内拾取）和 Z（高速，局外由 3 个 S 合成，三合一）两种；局内拾取仅认定 S 级常规迷宫存盘，Z 级不在本素材与局内拾取范围内。
 
 ## 素材范围
 

@@ -1,10 +1,18 @@
 """出货格数与延迟非空登记：区分短时光效与真实揭示。"""
 
+import numpy as np
 from one_dragon.base.geometry.point import Point
 
 from bagel.vision.item_vision import ITEM_TYPE_OTHER, BagelSlotMark
 from bagel.vision.search_progress import BagelSearchProgress
-from bagel.vision.slots import SLOT_EMPTY, SLOT_ITEM, SLOT_LOADING, SLOT_REVEALING
+from bagel.vision.slots import (
+    SLOT_EMPTY,
+    SLOT_ITEM,
+    SLOT_LOADING,
+    SLOT_REVEALING,
+    result_slot_state,
+    slot_state,
+)
 
 
 def test_output_count_waits_for_all_slots_settled() -> None:
@@ -78,3 +86,34 @@ def test_badge_confirmation_known_vs_unmatched_and_flicker() -> None:
     assert _step(flicker, 2.60, [_mark(0, 'S', ITEM_TYPE_OTHER)]) == []
     assert _step(flicker, 3.50, [_mark(0, 'S', ITEM_TYPE_OTHER)]) == []
     assert _step(flicker, 4.20, [_mark(0, 'S', ITEM_TYPE_OTHER)]) != []
+
+
+def _slot_screen(bottom_peak: int, center_high_contrast: bool) -> tuple[np.ndarray, Point]:
+    """构造单格合成画面，精确控制底部采样框峰值与中心区域纹理方差。"""
+    screen = np.full((160, 160, 3), 30, dtype=np.uint8)
+    center = Point(80, 80)
+    if center_high_contrast:
+        screen[48:80, 48:112] = 180
+    screen[center.y + 36, center.x] = bottom_peak
+    return screen, center
+
+
+def test_result_slot_state_thresholds() -> None:
+    """底部方框峰值达到 220 即判有物品，覆盖缩放或偏暗导致的浅灰数字「1」；219 仍留在揭示中。"""
+    loading_screen, center = _slot_screen(39, center_high_contrast=False)
+    assert slot_state(loading_screen, center) == SLOT_LOADING
+    assert result_slot_state(loading_screen, center) == SLOT_LOADING
+
+    empty_screen, center = _slot_screen(60, center_high_contrast=False)
+    assert slot_state(empty_screen, center) == SLOT_EMPTY
+    assert result_slot_state(empty_screen, center) == SLOT_EMPTY
+
+    revealing_screen, center = _slot_screen(219, center_high_contrast=True)
+    assert slot_state(revealing_screen, center) == SLOT_EMPTY
+    assert result_slot_state(revealing_screen, center) == SLOT_REVEALING
+
+    for peak in (220, 238, 255):
+        item_screen, center = _slot_screen(peak, center_high_contrast=True)
+        assert slot_state(item_screen, center) == SLOT_ITEM
+        assert result_slot_state(item_screen, center) == SLOT_ITEM
+
