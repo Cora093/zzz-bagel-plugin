@@ -19,6 +19,7 @@ from bagel.vision.item_vision import (
     ACTION_SWAP,
     ITEM_TYPE_BLUEPRINT,
     ITEM_TYPE_CURRENCY,
+    ITEM_TYPE_EVENT,
     ITEM_TYPE_MATERIAL,
     ITEM_TYPE_MAZE_DISK,
     ITEM_TYPE_OTHER,
@@ -84,7 +85,7 @@ def test_maze_disk_recognized_on_all_three_real_1080p_frames_and_rejects_auction
 
     # 同帧局内安全箱第 4 格：S 级竞拍金卡（三点角标）不得命中迷宫存盘
     assert identify_quality(s3_gold, CELL_CENTER) == 'S'
-    assert identify_type(s3_gold, CELL_CENTER) == ITEM_TYPE_OTHER
+    assert identify_type(s3_gold, CELL_CENTER) == ITEM_TYPE_EVENT
 
 
 def test_maze_disk_excludes_z_and_other_non_s_qualities_from_pickup_elevation() -> None:
@@ -192,8 +193,8 @@ def test_maze_disk_not_low_priority_and_not_stackable() -> None:
         _check_low_priority_items({ITEM_TYPE_MAZE_DISK: ('S',)})
 
 
-def test_maze_disk_badge_zero_false_positives_on_quality_samples() -> None:
-    """69 格既有物品样本图册中不应有任何非存盘格被误判为迷宫存盘。"""
+def test_maze_disk_and_event_badges_zero_false_positives_on_quality_samples() -> None:
+    """69 格既有物品样本图册中不应有任何格被误判为迷宫存盘或活动物品。"""
     sheet = cv2_utils.read_image(str(SAMPLES_DIR / 'quality_samples.webp'))
     assert sheet is not None
     meta = json.loads((SAMPLES_DIR / 'quality_samples.json').read_text(encoding='utf-8'))
@@ -202,4 +203,4 @@ def test_maze_disk_badge_zero_false_positives_on_quality_samples() -> None:
     for sample in samples:
         x1, y1, x2, y2 = sample['atlas_rect']
         cell = sheet[y1:y2, x1:x2]
-        assert identify_type(cell, CELL_CENTER) != ITEM_TYPE_MAZE_DISK, sample
+        assert identify_type(cell, CELL_CENTER) not in (ITEM_TYPE_MAZE_DISK, ITEM_TYPE_EVENT), sample

@@ -27,6 +27,7 @@ from ..vision.item_vision import (
     identify_quality,
     identify_type,
     inspect_occupied,
+    is_auction_gold_card,
     is_low_priority,
     stack_icon_unchanged,
 )
@@ -113,6 +114,7 @@ class BagelStoreSafe(BagelOperation):
         low_priority: Mapping[str, Collection[str]] | None = None,
         low_yield_max: int | None = None,
         low_yield_first_item: tuple[int, str, str] | None = None,
+        auction_card_capped: bool = False,
     ) -> None:
         """按传入的优先级收集当前容器，不关闭面板，也不补做交互。
 
@@ -120,6 +122,7 @@ class BagelStoreSafe(BagelOperation):
             ctx: 运行上下文。
             blueprint_priority: 蓝图是否优先入箱。
             ledger: 本局安全箱物品账本；给定时顺带记录带出的物品，只用于统计日志。
+            auction_card_capped: 达到周上限后，中途跳过竞拍金卡，收尾只填空位。
             low_priority: 低优先级物品（类型 -> 选中的品质），名单内的物品留在结果区。
             low_yield_max: 出货格数上限；给定时，第一次拖拽前数出的出货格数不超过它，
                 就返回「低出货跳过」，不搬运。None 表示不按格数跳过。
@@ -129,7 +132,9 @@ class BagelStoreSafe(BagelOperation):
         """
         super().__init__(ctx, op_name='贝果-装入安全箱', timeout_seconds=self.TOTAL_TIMEOUT_SECONDS)
         self.blueprint_priority: bool = blueprint_priority
-        self.low_priority: Mapping[str, Collection[str]] = low_priority or {}
+        self.low_priority = low_priority
+        self.auction_card_capped = auction_card_capped
+        self.carried_auction_gold_card: bool | None = None
         self.low_yield_max: int | None = low_yield_max
         """还没决定是否按格数跳过时为上限；数清格数或已经拖过一件后为 None。"""
         self.low_yield_first_item: tuple[int, str, str] | None = low_yield_first_item
@@ -195,6 +200,7 @@ class BagelStoreSafe(BagelOperation):
     def handle_init(self) -> None:
         """每次执行清空已装入计数与待核对拖拽。"""
         super().handle_init()
+        self.carried_auction_gold_card = None
         self._paused_usage_time = None
         self._first_pause_start_time = None
         self.moved = 0
@@ -353,7 +359,7 @@ class BagelStoreSafe(BagelOperation):
             return self.round_wait('等待收尾前的新截图复核', wait=0.1)
         if self.last_screenshot_time <= self._finish_frame_time:
             return self.round_wait('等待收尾前的新截图复核', wait=0.1)
-        self._record_safe_items()
+        self.carried_auction_gold_card = record_safe_items(self.ctx, self.last_screenshot, self.ledger)
         deadline = self._check_collection_deadline()
         if deadline is not None:
             return deadline
@@ -398,7 +404,7 @@ class BagelStoreSafe(BagelOperation):
                 self._search_progress.mark_handled(
                     mark.index, '金币跳过', self.operation_usage_time,
                 )
-            elif is_low_priority(mark, self.low_priority):
+            elif is_low_priority(mark, self.low_priority, self.auction_card_capped):
                 self._search_progress.mark_handled(
                     mark.index, '低优先级跳过', self.operation_usage_time,
                 )
@@ -460,6 +466,7 @@ class BagelStoreSafe(BagelOperation):
             self.blueprint_priority,
             stack_target=lambda mark: find_stack_target(screen, mark, safes, self._stack_blocked),
             quantity=lambda mark: read_quantity(self.ctx, screen, mark.center),
+            auction_card_capped=self.auction_card_capped,
         )
         if choice is None:
             self._safe_unknown_rounds = 0
@@ -860,10 +867,6 @@ class BagelStoreSafe(BagelOperation):
             log.warning('贝果搜查未完成：%s；%s', result.status, self._search_progress.summary())
         super().after_operation_done(result)
 
-    def _record_safe_items(self) -> None:
-        """装箱结束时按画面覆盖账本里的安全箱物品；只用于统计日志。"""
-        record_safe_items(self.ctx, self.last_screenshot, self.ledger)
-
     def _drag_item(self, source: Point, destination: Point) -> None:
         """先按住再移动，给游戏时间抓起物品，避免拖成结果列表滚动。"""
         self._panel_guard.reset()
@@ -902,21 +905,20 @@ class BagelStoreSafe(BagelOperation):
         return self._result_centers
 
 
-def record_safe_items(ctx: ZContext, screen: MatLike, ledger: BagelSafeLedger | None) -> None:
-    """记下安全箱各格的类型和品质，只读红色物品的数量；只用于统计日志。
-
-    搜查面板和局内背包页的安全箱位置相同，两处共用。
-    """
-    if ledger is None:
-        return
+def record_safe_items(ctx: ZContext, screen: MatLike, ledger: BagelSafeLedger | None) -> bool | None:
+    """收尾帧直接确认安全箱是否有金卡，无法复核返回 None。账本只用于统计。"""
     try:
         safe = inspect_safe_slots(screen)
         if safe is None:
-            return
-        items: dict[int, tuple[str, str, int | None]] = {}
-        for mark in inspect_occupied(screen, SAFE_SLOT_CENTERS, safe.occupied):
-            quantity = read_quantity(ctx, screen, mark.center) if mark.quality == QUALITY_RED else None
-            items[mark.index] = (mark.item_type, mark.quality, quantity)
-        ledger.slot_items = items
+            return None
+        marks = inspect_occupied(screen, SAFE_SLOT_CENTERS, safe.occupied)
+        if ledger is not None:
+            items: dict[int, tuple[str, str, int | None]] = {}
+            for mark in marks:
+                quantity = read_quantity(ctx, screen, mark.center) if mark.quality == QUALITY_RED else None
+                items[mark.index] = (mark.item_type, mark.quality, quantity)
+            ledger.slot_items = items
+        return any(is_auction_gold_card(mark) for mark in marks)
     except Exception:
         log.error('记录安全箱物品失败，本次不计入统计', exc_info=True)
+        return None
