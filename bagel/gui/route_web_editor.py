@@ -788,11 +788,11 @@ class BagelRouteEditor(QObject):
         data = None
         if ok and isinstance(global_xy, tuple):
             data = {'layer': layer_name, 'x': round(global_xy[0]), 'y': round(global_xy[1])}
-        self._set_status(message, error=data is None)
         call_obj = self._locate_call
         self._locate_call = None
-        if call_obj is not None:
-            call_obj.finish({'ok': data is not None, 'message': message, 'data': data})
+        result = {'ok': data is not None, 'message': message, 'data': data}
+        if call_obj is not None and call_obj.finish(result):
+            self._set_status(message, error=data is None)
 
     # ---------- 试跑 ----------
 

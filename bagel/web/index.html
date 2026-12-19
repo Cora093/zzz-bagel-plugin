@@ -452,7 +452,8 @@ async function call(cmd, payload) {
     const message = (result && result.message) || '';
     if (message) {
       setTopStatus(message, !ok);
-      notify(message, !ok);
+      // 单次定位成功后还要校验草稿和地图，由 locatePoint 合并提示。
+      if (!ok || cmd !== 'locate') notify(message, !ok);
     }
     return { ok, message, data: result && result.data !== undefined ? result.data : null };
   } catch (error) {
@@ -675,14 +676,39 @@ async function locatePoint(index) {
     notify('定位期间路线或节点已改变，请重新定位');
     return;
   }
+  const anchor = getSpawn(groupIdOf(savedRoute()));
+  const routeMap = anchor ? anchor.map_id : state.activeMap;
+  const { x, y, layer } = result.data || {};
+  const hit = typeof layer === 'string' && state.byName[layer];
+  const hasCoords = Number.isFinite(x) && Number.isFinite(y);
+  // 服务端消息包含完整分层、坐标和匹配分数。缺少分层时用返回的数据补齐。
+  let detail = result.message || '';
+  if (typeof layer === 'string' && layer && !detail.includes(layer)) {
+    const position = hasCoords ? layer + ' · 坐标 (' + x + ', ' + y + ')' : layer;
+    detail = detail ? position + ' · ' + detail : position;
+  }
+  const valid = hit && hit.map_id && hasCoords;
+  if (!valid || hit.map_id !== routeMap) {
+    const reason = valid ? '地图不符' : '分层或坐标无效';
+    notify('路线地图为' + routeMap + '，定位结果为' + (detail || '未知')
+      + '，' + reason + '，未修改节点', true);
+    return;
+  }
   recordHistory();
   const point = draft.points[index];
-  point.x = result.data.x;
-  point.y = result.data.y;
-  if (state.byName[result.data.layer]) point.layer = result.data.layer;
+  point.x = x;
+  point.y = y;
+  point.layer = layer;
   state.selectedPoint = index;
+  // 持续定位可能已切到别的楼层，即使选中点和分层没变也要切回来。
+  const mapChanged = state.activeMap !== routeMap;
+  const before = state.activeFloor;
+  state.activeMap = routeMap;
+  showFloorOf(layer);
+  if (mapChanged || state.activeFloor !== before) renderMapTabs();
+  panIntoView(x, y);
   afterEdit();
-  notify('第 ' + (index + 1) + ' 点已定位到 (' + point.x + ', ' + point.y + ')，保存后生效');
+  notify('第 ' + (index + 1) + ' 点已定位到 ' + detail + '，保存后生效');
 }
 
 // ---------- 选择 ----------
@@ -1138,6 +1164,18 @@ function focusRoute() {
   state.autoFit = true;
   fitMap();
   draw();
+}
+
+// 只把视野外的节点移到画布中心，保留当前缩放。
+function panIntoView(x, y) {
+  const screen = globalToScreen(x, y);
+  const { width, height } = wrap.getBoundingClientRect();
+  if (!screen || !width || !height) return;
+  const [sx, sy] = screen;
+  if (sx >= 0 && sx < width && sy >= 0 && sy < height) return;
+  state.autoFit = false;
+  state.offsetX += width / 2 - sx;
+  state.offsetY += height / 2 - sy;
 }
 
 function zoomMap(factor) {

@@ -603,8 +603,16 @@ def validate_route_name(name: str) -> str:
     return name
 
 
+def check_route_map(route: BagelRoute, map_id: str) -> str | None:
+    """路线可以跨层，所有点都必须在绑定的地图上。读取旧路线时不做此检查，以便修正。"""
+    for index, point in enumerate(route.points, start=1):
+        if map_id_of(point.layer) != map_id:
+            return f'第 {index} 点分层 {point.layer} 不在路线地图 {map_id} 上'
+    return None
+
+
 def check_route_start(route: BagelRoute, spawn: BagelSpawnPoint) -> str | None:
-    """检查路线首点能否从出生点开始执行。
+    """检查路线能否从出生点开始执行，且全程在同一张地图上。
 
     首点必须是途径点，与出生点在同一完整分层，且位于出生点识别半径内。
 
@@ -625,7 +633,7 @@ def check_route_start(route: BagelRoute, spawn: BagelSpawnPoint) -> str | None:
     distance = spawn.distance_to(first.x, first.y)
     if distance > spawn.radius:
         return f'首点距{spawn.name} {distance:.0f}px，超出识别半径 {spawn.radius:.0f}px'
-    return None
+    return check_route_map(route, spawn.map_id)
 
 
 def check_run_points(route: BagelRoute) -> str | None:

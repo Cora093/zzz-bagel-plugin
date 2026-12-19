@@ -40,6 +40,7 @@ from .route_model import (
     BagelSpawnPoint,
     check_entry_segment,
     check_room_segment,
+    check_route_map,
     check_route_start,
     check_run_points,
     join_keycard_route,
@@ -549,7 +550,7 @@ class BagelRouteStore:
             BagelRouteConfigError: 路线不存在，或入口段所属房间没有可用房间段。
         """
         route = self.load_route(ref)
-        problem = check_run_points(route)
+        problem = check_route_map(route, self._start_anchor(route).map_id) or check_run_points(route)
         if problem is not None:
             raise BagelRouteConfigError(f'路线「{route.name}」无法试跑：{problem}')
         if not route.is_entry_segment or route.keycard is None:
