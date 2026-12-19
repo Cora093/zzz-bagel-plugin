@@ -70,6 +70,8 @@ class PlannedSaleSlot:
     item_type: str
     """识别到的物品类型（``SELL_TYPES`` 内）。"""
 
+    feature: int | None = None
+
     @property
     def label(self) -> str:
         """两栏各自从第 1 格开始显示。"""

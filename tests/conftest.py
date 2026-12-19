@@ -133,3 +133,9 @@ def screen_areas() -> dict[tuple[str, str], dict]:
         for area in data['area_list']:
             areas[(data['screen_name'], area['area_name'])] = area
     return areas
+
+
+@pytest.fixture(autouse=True)
+def _isolate_protected_items(tmp_path, monkeypatch):
+    """测试不读写玩家的保护名单。"""
+    monkeypatch.setattr('bagel.vision.protection.get_plugin_data_dir', lambda ctx: tmp_path)

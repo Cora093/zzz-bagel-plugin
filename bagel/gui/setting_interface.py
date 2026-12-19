@@ -111,6 +111,7 @@ from ..defs import (
     STOP_MODE_OFF,
 )
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
+from .protection_dialog import manage_icons
 from .setting_widgets import (
     WARN_TEXT_COLORS,
     AdvancedBackButton,
@@ -1658,9 +1659,15 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.sale_disabled_card: SettingCardBase = _row_card(
             FluentIcon.TAG, '自动出售已关闭', '在主设置页「运行设置」中开启后可配置出售方式与范围', parent, [],
         )
+        manage = PushButton('管理保护名单', parent)
+        manage.clicked.connect(lambda: manage_icons(self.ctx, self))
+        protection = _row_card(
+            FluentIcon.TAG, '指定物品不卖', '名单非空时请选择「仅卖本局」', parent, [manage],
+        )
         self.craft_disk_card: SimpleCardWidget = self._make_craft_disk_card(parent)
         return [
             self.sale_mode_card,
+            protection,
             self.sale_interval_card,
             self.sale_scope_card,
             self.sale_disabled_card,
