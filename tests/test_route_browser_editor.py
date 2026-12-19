@@ -355,6 +355,65 @@ def test_editor_sse_snapshot_runs_on_qt_thread(
         editor.close(wait_ms=None)
 
 
+@pytest.mark.parametrize('initial', ['light', 'dark'])
+def test_editor_follows_effective_theme(
+    qt_app: QApplication, isolated_ctx: Any, monkeypatch: pytest.MonkeyPatch, initial: str,
+) -> None:
+    """首屏、快照和增量事件使用相同亮暗值，自动模式只推送实际变化。"""
+    from qfluentwidgets.common import config
+
+    from bagel.gui import route_web_editor
+
+    settings = config.QConfig()
+    settings.theme = config.Theme(initial.title())
+    monkeypatch.setattr(config, 'qconfig', settings)
+    monkeypatch.setattr(route_web_editor, 'qconfig', settings)
+    editor = route_web_editor.acquire_route_editor(isolated_ctx)
+    editor.start()
+    server = editor._web_server
+    assert server is not None
+
+    def check_page(theme: str) -> None:
+        status, _, page = _request(server.port, 'GET', f'/?token={server.token}')
+        assert status == 200
+        assert f'data-theme="{theme}"'.encode() in page.split(b'<head>')[0]
+        status, _, data = _request(server.port, 'GET', f'/api/state?token={server.token}')
+        assert status == 200
+        assert json.loads(data)['theme'] == theme
+
+    check_page(initial)
+    subscription = server.subscribe_events()
+    assert subscription is not None
+    events, snapshot, _ = subscription
+    assert json.loads(snapshot.split('data: ')[1])['theme'] == initial
+    other = 'light' if initial == 'dark' else 'dark'
+    for effective in (initial, other, other, initial):
+        with patch.object(config.darkdetect, 'theme', return_value=effective.title()):
+            settings.theme = config.Theme.AUTO
+        settings.themeChanged.emit(config.Theme.AUTO)
+    for expected in (other, initial):
+        _, frame = events.get_nowait()
+        assert 'event: theme\n' in frame
+        assert json.loads(frame.split('data: ')[1]) == {'theme': expected}
+    assert events.empty()
+
+    # 后台线程发出的变化要等 Qt 事件循环处理后才广播。
+    settings.theme = config.Theme(other.title())
+    worker = threading.Thread(target=settings.themeChanged.emit, args=(settings.theme,))
+    worker.start()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert events.empty()
+    qt_app.processEvents()
+    _, frame = events.get_nowait()
+    assert json.loads(frame.split('data: ')[1]) == {'theme': other}
+    check_page(other)
+    assert editor._theme_connection
+    assert editor.close()
+    assert not editor._theme_connection
+    settings.themeChanged.emit(config.Theme.AUTO)
+
+
 def test_no_qtwebengine_or_webchannel_imports() -> None:
     """检查直接导入和网页引用，插件的实际导入由 test_modules_importable 覆盖。"""
     forbidden_modules = (

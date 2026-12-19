@@ -22,13 +22,14 @@ from PySide6.QtCore import (
     QTimer,
     QUrl,
     Signal,
+    Slot,
 )
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication
+from qfluentwidgets import isDarkTheme, qconfig
 
 from ..defs import PLUGIN_DIR
 from ..route.route_model import (
-    KIND_COLORS,
     POINT_KINDS,
     SEGMENT_ROOM,
     BagelKeycardRoom,
@@ -166,6 +167,8 @@ class BagelRouteEditor(QObject):
         self._close_timer: QTimer = QTimer(self)
         self._close_timer.setInterval(50)
         self._close_timer.timeout.connect(self._retry_close)
+        self._theme = 'dark' if isDarkTheme() else 'light'
+        self._theme_connection = qconfig.themeChanged.connect(self._on_theme_changed)
 
         app = QCoreApplication.instance()
         if app is not None:
@@ -206,6 +209,7 @@ class BagelRouteEditor(QObject):
         self._web_server = LocalWebServer(
             PLUGIN_DIR,
             state_provider=self.get_state_snapshot,
+            theme_provider=self._current_theme,
             command_handler=self.execute_command,
             event_subscriber=self._subscribe_events,
         )
@@ -246,6 +250,7 @@ class BagelRouteEditor(QObject):
             return True
         if not self._closing:
             self._closing = True
+            QObject.disconnect(self._theme_connection)
             self._cancel_pending_calls('正在关闭编辑器')
             self._stop_web_server()
             self._overlay_timer.stop()
@@ -324,6 +329,23 @@ class BagelRouteEditor(QObject):
 
     # ---------- 状态与事件广播 ----------
 
+    def _current_theme(self) -> str:
+        """首页请求只读缓存，避免 HTTP 线程访问 Qt 或加载路线目录。"""
+        with self._state_lock:
+            return self._theme
+
+    @Slot()
+    def _on_theme_changed(self) -> None:
+        """自动模式的信号参数仍是 AUTO，在 Qt 线程读取已生效的主题。"""
+        if self._closing:
+            return
+        theme = 'dark' if isDarkTheme() else 'light'
+        with self._state_lock:
+            if theme == self._theme:
+                return
+            self._theme = theme
+        self._publish('theme', {'theme': theme})
+
     def _subscribe_events(self) -> EventSubscription | None:
         """在 Qt 主线程中建立订阅和快照，与录制、定位及路线变更串行执行。"""
         result = self.execute_command('_subscribe_events', {})
@@ -399,6 +421,7 @@ class BagelRouteEditor(QObject):
         """生成编辑器完整当前状态，供 ``GET /api/state`` 与 SSE 初始同步使用。"""
         catalog_payload, warning = self._build_catalog_payload()
         with self._state_lock:
+            theme = self._theme
             status = warning if warning is not None else self._status
             status_error = True if warning is not None else self._status_error
             recording = self.recorder is not None
@@ -410,6 +433,7 @@ class BagelRouteEditor(QObject):
             located = dict(self._located) if self._located is not None else None
         return {
             **catalog_payload,
+            'theme': theme,
             'status': status,
             'status_error': status_error,
             'recording': recording,
@@ -1098,12 +1122,12 @@ def close_all_route_editors() -> None:
 
 
 def _key_hints() -> list[dict[str, str]]:
-    """生成顶部栏打点键位说明列表，颜色与画布保持一致。"""
+    """网页按节点类型给键位提示与画布统一配色。"""
     hints = [
-        {'key': key, 'kind': kind, 'label': label, 'color': KIND_COLORS[kind]}
+        {'key': key, 'kind': kind, 'label': label}
         for key, (kind, label) in POINT_KINDS.items()
     ]
-    hints.append({'key': UNDO_KEY_LABEL, 'kind': '', 'label': '删上一个点', 'color': ''})
+    hints.append({'key': UNDO_KEY_LABEL, 'kind': '', 'label': '删上一个点'})
     return hints
 
 
