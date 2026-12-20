@@ -2,8 +2,8 @@
   "id": "bagel",
   "name": "贝果计划",
   "summary": "自动进入贝果计划，按路线开箱，把安全箱里的物品带回仓库，再按设置出售。",
-  "version": "1.2.0",
-  "versionCode": 24,
+  "version": "1.2.1",
+  "versionCode": 25,
   "author": {
     "name": "Cora093、kawayiYokami、PoorKid1112、ShadowLemoon、zephyr-bell、kinggod899、RRRR623、wusaqi、Ada、soupedog、A-nony-mous",
     "url": "https://github.com/Cora093"
