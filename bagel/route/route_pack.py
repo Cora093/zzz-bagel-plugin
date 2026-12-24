@@ -1,0 +1,285 @@
+"""离线纯路线分享包。校验通过后只提交自定义路线、锚点和流程链。"""
+
+import json
+import re
+from copy import deepcopy
+
+from ..defs import PLUGIN_DIR
+from .route_chains import validate_graph
+from .route_model import ROUTE_NAME_LIMIT, BagelRoute, BagelRouteRef
+from .route_presets import PRIVATE_KEYS, STRATEGIES, reject_keys
+from .route_schema import CUSTOM_ID_PATTERN, canonical, digest, envelope, fields
+from .route_store import BagelRouteCatalog, BagelRouteStore, serialized
+
+MAX_PACK_BYTES = 4 * 1024 * 1024
+APP_VERSION = json.loads((PLUGIN_DIR / 'plugin.json').read_bytes())['version']
+FORBIDDEN = (
+    PRIVATE_KEYS
+    | STRATEGIES
+    | {
+        'strategy_defaults',
+        'auto_buy_keycard',
+        'presets',
+        'active_preset_id',
+        'free_mode_snapshot',
+        'enabled_refs',
+        'keycard_rooms',
+        'active_routes',
+        'keycard_routes',
+        'keycard_room',
+        'route_settings',
+        'difficulty',
+        'map',
+        'rally_run_maps',
+        'rally_keycard_maps',
+    }
+)
+
+
+def _version(value: str) -> tuple[int, ...]:
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value):
+        raise ValueError('版本号不合法')
+    return tuple(map(int, value.split('.')))
+
+
+def _unique(pairs: list) -> dict:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError('JSON 键重复')
+    return data
+
+
+def _mode(routes: list[BagelRoute]) -> str:
+    modes = {r.mode for r in routes}
+    return modes.pop() if len(modes) == 1 else 'mixed'
+
+
+def _validate(data: dict, catalog: BagelRouteCatalog) -> BagelRouteCatalog:
+    reject_keys(data, FORBIDDEN)
+    envelope(
+        data,
+        1,
+        {
+            'format',
+            'route_schema_version',
+            'app_min_version',
+            'version',
+            'hash',
+            'map_ids',
+            'mode',
+            'payload',
+        },
+        pack=True,
+    )
+    if (
+        data['format'] != 'bagel-route-pack'
+        or type(data['route_schema_version']) is not int
+        or data['route_schema_version'] != 3
+    ):
+        raise ValueError('不支持的路线包格式')
+    _version(data['version'])
+    if _version(data['app_min_version']) > _version(APP_VERSION):
+        raise ValueError('插件版本过低')
+    payload = data['payload']
+    fields(payload, {'routes', 'anchors', 'chains'})
+    if not all(isinstance(v, list) for v in payload.values()) or not payload['routes']:
+        raise ValueError('路线包内容无效')
+    if digest(payload) != data['hash']:
+        raise ValueError('路线包摘要不一致')
+    assets = BagelRouteCatalog(
+        catalog.spawns, [], {}, rooms=catalog.rooms, chains=payload['chains']
+    )
+    for item in payload['anchors']:
+        fields(
+            item, {'id', 'name', 'x', 'y', 'map_id', 'layer'}, {'note', 'extensions'}
+        )
+        if item['id'] in assets.anchors:
+            raise ValueError('锚点重复')
+        assets.anchors[item['id']] = {k: v for k, v in item.items() if k != 'id'}
+    defaults = {r.route_id for r in catalog.routes if r.source == 'default'}
+    ids = set()
+    for raw in payload['routes']:
+        if not isinstance(raw, dict) or raw.get('schema_version') != 3:
+            raise ValueError('包内路线必须为 v3')
+        route = BagelRoute.from_dict(raw, 'custom')
+        if route.route_id in defaults:
+            route.source = 'default'
+        elif not CUSTOM_ID_PATTERN.fullmatch(route.route_id):
+            raise ValueError('自定义路线标识不合法')
+        if route.route_id in ids:
+            raise ValueError('包内路线标识重复')
+        ids.add(route.route_id)
+        assets.routes.append(route)
+    if not isinstance(data['map_ids'], list):
+        raise ValueError('地图清单必须为数组')
+    if data['mode'] != _mode(assets.routes) or sorted(data['map_ids']) != sorted(
+        {r.map_id for r in assets.routes}
+    ):
+        raise ValueError('路线包地图或模式不匹配')
+    used = {k for r in assets.routes for k in r.anchors.values()}
+    if assets.anchors.keys() - used:
+        raise ValueError('包含无关锚点')
+    validate_graph(assets, include_all=True)
+    for route in assets.routes:
+        if route.mode == 'keycard' and not route.keycard:
+            linked = any(
+                route.ref.to_dict() in chain['segments']
+                and any(
+                    assets.route(BagelRouteRef.from_dict(ref)).keycard
+                    for ref in chain['segments']
+                )
+                for chain in assets.chains
+            )
+            if not linked:
+                raise ValueError('开房卡路线未绑定登记房间')
+    return assets
+
+
+def validate_pack(store: BagelRouteStore, raw: bytes | str) -> BagelRouteCatalog:
+    if isinstance(raw, str):
+        raw = raw.encode('utf-8')
+    if not isinstance(raw, bytes) or len(raw) > MAX_PACK_BYTES:
+        raise ValueError('路线包过大或格式无效')
+    try:
+        data = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique)
+        return _validate(data, store.load_assets())
+    except (
+        KeyError,
+        TypeError,
+        AttributeError,
+        RecursionError,
+        OverflowError,
+    ) as error:
+        raise ValueError('路线包数据无效') from error
+
+
+@serialized
+def export_pack(
+    store: BagelRouteStore,
+    refs: list[BagelRouteRef],
+    *,
+    pack_id: str,
+    name: str,
+    version: str = '1.0.0',
+) -> str:
+    catalog = store.load_assets()
+    selected = set(refs)
+    routes = {r.ref: r for r in catalog.routes}
+    chains = {BagelRouteRef('custom', c['id'], 'chain'): c for c in catalog.chains}
+    if not selected or selected - routes.keys() - chains.keys():
+        raise ValueError('未选择有效路线')
+    included = []
+    for ref, chain in sorted(chains.items(), key=lambda pair: pair[0].route_id):
+        segments = {BagelRouteRef.from_dict(item) for item in chain['segments']}
+        if ref in selected or segments.intersection(refs):
+            included.append(chain)
+            selected.update(segments)
+    parts = sorted(
+        (routes[r] for r in selected if r in routes), key=lambda r: r.route_id
+    )
+    keys = {k for part in parts for k in part.anchors.values() if k in catalog.anchors}
+    payload = {
+        'routes': [r.to_dict() for r in parts],
+        'chains': included,
+        'anchors': [dict(catalog.anchors[key], id=key) for key in sorted(keys)],
+    }
+    data = {
+        'schema_version': 1,
+        'id': pack_id,
+        'name': name,
+        'requires': [],
+        'meta': {},
+        'extensions': {},
+        'format': 'bagel-route-pack',
+        'route_schema_version': 3,
+        'app_min_version': APP_VERSION,
+        'version': version,
+        'hash': digest(payload),
+        'map_ids': sorted({r.map_id for r in parts}),
+        'mode': _mode(parts),
+        'payload': payload,
+    }
+    result = canonical(data)
+    validate_pack(store, result)
+    return result
+
+
+def _new_name(name: str, used: set[str], limit: int = 128) -> str:
+    index = 1
+    while True:
+        suffix = f'_{index}'
+        candidate = name[: limit - len(suffix)] + suffix
+        if candidate not in used:
+            return candidate
+        index += 1
+
+
+@serialized
+def import_pack(
+    store: BagelRouteStore, raw: bytes | str, *, conflict: str = 'rename'
+) -> list[BagelRouteRef]:
+    if conflict not in ('rename', 'skip', 'overwrite'):
+        raise ValueError('不支持的冲突处理方式')
+    incoming = validate_pack(store, raw)
+    catalog = store.load_assets()
+    anchors = deepcopy(catalog.anchors)
+    rename = {}
+    for key, anchor in incoming.anchors.items():
+        target = key
+        if key in anchors:
+            if conflict == 'skip':
+                if anchor != anchors[key]:
+                    raise ValueError('同名锚点位置或内容不同，无法复用')
+                continue
+            if conflict == 'rename':
+                target = _new_name(key, set(anchors) | incoming.anchors.keys())
+        anchors[target] = anchor
+        rename[key] = target
+    existing = {r.route_id: r for r in catalog.routes}
+    names = {r.name: r for r in catalog.routes}
+    remap = {}
+    pending = []
+    for route in incoming.routes:
+        original = route.ref
+        route.anchors = {
+            side: rename.get(key, key) for side, key in route.anchors.items()
+        }
+        match = existing.get(route.route_id) or names.get(route.name)
+        if match and conflict == 'skip':
+            remap[original] = match.ref
+            continue
+        if match and conflict == 'overwrite' and match.source == 'custom':
+            route.route_id = match.route_id
+            if route.name in names and names[route.name].route_id != route.route_id:
+                raise ValueError('路线名称与另一条路线冲突')
+        else:
+            if match or route.source == 'default':
+                route.route_id = store._new_custom_id()
+            if route.name in names:
+                route.name = _new_name(route.name, set(names), ROUTE_NAME_LIMIT)
+        route.source = 'custom'
+        existing[route.route_id] = route
+        names[route.name] = route
+        remap[original] = route.ref
+        pending.append(route)
+    chains = {c['id']: c for c in catalog.chains}
+    imported = [r.ref for r in pending]
+    for chain in incoming.chains:
+        key = chain['id']
+        if key in chains:
+            if conflict == 'skip':
+                continue
+            if conflict == 'rename':
+                key = _new_name(key, set(chains))
+        chain['id'] = key
+        chain['anchors'] = {
+            side: rename.get(k, k) for side, k in chain['anchors'].items()
+        }
+        chain['segments'] = [
+            remap[BagelRouteRef.from_dict(item)].to_dict() for item in chain['segments']
+        ]
+        chains[key] = chain
+        imported.append(BagelRouteRef('custom', key, 'chain'))
+    if imported:
+        store.save_chains(anchors, list(chains.values()), pending)
+    return imported
