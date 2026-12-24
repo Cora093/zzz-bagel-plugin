@@ -1,6 +1,6 @@
 name: Lint
 
-# PR 和推 main 时跑 ruff 与仓库规则检查。pytest 依赖主仓与 Windows 专属依赖，不在 CI 跑，发版前本机跑。
+# PR 和推 main 时跑 ruff、仓库规则检查与零依赖脚本单测。其余 pytest 依赖主仓与 Windows 专属依赖，不在 CI 跑，发版前本机跑。
 on:
   pull_request:
     branches:
@@ -27,7 +27,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v6
+      # setup-uv 自 v8 起不再发布浮动主版本标签，固定到不可变发布标签（runs.using: node24）
+      - uses: astral-sh/setup-uv@v10.4.2
 
       # 版本与主仓 uv.lock 一致；规则读仓库根 ruff.toml
       - name: Ruff
@@ -36,3 +37,28 @@ jobs:
       # plugin-tools 与 ruff 管不到的仓库约定（相对导入、DEFAULT_GROUP、CHANGELOG、文档链接），只用标准库
       - name: Repo rules
         run: python tests/tools/check_repo_rules.py
+
+      # 零依赖脚本单测，绕过依赖主仓的 tests/conftest.py
+      - name: Release notes tests
+        run: |
+          python - <<'PY'
+          import importlib.util
+          from pathlib import Path
+
+          path = Path("tests/test_release_notes.py").resolve()
+          spec = importlib.util.spec_from_file_location("test_release_notes", path)
+          assert spec is not None and spec.loader is not None
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+
+          tests = [
+              (name, value)
+              for name, value in vars(module).items()
+              if name.startswith("test_") and callable(value)
+          ]
+          assert tests, f"未在 {path} 中发现任何 test_* 用例"
+          for name, func in tests:
+              func()
+              print(f"PASS {name}")
+          print(f"Release notes tests: {len(tests)} passed")
+          PY
