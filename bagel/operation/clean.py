@@ -112,10 +112,6 @@ class BagelCleanWarehouse(BagelOperation):
         """仓库主界面；研究站打开仓库时没有结算页的返回研究站按钮。"""
         return all(self._has_area(name) for name in ('放入仓库', '批量出售'))
 
-    def _safe_clear(self) -> bool:
-        """仅在仓库主界面核对安全箱；出售弹窗会遮挡格子。"""
-        return self._warehouse_idle() and safe_occupied_indices(self.last_screenshot) == ()
-
     def _warehouse_count(self) -> int | None:
         """读取仓库占用；文字不清晰时不能验证腾位。"""
         pair = parse_capacity_pair(read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量'))
