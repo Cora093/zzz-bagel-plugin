@@ -80,7 +80,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bagel-pr${{ github.event.pull_request.number }}-${{ steps.meta.outputs.short }}
           path: ${{ steps.build.outputs.zip }}
