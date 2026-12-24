@@ -528,6 +528,8 @@ class BagelRouteRef:
 
     def to_json(self) -> dict[str, str]:
         """写入配置或推给网页的形式。"""
+        if self.kind == 'chain':
+            return self.to_dict()
         return {'source': self.source, 'route_id': self.route_id}
 
     @classmethod
@@ -539,6 +541,8 @@ class BagelRouteRef:
         """
         if not isinstance(data, dict):
             raise ValueError('路线引用不是对象')
+        if 'kind' in data or 'id' in data:
+            return cls.from_dict(data)
         source = str(data.get('source', ''))
         route_id = str(data.get('route_id', '')).strip()
         if source not in SOURCES:
@@ -566,6 +570,9 @@ class BagelRoute:
     extensions: dict
     requires: list[str]
     _map_id: str
+    ref_kind: str = 'route'
+    chain_room: BagelRoute | None = None
+    """完整房卡链自带的房间段，仅供运行时解析槽位。"""
 
     def __init__(
         self,
@@ -646,7 +653,7 @@ class BagelRoute:
     @property
     def ref(self) -> BagelRouteRef:
         """指向本路线的引用。"""
-        return BagelRouteRef(self.source, self.route_id)
+        return BagelRouteRef(self.source, self.route_id, self.ref_kind)
 
     @property
     def map_id(self) -> str:
@@ -858,8 +865,10 @@ def check_run_points(route: BagelRoute) -> str | None:
     Returns:
         不满足时返回原因；满足或不是跑刀路线时返回 None。
     """
-    if route.role != SEGMENT_ROOM and any(
-        point.kind == KEYCARD_DOOR for point in route.points
+    if (
+        route.role != SEGMENT_ROOM
+        and route.chain_room is None
+        and any(point.kind == KEYCARD_DOOR for point in route.points)
     ):
         return '跑刀路线里不能有房卡门点，刷卡只放在开房卡的房间段'
     return None

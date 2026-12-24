@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from ..defs import PLUGIN_DIR
 from .route_model import (
     BagelRoute,
+    BagelRoutePoint,
     BagelRouteRef,
     check_entry_segment,
     check_room_segment,
@@ -129,10 +130,26 @@ def chain_routes(
         'end': parts[-1].anchors['end'],
     }:
         raise ValueError('流程链端点不一致')
+    rooms = [part for part in parts if part.is_room_segment]
+    if len(rooms) > 1:
+        raise ValueError('开房卡流程链只能包含一个房间段')
     for left, right in zip(parts, parts[1:], strict=False):
         if not left.anchors['end'] or left.anchors['end'] != right.anchors['start']:
             raise ValueError('流程链接缝不连续')
     return parts
+
+
+def _joined_points(parts: list[BagelRoute]) -> list[BagelRoutePoint]:
+    """共用锚点仅保留一个点，若有交互则优先保留交互。"""
+    points = list(parts[0].points)
+    for part in parts[1:]:
+        previous, first = points[-1], part.points[0]
+        if previous.kind == 'beacon':
+            points[-1] = first
+        elif first.kind != 'beacon' and first.topology() != previous.topology():
+            raise ValueError(f'流程链接缝动作冲突：{previous.kind} 和 {first.kind}')
+        points.extend(part.points[1:])
+    return points
 
 
 def validate_graph(catalog: BagelRouteCatalog, *, include_all: bool = False) -> None:
@@ -144,6 +161,7 @@ def validate_graph(catalog: BagelRouteCatalog, *, include_all: bool = False) -> 
     ids = set()
     for chain in catalog.chains:
         parts = chain_routes(chain, routes)
+        _joined_points(parts)
         if chain['id'] in ids:
             raise ValueError('流程链标识重复')
         ids.add(chain['id'])
@@ -190,15 +208,20 @@ def sync_endpoints(catalog: BagelRouteCatalog, keys: set[str]) -> list[BagelRout
 
 def join_chain(chain: dict, routes: list[BagelRoute]) -> BagelRoute:
     parts = chain_routes(chain, {r.ref: r for r in routes})
-    points = list(parts[0].points)
-    for part in parts[1:]:
-        first = part.points[0]
-        skip = points[-1].topology() == first.topology() or first.kind == 'beacon'
-        points.extend(part.points[int(skip) :])
-    return BagelRoute(
+    route = BagelRoute(
         chain['id'],
         chain['name'],
         mode=chain['mode'],
-        anchors=chain['anchors'],
-        points=points,
+        map_id=chain['map_id'],
+        anchors=chain['anchors'].copy(),
+        points=_joined_points(parts),
+        meta=chain.get('meta', {}),
     )
+    route.ref_kind = 'chain'
+    if route.mode == 'keycard':
+        route.chain_room = next((part for part in parts if part.is_room_segment), None)
+        if route.chain_room is None and (route.anchors['end'] or '').startswith(
+            'keycard_room:'
+        ):
+            route.role = 'entry'
+    return route
