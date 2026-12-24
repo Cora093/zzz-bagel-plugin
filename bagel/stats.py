@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections import Counter
@@ -32,7 +33,9 @@ _OUTCOME_LABELS: dict[str, str] = {OUTCOME_SUCCESS: '成功'}
 QUALITY_RED: str = 'Z'
 """红色品质；只有这一品质计入物品统计。"""
 
-_VALUE_PATTERN: re.Pattern[str] = re.compile(r'(\d+(?:\.\d+)?)([KM]?)')
+_VALUE_PATTERN: re.Pattern[str] = re.compile(
+    r'(?<![0-9.\-−－])([0-9]+(?:\.[0-9]+)?)(?![0-9.])([KM]?)'
+)
 _VALUE_UNITS: dict[str, int] = {'': 1, 'K': 1_000, 'M': 1_000_000}
 
 
@@ -65,7 +68,10 @@ def parse_value(text: str) -> int | None:
     if match is None:
         return None
     number, unit = match.groups()
-    return round(float(number) * _VALUE_UNITS[unit])
+    scaled = float(number) * _VALUE_UNITS[unit]
+    if not math.isfinite(scaled):
+        return None
+    return round(scaled)
 
 
 def format_value(value: int | None) -> str:

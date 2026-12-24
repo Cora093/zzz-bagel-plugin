@@ -21,6 +21,14 @@ REPO_DIR = Path(__file__).resolve().parents[1]
 CRAFT_MODULE_PATH = REPO_DIR / 'bagel' / 'operation' / 'craft_disk.py'
 
 
+@pytest.fixture(autouse=True)
+def _disable_exit_release_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+    """屏蔽退出松键兜底注册，避免测试用 Mock 上下文在 pytest 退出时触发日志报错。"""
+    from bagel.operation import operation as bagel_operation
+
+    monkeypatch.setattr(bagel_operation, 'register_release_at_exit', lambda ctx: None)
+
+
 @pytest.fixture
 def empty_work_dir(tmp_path: Path) -> Iterator[Path]:
     """配置文件写进临时工作目录，不碰本机配置。"""

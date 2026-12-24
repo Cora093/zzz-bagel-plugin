@@ -192,7 +192,9 @@ def test_settings_three_way_stop_condition_ui_and_timer(
     empty_work_dir: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """设置页结束条件三选一面板切换、输入记忆保留、启动检查联动与定时器显隐启停。"""
+    from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication
+    from shiboken6 import isValid
 
     from bagel.config import BagelConfig
     from bagel.defs import STOP_MODE_CLOCK, STOP_MODE_DURATION, STOP_MODE_OFF
@@ -213,84 +215,91 @@ def test_settings_three_way_stop_condition_ui_and_timer(
     monkeypatch.setattr(setting_interface, 'datetime', _FixedDatetime)
 
     page = setting_interface.BagelSettingInterface(ctx)
-    # 复现宿主 PageStackWrapper 先 push/show 触发 showEvent、再调 on_interface_shown 懒构建内容的顺序
-    page.show()
-    app.processEvents()
-    page.hide()
-    app.processEvents()
-    page.on_interface_shown()
-    app.processEvents()
-    app.processEvents()
+    try:
+        # 复现宿主 PageStackWrapper 先 push/show 触发 showEvent、再调 on_interface_shown 懒构建内容的顺序
+        page.show()
+        app.processEvents()
+        page.hide()
+        app.processEvents()
+        page.on_interface_shown()
+        app.processEvents()
+        app.processEvents()
 
-    # 默认按局数，分段顺序为：按局数 / 运行时长 / 指定时刻；只显示局数面板，定时器不启动
-    assert list(page.stop_mode_segment.items.keys()) == [STOP_MODE_OFF, STOP_MODE_DURATION, STOP_MODE_CLOCK]
-    assert page.stop_mode_segment.currentRouteKey() == STOP_MODE_OFF
-    assert not page.stop_rounds_pane.isHidden()
-    assert page.stop_clock_pane.isHidden() and page.stop_duration_pane.isHidden()
-    assert not page._time_hint_timer.isActive()
+        # 默认按局数，分段顺序为：按局数 / 运行时长 / 指定时刻；只显示局数面板，定时器不启动
+        assert list(page.stop_mode_segment.items.keys()) == [STOP_MODE_OFF, STOP_MODE_DURATION, STOP_MODE_CLOCK]
+        assert page.stop_mode_segment.currentRouteKey() == STOP_MODE_OFF
+        assert not page.stop_rounds_pane.isHidden()
+        assert page.stop_clock_pane.isHidden() and page.stop_duration_pane.isHidden()
+        assert not page._time_hint_timer.isActive()
 
-    # 不限局数仍用 0 保存，切换结束条件后可以恢复刚才的目标。
-    assert page.limit_rounds.isChecked() and page.success_count.minimum() == 1
-    page.success_count.setValue(8)
-    assert config.max_success_rounds == 8
-    page.unlimited_rounds.click()
-    assert config.max_success_rounds == 0 and not page.success_count.isEnabled()
-    page.stop_mode_segment.setCurrentItem(STOP_MODE_DURATION)
-    page.stop_mode_segment.setCurrentItem(STOP_MODE_OFF)
-    assert page.unlimited_rounds.isChecked() and config.max_success_rounds == 0
-    page.limit_rounds.click()
-    assert page.success_count.isEnabled() and config.max_success_rounds == 8
+        # 不限局数仍用 0 保存，切换结束条件后可以恢复刚才的目标。
+        assert page.limit_rounds.isChecked() and page.success_count.minimum() == 1
+        page.success_count.setValue(8)
+        assert config.max_success_rounds == 8
+        page.unlimited_rounds.click()
+        assert config.max_success_rounds == 0 and not page.success_count.isEnabled()
+        page.stop_mode_segment.setCurrentItem(STOP_MODE_DURATION)
+        page.stop_mode_segment.setCurrentItem(STOP_MODE_OFF)
+        assert page.unlimited_rounds.isChecked() and config.max_success_rounds == 0
+        page.limit_rounds.click()
+        assert page.success_count.isEnabled() and config.max_success_rounds == 8
 
-    # 其他账号已保存的 0 应直接选中「不限局数」，不能写回上一账号的目标。
-    other = BagelConfig(1, 'test_stop_ui')
-    other.max_success_rounds = 0
-    ctx.run_context.get_config.return_value = other
-    page.init_config()
-    assert page.unlimited_rounds.isChecked() and not page.success_count.isEnabled()
-    assert other.max_success_rounds == 0
-    page.limit_rounds.click()
-    assert other.max_success_rounds == 1
-    ctx.run_context.get_config.return_value = config
-    page.init_config()
-    assert page.limit_rounds.isChecked() and page.success_count.value() == 8
+        # 其他账号已保存的 0 应直接选中「不限局数」，不能写回上一账号的目标。
+        other = BagelConfig(1, 'test_stop_ui')
+        other.max_success_rounds = 0
+        ctx.run_context.get_config.return_value = other
+        page.init_config()
+        assert page.unlimited_rounds.isChecked() and not page.success_count.isEnabled()
+        assert other.max_success_rounds == 0
+        page.limit_rounds.click()
+        assert other.max_success_rounds == 1
+        ctx.run_context.get_config.return_value = config
+        page.init_config()
+        assert page.limit_rounds.isChecked() and page.success_count.value() == 8
 
-    # 切到指定时刻：自动填默认整点 21:00，再改为次日 09:00（13 小时）触发警告并同步顶部启动检查
-    page.stop_mode_segment.setCurrentItem(STOP_MODE_CLOCK)
-    app.processEvents()
-    assert config.stop_mode == STOP_MODE_CLOCK
-    assert config.stop_at_time == '21:00'
-    assert page.clock_minute.text() == '00'
-    for minute in ('15', '30', '45', '00'):
-        page.clock_minute.stepUp()
-        assert page.clock_minute.text() == minute
-    assert config.stop_at_time == '22:00'
-    assert page.stop_rounds_pane.isHidden() and not page.stop_clock_pane.isHidden()
-    assert page.clock_warn.isHidden()
+        # 切到指定时刻：自动填默认整点 21:00，再改为次日 09:00（13 小时）触发警告并同步顶部启动检查
+        page.stop_mode_segment.setCurrentItem(STOP_MODE_CLOCK)
+        app.processEvents()
+        assert config.stop_mode == STOP_MODE_CLOCK
+        assert config.stop_at_time == '21:00'
+        assert page.clock_minute.text() == '00'
+        for minute in ('15', '30', '45', '00'):
+            page.clock_minute.stepUp()
+            assert page.clock_minute.text() == minute
+        assert config.stop_at_time == '22:00'
+        assert page.stop_rounds_pane.isHidden() and not page.stop_clock_pane.isHidden()
+        assert page.clock_warn.isHidden()
 
-    page.clock_hour.setValue(9)
-    page.clock_minute.setValue(0)
-    assert config.stop_at_time == '09:00'
-    assert not page.clock_warn.isHidden() and '超过 12 小时' in page.clock_warn.text()
-    check_texts = [row.findChildren(setting_interface.BodyLabel)[0].text() for row in page.start_check._rows]
-    assert any('结束条件：' in t and '超过 12 小时' in t for t in check_texts)
+        page.clock_hour.setValue(9)
+        page.clock_minute.setValue(0)
+        assert config.stop_at_time == '09:00'
+        assert not page.clock_warn.isHidden() and '超过 12 小时' in page.clock_warn.text()
+        check_texts = [row.findChildren(setting_interface.BodyLabel)[0].text() for row in page.start_check._rows]
+        assert any('结束条件：' in t and '超过 12 小时' in t for t in check_texts)
 
-    # 切到运行时长：默认 2.0h，改 16.0h 同样标警；再切回指定时刻仍保留 09:00
-    page.stop_mode_segment.setCurrentItem(STOP_MODE_DURATION)
-    app.processEvents()
-    assert config.stop_mode == STOP_MODE_DURATION and config.max_run_hours == 2.0
-    assert not page.stop_duration_pane.isHidden() and page.stop_clock_pane.isHidden()
-    page.max_run_hours.setValue(16.0)
-    assert not page.duration_warn.isHidden() and '超过 12 小时' in page.duration_warn.text()
+        # 切到运行时长：默认 2.0h，改 16.0h 同样标警；再切回指定时刻仍保留 09:00
+        page.stop_mode_segment.setCurrentItem(STOP_MODE_DURATION)
+        app.processEvents()
+        assert config.stop_mode == STOP_MODE_DURATION and config.max_run_hours == 2.0
+        assert not page.stop_duration_pane.isHidden() and page.stop_clock_pane.isHidden()
+        page.max_run_hours.setValue(16.0)
+        assert not page.duration_warn.isHidden() and '超过 12 小时' in page.duration_warn.text()
 
-    page.stop_mode_segment.setCurrentItem(STOP_MODE_CLOCK)
-    app.processEvents()
-    assert page.clock_hour.value() == 9 and page.clock_minute.value() == 0
+        page.stop_mode_segment.setCurrentItem(STOP_MODE_CLOCK)
+        app.processEvents()
+        assert page.clock_hour.value() == 9 and page.clock_minute.value() == 0
 
-    # 页面显示时在时间模式下启动定时器，隐藏后立即停止
-    page.show()
-    app.processEvents()
-    assert page._time_hint_timer.isActive()
-    page.hide()
-    app.processEvents()
-    assert not page._time_hint_timer.isActive()
-    page.close()
+        # 页面显示时在时间模式下启动定时器，隐藏后立即停止
+        page.show()
+        app.processEvents()
+        assert page._time_hint_timer.isActive()
+        page.hide()
+        app.processEvents()
+        assert not page._time_hint_timer.isActive()
+    finally:
+        app.processEvents()
+        app.processEvents()
+        if isValid(page):
+            page.close()
+            page.deleteLater()
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)

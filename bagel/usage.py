@@ -407,6 +407,8 @@ def stop_guidance(status: str | None) -> str:
     reason = status or ''
     if '撤离奖励无法全部转存' in reason:
         return '仓库空位不足。请先腾出空位，确认撤离奖励已转存后再启动。'
+    if '买的门禁卡放不下' in reason:
+        return '仓库没有空位放置要购买的门禁卡。请先腾出仓库空位，再重新启动。'
     if '视为爆仓' in reason or '自动出售关闭' in reason or '仓库已满' in reason:
         return '安全箱里还有物品没存进仓库。请腾出仓库空位，再重新启动。'
     if '仅部分入仓' in reason and '安全箱' in reason:

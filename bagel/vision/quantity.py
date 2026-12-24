@@ -30,6 +30,8 @@ _CHINESE_DIGITS: dict[str, str] = {
 }
 """单行识别偶尔把数字读成中文，逐字换回。"""
 _LEVEL_PATTERN: re.Pattern[str] = re.compile(r'^lv', re.IGNORECASE)
+_ASCII_DIGITS: re.Pattern[str] = re.compile(r'[0-9]{1,9}')
+"""只接受 1 至 9 位 ASCII 数字，避开上标/圈号数字与超长串转换异常。"""
 
 
 def parse_quantity(text: str) -> int | None:
@@ -43,9 +45,10 @@ def parse_quantity(text: str) -> int | None:
     if _LEVEL_PATTERN.match(compact):
         return 1
     digits = ''.join(_CHINESE_DIGITS.get(char, char) for char in compact)
-    if not digits.isdigit() or int(digits) <= 0:
+    if not _ASCII_DIGITS.fullmatch(digits):
         return None
-    return int(digits)
+    value = int(digits)
+    return value if value > 0 else None
 
 
 def read_quantity(ctx: ZContext, screen: MatLike, center: Point) -> int | None:
@@ -64,7 +67,9 @@ def read_quantity(ctx: ZContext, screen: MatLike, center: Point) -> int | None:
         return None
     try:
         text = ctx.ocr.run_ocr_single_line(screen[y1:y2, x1:x2])
+        if text is None:
+            return None
+        return parse_quantity(str(text))
     except Exception:
         log.error('读物品数量失败', exc_info=True)
         return None
-    return parse_quantity(str(text))
