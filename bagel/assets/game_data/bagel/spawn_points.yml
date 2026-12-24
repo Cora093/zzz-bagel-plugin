@@ -1,5 +1,5 @@
 # 贝果计划已登记的出生点。
-# 坐标是分层底图的全局坐标，来源见 docs/game/screens/image/bagel_spawn_points/README.md。
+# 坐标是分层底图的全局坐标，来源见 docs/materials/spawn_points/README.md。
 # radius：识别半径（地图像素）。出生点识别只在登记坐标周围这个范围内搜索；
 #   兜底的全层搜索结果与出生点距离不超过它才算命中；路线首点也要落在这个半径内。
 # initial_route：首次使用时默认开启的默认路线标识；null 表示不开启。
