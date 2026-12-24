@@ -1,6 +1,7 @@
 """离线纯路线分享包。校验通过后只提交自定义路线、锚点和流程链。"""
 
 import json
+import math
 import re
 from copy import deepcopy
 
@@ -47,6 +48,17 @@ def _unique(pairs: list) -> dict:
     if len(data) != len(pairs):
         raise ValueError('JSON 键重复')
     return data
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f'非法 JSON 常量：{value}')
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError('路线包浮点数溢出')
+    return number
 
 
 def _mode(routes: list[BagelRoute]) -> str:
@@ -141,7 +153,12 @@ def validate_pack(store: BagelRouteStore, raw: bytes | str) -> BagelRouteCatalog
     if not isinstance(raw, bytes) or len(raw) > MAX_PACK_BYTES:
         raise ValueError('路线包过大或格式无效')
     try:
-        data = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique)
+        data = json.loads(
+            raw.decode('utf-8'),
+            object_pairs_hook=_unique,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
         return _validate(data, store.load_assets())
     except (
         KeyError,

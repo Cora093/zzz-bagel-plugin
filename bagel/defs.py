@@ -148,6 +148,15 @@ MAP_BLACKWATER: str = '黑水基地'
 MAP_RALLY: str = '拉力调查模式'
 """选图页最下方的拉力调查模式入口名称；实际局内会随机进入三张地图之一。"""
 MAPS: tuple[str, ...] = (MAP_JANUS, MAP_OUTSKIRTS, MAP_BLACKWATER)
+
+
+def map_difficulties(map_id: str) -> tuple[str, ...]:
+    """配置页和预设落盘共用的地图难度限制。"""
+    if map_id == MAP_BLACKWATER:
+        return (DIFFICULTY_HARD, DIFFICULTY_HAZARD)
+    return DIFFICULTIES
+
+
 SELECT_PAGE_MAPS: tuple[str, ...] = (MAP_OUTSKIRTS, MAP_JANUS, MAP_BLACKWATER, MAP_RALLY)
 """选图页左栏的地图与模式入口，按页面从上到下排列，每项在 ``贝果-选图`` 有同名区域。"""
 #: 开房卡与拉力模式固定的难度。

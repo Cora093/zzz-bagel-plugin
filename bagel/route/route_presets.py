@@ -1,15 +1,29 @@
 """官方快捷预设。调用方提供当前配置，确认后取得新的六项配置。"""
 
+from __future__ import annotations
+
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from ..defs import DIFFICULTIES, MAPS
+from ..defs import DIFFICULTIES, KEYCARD_BUY_LIMIT_MAX, MAPS, MODES, map_difficulties
 from .route_model import BagelRouteRef
 from .route_schema import canonical, check_id, digest, envelope, fields, strings
-from .route_store import BagelRouteStore, serialized, write_yaml
+from .route_store import (
+    BagelRouteCatalog,
+    BagelRouteStore,
+    _store_lock,
+    serialized,
+    write_yaml,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from ..config import BagelConfig
 
 SETTINGS = {
     'map_id',
@@ -62,7 +76,8 @@ def preset_hash(data: dict) -> str:
 
 def _check_settings(settings: dict, *, free: bool) -> None:
     fields(settings, SETTINGS)
-    if settings['mode'] not in ('run', 'keycard') or settings['map_id'] not in MAPS:
+    modes = MODES if free else ('run', 'keycard')
+    if settings['mode'] not in modes or settings['map_id'] not in MAPS:
         raise ValueError('模式或地图不支持')
     if (
         settings['difficulty'] is not None
@@ -97,11 +112,13 @@ class PresetResult:
     settings: dict | None
     needs_confirmation: bool = False
     message: str = ''
+    buy_keycard_limit: int | None = None
 
 
 class PresetStore:
-    def __init__(self, store: BagelRouteStore):
+    def __init__(self, store: BagelRouteStore, config: BagelConfig | None = None):
         self.store = store
+        self.config = config
         self.path = store.data_dir / 'presets.yml'
 
     def _validate(self, data: dict) -> None:
@@ -117,7 +134,6 @@ class PresetStore:
         ):
             raise ValueError('预设文件格式错误')
         ids = set()
-        catalog = self.store.load_assets()
         for preset in data['presets']:
             envelope(
                 preset, 1, SETTINGS | {'version', 'origin', 'scope', 'base_preset_hash'}
@@ -134,22 +150,6 @@ class PresetStore:
             _check_settings({k: preset[k] for k in SETTINGS}, free=False)
             if preset['base_preset_hash'] != preset_hash(preset):
                 raise ValueError('预设摘要不一致')
-            for room_id in preset['keycard_rooms']:
-                room = catalog.room(room_id)
-                if not room or room.map_id != preset['map_id']:
-                    raise ValueError('预设房间无效')
-            for raw in preset['enabled_refs']:
-                route = catalog.resolve(BagelRouteRef.from_dict(raw))
-                if not route or (route.map_id, route.mode) != (
-                    preset['map_id'],
-                    preset['mode'],
-                ):
-                    raise ValueError('预设引用无效')
-                if (
-                    route.keycard
-                    and route.keycard.room_id not in preset['keycard_rooms']
-                ):
-                    raise ValueError('预设引用的房间未选中')
         active = data['active_preset_id']
         if active is not None and (
             check_id(active) not in ids or data['free_mode_snapshot'] is None
@@ -157,6 +157,23 @@ class PresetStore:
             raise ValueError('缺少当前预设或自由配置')
         if data['free_mode_snapshot'] is not None:
             _check_settings(data['free_mode_snapshot'], free=True)
+
+    @staticmethod
+    def _check_refs(preset: dict, catalog: BagelRouteCatalog) -> None:
+        # 资产可独立删除，只在安装和应用对应预设时解析引用。
+        for room_id in preset['keycard_rooms']:
+            room = catalog.room(room_id)
+            if not room or room.map_id != preset['map_id']:
+                raise ValueError('预设房间无效')
+        for raw in preset['enabled_refs']:
+            route = catalog.resolve(BagelRouteRef.from_dict(raw))
+            if not route or (route.map_id, route.mode) != (
+                preset['map_id'],
+                preset['mode'],
+            ):
+                raise ValueError('预设引用无效')
+            if route.keycard and route.keycard.room_id not in preset['keycard_rooms']:
+                raise ValueError('预设引用的房间未选中')
 
     @serialized
     def load(self) -> dict:
@@ -178,6 +195,9 @@ class PresetStore:
         for preset in data['presets']:
             preset['base_preset_hash'] = preset_hash(preset)
         self._validate(data)
+        catalog = self.store.load_assets()
+        for preset in data['presets']:
+            self._check_refs(preset, catalog)
         write_yaml(self.path, data)
 
     @staticmethod
@@ -204,9 +224,32 @@ class PresetStore:
     def reset(self, current: dict, **options) -> PresetResult:
         return self.apply(self.load()['active_preset_id'], current, **options)
 
+    @contextmanager
+    def applying(
+        self, preset_id: str | None, current: dict, **options
+    ) -> Iterator[PresetResult]:
+        """调用方在作用域内落配，失败时抛出异常以恢复预设选择和底稿。"""
+        with _store_lock:
+            original = self.load() if self.path.exists() else None
+            result = self.apply(preset_id, current, **options)
+            try:
+                yield result
+            except Exception:
+                if not result.needs_confirmation:
+                    if original is None:
+                        self.path.unlink(missing_ok=True)
+                    else:
+                        write_yaml(self.path, original)
+                raise
+
     @serialized
     def apply(
-        self, preset_id: str | None, current: dict, *, confirm_buy: bool | None = None
+        self,
+        preset_id: str | None,
+        current: dict,
+        *,
+        confirm_buy: bool | None = None,
+        buy_keycard_limit: int | None = None,
     ) -> PresetResult:
         """None 请求确认，True 开启买卡，False 仅应用其余配置。"""
         data = self.load()
@@ -217,6 +260,7 @@ class PresetStore:
             target = data['free_mode_snapshot'] if active is not None else before
         else:
             preset = self._find(data, preset_id)
+            self._check_refs(preset, self.store.load_assets())
             target = deepcopy({k: preset[k] for k in SETTINGS})
             target['difficulty'] = target['difficulty'] or before['difficulty']
             target['strategy_defaults'] = {
@@ -225,15 +269,34 @@ class PresetStore:
             }
             if active is None:
                 data['free_mode_snapshot'] = before
+        _check_settings(target, free=True)
+        if target['difficulty'] not in map_difficulties(target['map_id']):
+            raise ValueError(f'{target["map_id"]}不支持该难度：{target["difficulty"]}')
         if target['strategy_defaults'].get('auto_buy_keycard') and not before[
             'strategy_defaults'
         ].get('auto_buy_keycard'):
             if type(confirm_buy) is not bool:
-                limit = current.get('buy_keycard_limit', '未提供')
+                limit = (
+                    self.config.buy_keycard_limit
+                    if self.config is not None
+                    else buy_keycard_limit
+                )
+                if limit is None:
+                    limit = current.get('buy_keycard_limit')
+                if limit is not None and (
+                    type(limit) is not int or not 1 <= limit <= KEYCARD_BUY_LIMIT_MAX
+                ):
+                    raise ValueError('买卡上限无效')
+                hint = (
+                    f'当前买卡上限为 {limit} 张'
+                    if limit is not None
+                    else '请先读取当前买卡上限'
+                )
                 return PresetResult(
                     None,
                     True,
-                    f'自动买卡会消耗齿轮硬币，当前买卡上限为 {limit}。开启买卡并应用，或仅应用并保持买卡关闭。',
+                    f'自动买卡会消耗齿轮硬币，{hint}。开启买卡并应用，或仅应用并保持买卡关闭。',
+                    limit,
                 )
             target['strategy_defaults']['auto_buy_keycard'] = confirm_buy
         data['active_preset_id'] = preset_id

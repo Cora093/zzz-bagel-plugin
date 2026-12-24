@@ -58,7 +58,7 @@ from .route_model import (
     now_iso,
     validate_route_name,
 )
-from .route_schema import CUSTOM_ID_PATTERN, fields
+from .route_schema import CAPABILITIES, CUSTOM_ID_PATTERN, fields, strings
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -492,8 +492,15 @@ class BagelRouteStore:
                 or not isinstance(data['chains'], list)
             ):
                 raise ValueError('流程链文件格式错误')
-            catalog.anchors, catalog.chains = data['anchors'], data['chains']
-        routes, catalog.errors = self._read_routes()
+            catalog.anchors = data['anchors']
+            for chain in data['chains']:
+                requires = chain.get('requires', []) if isinstance(chain, dict) else []
+                if strings(requires) and set(requires) - CAPABILITIES:
+                    catalog.errors.append(f'流程链 {chain.get("id")} 不支持的能力：{requires}')
+                    continue
+                catalog.chains.append(chain)
+        routes, errors = self._read_routes()
+        catalog.errors.extend(errors)
         system = system_anchors(catalog)
         for route in routes:
             try:

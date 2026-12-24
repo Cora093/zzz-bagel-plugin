@@ -55,6 +55,7 @@ from .defs import (
     STOP_MODE_DURATION,
     STOP_MODE_OFF,
     STOP_MODES,
+    map_difficulties,
 )
 from .time_limit import format_clock, parse_clock
 
@@ -314,9 +315,7 @@ class BagelConfig(ApplicationConfig):
     @property
     def map_difficulties(self) -> tuple[str, ...]:
         """当前地图支持的跑刀难度。"""
-        if self.map_name == MAP_BLACKWATER:
-            return (DIFFICULTY_HARD, DIFFICULTY_HAZARD)
-        return DIFFICULTIES
+        return map_difficulties(self.map_name)
 
     @property
     def difficulty(self) -> str:

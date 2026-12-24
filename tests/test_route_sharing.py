@@ -4,7 +4,9 @@ import json
 from copy import deepcopy
 
 import pytest
+import yaml
 
+from bagel.config import BagelConfig
 from bagel.route.route_model import BagelRouteRef
 from bagel.route.route_pack import (
     MAX_PACK_BYTES,
@@ -40,6 +42,177 @@ def preset(store):
         'enabled_refs': [BagelRouteRef('default', room.initial_room_route).to_dict()],
         'strategy_defaults': {'auto_buy_keycard': True, 'skip_low_yield': True},
     }
+
+
+def settings(config, store):
+    catalog = store.load_catalog()
+    return {
+        'map_id': config.map_name,
+        'mode': config.mode,
+        'difficulty': config.difficulty,
+        'keycard_rooms': config.keycard_rooms,
+        'enabled_refs': [
+            r.ref.to_dict() for r in catalog.routes if catalog.is_active(r)
+        ],
+        'strategy_defaults': {
+            key: getattr(config, key)
+            for key in (
+                'blueprint_priority',
+                'skip_low_yield',
+                'low_priority_mode',
+                'auto_buy_keycard',
+            )
+        },
+    }
+
+
+def run_preset(store, **changes):
+    result = dict(
+        preset(store),
+        id='run',
+        mode='run',
+        keycard_rooms=[],
+        enabled_refs=[],
+        strategy_defaults={},
+    )
+    result.update(changes)
+    return result
+
+
+def test_recover_after_chain_deletion(store, empty_work_dir):
+    anchors, chain, *_ = make_chain(store)
+    manager = PresetStore(store)
+    ref = BagelRouteRef('custom', chain['id'], 'chain')
+    manager.install(
+        [run_preset(store, map_id=chain['map_id'], enabled_refs=[ref.to_dict()])]
+    )
+    before = settings(BagelConfig(0, 'test'), store)
+    selected = manager.apply('run', before).settings
+    store.save_chains(anchors, [])
+    assert PresetStore(store).apply(None, selected).settings == before
+    assert manager.load()['active_preset_id'] is None
+    with pytest.raises(ValueError, match='引用'):
+        manager.apply('run', before)
+
+
+@pytest.mark.parametrize('difficulty', ['常规', None])
+def test_blackwater_difficulty_before_write(store, empty_work_dir, difficulty):
+    config = BagelConfig(0, 'test')
+    config.map_name = '雅努斯幻境'
+    config.difficulty = '常规'
+    manager = PresetStore(store)
+    manager.install([run_preset(store, map_id='黑水基地', difficulty=difficulty)])
+    original = manager.path.read_bytes()
+    with pytest.raises(ValueError, match='难度'):
+        manager.apply('run', settings(config, store))
+    assert manager.path.read_bytes() == original
+    assert config.difficulty == '常规'
+
+
+@pytest.mark.parametrize('number', ['NaN', 'Infinity', '-Infinity', '1e9999'])
+def test_pack_rejects_nonfinite_envelope(store, number):
+    route = store.load_assets().routes[0]
+    raw = export_pack(store, [route.ref], pack_id='test', name='测试')
+    data = json.loads(raw)
+    data['extensions'] = {'nested': [{'value': 'number'}]}
+    with pytest.raises(ValueError):
+        validate_pack(store, json.dumps(data).replace('"number"', number))
+
+
+@pytest.mark.parametrize('mode', ['run', 'rally'])
+def test_rally_and_confirmation_limit(store, empty_work_dir, mode):
+    config = BagelConfig(0, 'test')
+    config.mode = mode
+    config.buy_keycard_limit = 37
+    manager = PresetStore(store)
+    manager.install([preset(store)])
+    free = settings(config, store)
+    result = manager.apply(
+        'card', dict(free, buy_keycard_limit=config.buy_keycard_limit)
+    )
+    assert result.needs_confirmation and result.buy_keycard_limit == 37
+    assert '37' in result.message
+    selected = manager.apply('card', free, confirm_buy=False).settings
+    assert manager.apply(None, selected).settings == free
+
+
+def test_load_skips_future_chain_only(store):
+    anchors, chain, *_ = make_chain(store)
+    future = dict(chain, id='future', requires=['transfer.metro'])
+    doc = {'schema_version': 1, 'anchors': anchors, 'chains': [future, chain]}
+    store.chains_path.write_text(yaml.safe_dump(doc), encoding='utf-8')
+    original = store.chains_path.read_bytes()
+    catalog = store.load_catalog()
+    assert len(catalog.routes) == 29 and catalog.chains == [chain]
+    assert any('future' in e and 'transfer.metro' in e for e in catalog.errors)
+    assert store.chains_path.read_bytes() == original
+
+
+def write_settings(config, store, target):
+    """模拟配置页落配，使用真实配置属性和路线开启入口。"""
+    config.mode = target['mode']
+    config.map_name = target['map_id']
+    config.difficulty = target['difficulty']
+    config.keycard_rooms = target['keycard_rooms']
+    for key, value in target['strategy_defaults'].items():
+        setattr(config, key, value)
+    catalog = store.load_catalog()
+    enabled = {BagelRouteRef.from_dict(raw) for raw in target['enabled_refs']}
+    for route in catalog.routes:
+        if catalog.is_active(route) == (route.ref in enabled):
+            continue
+        ref = route.ref if route.ref in enabled else None
+        if route.keycard:
+            store.set_keycard_route(route.keycard.room_id, route.spawn_id or None, ref)
+        else:
+            store.set_active_route(route.spawn_id, ref)
+
+
+@pytest.mark.parametrize('mode', ['rally', 'run'])
+@pytest.mark.parametrize('confirm', [True, False])
+def test_config_round_trip(store, empty_work_dir, mode, confirm):
+    config = BagelConfig(0, 'round_trip')
+    config.mode = mode
+    config.map_name = '黑水基地'
+    config.difficulty = '困难'
+    config.buy_keycard_limit = 39
+    config.keycard_reserve = 3
+    config.rally_map_modes = {'黑水基地': ['run']}
+    config.low_priority_mode = 'custom'
+    config.skip_low_yield = False
+    store.set_active_route('janus_video_store', None)
+    free = settings(config, store)
+    private = {k: deepcopy(config.get(k, None)) for k in PRIVATE_KEYS}
+    assert len(private) == 18
+    manager = PresetStore(store, config)
+    manager.install([preset(store)])
+    prompt = manager.apply('card', free)
+    assert prompt.buy_keycard_limit == 39 and '39' in prompt.message
+    with manager.applying('card', free, confirm_buy=confirm) as result:
+        write_settings(config, store, result.settings)
+    actual = BagelConfig(0, 'round_trip')
+    assert actual.map_name == '城郊幻境' and actual.auto_buy_keycard is confirm
+    assert settings(actual, store) == result.settings
+    assert private == {k: actual.get(k, None) for k in PRIVATE_KEYS}
+    with PresetStore(store, actual).applying(None, settings(actual, store)) as restored:
+        write_settings(actual, store, restored.settings)
+    restored_config = BagelConfig(0, 'round_trip')
+    assert settings(restored_config, store) == free
+    assert private == {k: restored_config.get(k, None) for k in PRIVATE_KEYS}
+
+
+def test_caller_failure_restores_snapshot(store, empty_work_dir):
+    manager = PresetStore(store)
+    manager.install([preset(store)])
+    free = settings(BagelConfig(0, 'rollback'), store)
+    initial = manager.load()
+    with pytest.raises(OSError), manager.applying('card', free, confirm_buy=False):
+        raise OSError('配置写入失败')
+    assert manager.load() == initial
+    selected = manager.apply('card', free, confirm_buy=False).settings
+    with pytest.raises(OSError), manager.applying(None, selected):
+        raise OSError('配置恢复失败')
+    assert manager.load()['free_mode_snapshot'] == free
 
 
 def test_snapshot(store):
