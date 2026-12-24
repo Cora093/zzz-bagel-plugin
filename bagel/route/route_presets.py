@@ -1,21 +1,32 @@
-"""官方快捷预设。调用方提供当前配置，确认后取得新的六项配置。"""
+"""官方快捷预设。BagelPresetManager 负责真实配置和全图路线槽位的同步提交。"""
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
+from one_dragon.base.config.yaml_operator import invalidate_cache
 
-from ..defs import DIFFICULTIES, KEYCARD_BUY_LIMIT_MAX, MAPS, MODES, map_difficulties
+from ..defs import (
+    DIFFICULTIES,
+    KEYCARD_BUY_LIMIT_MAX,
+    KEYCARD_DIFFICULTY,
+    MAPS,
+    MODES,
+    map_difficulties,
+)
 from .route_model import BagelRouteRef
 from .route_schema import canonical, check_id, digest, envelope, fields, strings
 from .route_store import (
+    BagelKeycardSelection,
     BagelRouteCatalog,
     BagelRouteStore,
     _store_lock,
+    file_transaction,
     serialized,
     write_yaml,
 )
@@ -113,6 +124,11 @@ class PresetResult:
     needs_confirmation: bool = False
     message: str = ''
     buy_keycard_limit: int | None = None
+    preset_name: str = ''
+
+    @property
+    def requires_confirmation(self) -> bool:
+        return self.needs_confirmation
 
 
 class PresetStore:
@@ -125,6 +141,7 @@ class PresetStore:
         fields(
             data,
             {'schema_version', 'active_preset_id', 'free_mode_snapshot', 'presets'},
+            {'inherited_difficulty'},
         )
         reject_keys(data, PRIVATE_KEYS)
         if (
@@ -142,6 +159,11 @@ class PresetStore:
         # 恢复只依赖底稿。官方条目可能已随升级移除或要求新能力。
         if restoring:
             return
+        if (
+            'inherited_difficulty' in data
+            and data['inherited_difficulty'] not in DIFFICULTIES
+        ):
+            raise ValueError('预设继承的难度无效')
         ids = set()
         for preset in data['presets']:
             envelope(
@@ -176,7 +198,8 @@ class PresetStore:
                 preset['mode'],
             ):
                 raise ValueError('预设引用无效')
-            if route.keycard and route.keycard.room_id not in preset['keycard_rooms']:
+            tag = route.chain_room.keycard if route.chain_room else route.keycard
+            if tag and tag.room_id not in preset['keycard_rooms']:
                 raise ValueError('预设引用的房间未选中')
 
     @serialized
@@ -218,6 +241,11 @@ class PresetStore:
         preset = self._find(data, data['active_preset_id'])
         actual = {k: current[k] for k in SETTINGS}
         if preset['difficulty'] is None:
+            if (
+                data.get('inherited_difficulty', actual['difficulty'])
+                != actual['difficulty']
+            ):
+                return True
             actual['difficulty'] = None
         actual['strategy_defaults'] = {
             k: current['strategy_defaults'].get(k) for k in preset['strategy_defaults']
@@ -234,19 +262,11 @@ class PresetStore:
     ) -> Iterator[PresetResult]:
         """调用方在作用域内落配，失败时抛出异常以恢复预设选择和底稿。"""
         with _store_lock:
-            original = (
-                self.load(restoring=preset_id is None) if self.path.exists() else None
-            )
-            result = self.apply(preset_id, current, **options)
-            try:
-                yield result
-            except Exception:
-                if not result.needs_confirmation:
-                    if original is None:
-                        self.path.unlink(missing_ok=True)
-                    else:
-                        write_yaml(self.path, original)
-                raise
+            data = self.load(restoring=preset_id is None)
+            result = self._prepare(data, preset_id, current, **options)
+            yield result
+            if not result.requires_confirmation:
+                write_yaml(self.path, data)
 
     @serialized
     def apply(
@@ -258,21 +278,51 @@ class PresetStore:
         buy_keycard_limit: int | None = None,
     ) -> PresetResult:
         """None 请求确认，True 开启买卡，False 仅应用其余配置。"""
-        data = self.load(restoring=preset_id is None)
+        with self.applying(
+            preset_id,
+            current,
+            confirm_buy=confirm_buy,
+            buy_keycard_limit=buy_keycard_limit,
+        ) as result:
+            return result
+
+    def _prepare(
+        self,
+        data: dict,
+        preset_id: str | None,
+        current: dict,
+        *,
+        confirm_buy: bool | None = None,
+        buy_keycard_limit: int | None = None,
+    ) -> PresetResult:
         before = deepcopy({k: current[k] for k in SETTINGS})
         _check_settings(before, free=True)
         active = data['active_preset_id']
+        inherited = data.pop('inherited_difficulty', None)
         if preset_id is None:
+            name = '自由配置'
             target = data['free_mode_snapshot'] if active is not None else before
         else:
             preset = self._find(data, preset_id)
+            name = preset['name']
             self._check_refs(preset, self.store.load_assets())
             target = deepcopy({k: preset[k] for k in SETTINGS})
-            target['difficulty'] = target['difficulty'] or before['difficulty']
+            if target['difficulty'] is None:
+                target['difficulty'] = (
+                    inherited
+                    if active == preset_id and inherited
+                    else before['difficulty']
+                )
+                data['inherited_difficulty'] = target['difficulty']
             target['strategy_defaults'] = {
                 **before['strategy_defaults'],
                 **target['strategy_defaults'],
             }
+            if (
+                target['mode'] == 'run'
+                and 'auto_buy_keycard' in before['strategy_defaults']
+            ):
+                target['strategy_defaults']['auto_buy_keycard'] = False
             if active is None:
                 data['free_mode_snapshot'] = before
         _check_settings(target, free=True)
@@ -301,13 +351,185 @@ class PresetStore:
                 return PresetResult(
                     None,
                     True,
-                    f'自动买卡会消耗齿轮硬币，{hint}。开启买卡并应用，或仅应用并保持买卡关闭。',
+                    f'「{name}」自动买卡会消耗齿轮硬币，{hint}。开启买卡并应用，或仅应用并保持买卡关闭。',
                     limit,
+                    name,
                 )
             target['strategy_defaults']['auto_buy_keycard'] = confirm_buy
         data['active_preset_id'] = preset_id
         if preset_id is None:
             data['free_mode_snapshot'] = None
         self._validate(data, restoring=preset_id is None)
-        write_yaml(self.path, data)
-        return PresetResult(deepcopy(target))
+        return PresetResult(deepcopy(target), preset_name=name)
+
+
+class BagelPresetManager:
+    """协调真实配置、路线槽位和预设文件。所有读改写共用路线存储锁。"""
+
+    def __init__(self, config: BagelConfig, store: BagelRouteStore):
+        self.config = config
+        self.store = store
+        self.presets = PresetStore(store, config)
+
+    def _snapshot(self, catalog: BagelRouteCatalog, scope: dict | None = None) -> dict:
+        # 自由底稿覆盖全部地图。比较预设时只取该地图和模式实际控制的槽位。
+        refs = []
+        for spawn in catalog.spawns:
+            if scope and (scope['mode'] != 'run' or scope['map_id'] != spawn.map_id):
+                continue
+            ref = catalog.active_ref(spawn.spawn_id)
+            if ref:
+                refs.append(ref.to_dict())
+        for room in catalog.rooms:
+            if scope and (scope['mode'] != 'keycard' or scope['map_id'] != room.map_id):
+                continue
+            selection = catalog.keycard.get(room.room_id)
+            if selection:
+                refs.extend(
+                    ref.to_dict()
+                    for ref in [selection.room, *selection.entries.values()]
+                    if ref
+                )
+        return {
+            'map_id': self.config.map_name,
+            'mode': self.config.mode,
+            'difficulty': self.config.difficulty,
+            'keycard_rooms': self.config.keycard_rooms,
+            'enabled_refs': refs,
+            'strategy_defaults': {
+                key: getattr(self.config, key)
+                for key in sorted(STRATEGIES | {'auto_buy_keycard'})
+            },
+        }
+
+    @serialized
+    def snapshot(self) -> dict:
+        return self._snapshot(self.store.load_catalog(read_only=True))
+
+    @serialized
+    def is_preset_modified(self) -> bool:
+        data = self.presets.load(restoring=True)
+        active = data['active_preset_id']
+        if active is None:
+            return False
+        preset = next((item for item in data['presets'] if item['id'] == active), None)
+        if preset is None:
+            return True
+        catalog = self.store.load_catalog(read_only=True)
+        current = self._snapshot(catalog, preset)
+        if preset['mode'] == 'run' and self.config.auto_buy_keycard:
+            return True
+        if any(
+            catalog.resolve(BagelRouteRef.from_dict(raw)) is None
+            for raw in preset['enabled_refs']
+        ):
+            return True
+        return self.presets.modified(current)
+
+    @staticmethod
+    def _select(catalog: BagelRouteCatalog, target: dict, *, restoring: bool) -> None:
+        map_id, mode = target['map_id'], target['mode']
+        for spawn in catalog.spawns:
+            if restoring or (mode == 'run' and spawn.map_id == map_id):
+                catalog.active[spawn.spawn_id] = None
+        for room in catalog.rooms:
+            if restoring or (mode == 'keycard' and room.map_id == map_id):
+                selection = catalog.keycard.setdefault(
+                    room.room_id, BagelKeycardSelection()
+                )
+                selection.room = None
+                selection.entries = dict.fromkeys(selection.entries)
+        slots = set()
+        for raw in target['enabled_refs']:
+            ref = BagelRouteRef.from_dict(raw)
+            room_id, spawn_id = catalog.binding(ref)
+            if (room_id, spawn_id) in slots:
+                raise ValueError('同一位置不能同时开启多条路线')
+            slots.add((room_id, spawn_id))
+            if room_id is None:
+                catalog.active[spawn_id] = ref
+            elif spawn_id is None:
+                catalog.keycard[room_id].room = ref
+            else:
+                catalog.keycard[room_id].entries[spawn_id] = ref
+        if restoring:
+            return
+        if mode == 'run':
+            if target['keycard_rooms'] or target['strategy_defaults'].get(
+                'auto_buy_keycard'
+            ):
+                raise ValueError('跑刀预设不能使用房卡或自动买卡')
+            catalog.validate_run_selection(map_id, target['difficulty'])
+            return
+        for room_id in target['keycard_rooms']:
+            problem = catalog.keycard_problem(room_id)
+            if problem:
+                raise ValueError(problem)
+            selection = catalog.keycard_selection(room_id)
+            if not any(
+                spawn.map_id == map_id
+                and spawn.appears_in(KEYCARD_DIFFICULTY)
+                and selection.entries.get(spawn.spawn_id)
+                for spawn in catalog.spawns
+            ):
+                raise ValueError(f'房间 {room_id} 没有可用入口')
+
+    @serialized
+    def apply(
+        self,
+        preset_id: str | None,
+        *,
+        confirm_auto_buy: bool = False,
+        keep_auto_buy_off: bool = False,
+    ) -> PresetResult:
+        """首次切换保存全图底稿，确认未完成时三份文件均保持原状。"""
+        if confirm_auto_buy is True and keep_auto_buy_off is True:
+            raise ValueError('买卡选项冲突')
+        decision = None
+        if confirm_auto_buy is True:
+            decision = True
+        elif keep_auto_buy_off is True:
+            decision = False
+        catalog = self.store.load_catalog(read_only=True)
+        current = self._snapshot(catalog)
+        if (
+            preset_id is None
+            and self.presets.load(restoring=True)['active_preset_id'] is None
+        ):
+            return PresetResult(current, preset_name='自由配置')
+        original = self.config.data
+        config_path = Path(self.config.file_path)
+        paths = [config_path, self.store.settings_path, self.presets.path]
+        try:
+            with (
+                file_transaction(paths),
+                self.presets.applying(
+                    preset_id, current, confirm_buy=decision
+                ) as result,
+            ):
+                if result.requires_confirmation:
+                    return result
+                target = result.settings
+                self._select(catalog, target, restoring=preset_id is None)
+                # 始终只合并六项受控设置；旧单房间配置仍按原有读取规则兼容。
+                updated = deepcopy(original)
+                updated.update(
+                    map=target['map_id'],
+                    mode=target['mode'],
+                    difficulty=target['difficulty'],
+                    keycard_rooms=list(target['keycard_rooms']),
+                    **target['strategy_defaults'],
+                )
+                self.config.data = updated
+                write_yaml(config_path, updated)
+                invalidate_cache(self.config.file_path)
+                self.store._write_settings(catalog.active, catalog.keycard)
+            return result
+        except Exception:
+            self.config.data = original
+            invalidate_cache(self.config.file_path)
+            raise
+
+    @serialized
+    def reset(self, **options) -> PresetResult:
+        return self.apply(self.presets.load()['active_preset_id'], **options)
