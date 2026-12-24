@@ -96,6 +96,19 @@ def test_recover_after_chain_deletion(store, empty_work_dir):
         manager.apply('run', before)
 
 
+def test_recover_after_preset_removal(store, empty_work_dir):
+    manager = PresetStore(store)
+    manager.install([preset(store)])
+    before = settings(BagelConfig(0, 'removed'), store)
+    selected = manager.apply('card', before, confirm_buy=False).settings
+    data = manager.load()
+    data['presets'] = []
+    manager.path.write_text(yaml.safe_dump(data), encoding='utf-8')
+    with manager.applying(None, selected) as result:
+        assert result.settings == before
+    assert manager.load()['active_preset_id'] is None
+
+
 @pytest.mark.parametrize('difficulty', ['常规', None])
 def test_blackwater_difficulty_before_write(store, empty_work_dir, difficulty):
     config = BagelConfig(0, 'test')

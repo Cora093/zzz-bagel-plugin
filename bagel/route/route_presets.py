@@ -121,7 +121,7 @@ class PresetStore:
         self.config = config
         self.path = store.data_dir / 'presets.yml'
 
-    def _validate(self, data: dict) -> None:
+    def _validate(self, data: dict, *, restoring: bool = False) -> None:
         fields(
             data,
             {'schema_version', 'active_preset_id', 'free_mode_snapshot', 'presets'},
@@ -133,6 +133,15 @@ class PresetStore:
             or not isinstance(data['presets'], list)
         ):
             raise ValueError('预设文件格式错误')
+        active = data['active_preset_id']
+        snapshot = data['free_mode_snapshot']
+        if snapshot is not None:
+            _check_settings(snapshot, free=True)
+        elif active is not None:
+            raise ValueError('缺少自由配置')
+        # 恢复只依赖底稿。官方条目可能已随升级移除或要求新能力。
+        if restoring:
+            return
         ids = set()
         for preset in data['presets']:
             envelope(
@@ -150,13 +159,8 @@ class PresetStore:
             _check_settings({k: preset[k] for k in SETTINGS}, free=False)
             if preset['base_preset_hash'] != preset_hash(preset):
                 raise ValueError('预设摘要不一致')
-        active = data['active_preset_id']
-        if active is not None and (
-            check_id(active) not in ids or data['free_mode_snapshot'] is None
-        ):
-            raise ValueError('缺少当前预设或自由配置')
-        if data['free_mode_snapshot'] is not None:
-            _check_settings(data['free_mode_snapshot'], free=True)
+        if active is not None and check_id(active) not in ids:
+            raise ValueError('缺少当前预设')
 
     @staticmethod
     def _check_refs(preset: dict, catalog: BagelRouteCatalog) -> None:
@@ -176,7 +180,7 @@ class PresetStore:
                 raise ValueError('预设引用的房间未选中')
 
     @serialized
-    def load(self) -> dict:
+    def load(self, *, restoring: bool = False) -> dict:
         if not self.path.exists():
             return {
                 'schema_version': 1,
@@ -185,7 +189,7 @@ class PresetStore:
                 'presets': [],
             }
         data = yaml.safe_load(self.path.read_text(encoding='utf-8'))
-        self._validate(data)
+        self._validate(data, restoring=restoring)
         return data
 
     @serialized
@@ -230,7 +234,9 @@ class PresetStore:
     ) -> Iterator[PresetResult]:
         """调用方在作用域内落配，失败时抛出异常以恢复预设选择和底稿。"""
         with _store_lock:
-            original = self.load() if self.path.exists() else None
+            original = (
+                self.load(restoring=preset_id is None) if self.path.exists() else None
+            )
             result = self.apply(preset_id, current, **options)
             try:
                 yield result
@@ -252,7 +258,7 @@ class PresetStore:
         buy_keycard_limit: int | None = None,
     ) -> PresetResult:
         """None 请求确认，True 开启买卡，False 仅应用其余配置。"""
-        data = self.load()
+        data = self.load(restoring=preset_id is None)
         before = deepcopy({k: current[k] for k in SETTINGS})
         _check_settings(before, free=True)
         active = data['active_preset_id']
@@ -302,6 +308,6 @@ class PresetStore:
         data['active_preset_id'] = preset_id
         if preset_id is None:
             data['free_mode_snapshot'] = None
-        self._validate(data)
+        self._validate(data, restoring=preset_id is None)
         write_yaml(self.path, data)
         return PresetResult(deepcopy(target))
