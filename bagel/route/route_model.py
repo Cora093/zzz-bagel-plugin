@@ -519,7 +519,12 @@ class BagelRouteRef:
         fields(data, {'kind', 'source', 'id'})
         if data['kind'] not in ('route', 'chain') or data['source'] not in SOURCES:
             raise ValueError('引用类型或来源无效')
-        return cls(data['source'], check_id(data['id']), data['kind'])
+        default_route = data['source'] == SOURCE_DEFAULT and data['kind'] == 'route'
+        return cls(
+            data['source'],
+            check_id(data['id'], default_route=default_route),
+            data['kind'],
+        )
 
     def to_json(self) -> dict[str, str]:
         """写入配置或推给网页的形式。"""
@@ -713,9 +718,15 @@ class BagelRoute:
     def from_dict(cls, data: Any, source: str) -> BagelRoute:
         if not isinstance(data, dict):
             raise ValueError('路线文件不是对象')
-        if 'schema_version' not in data:
+        legacy = 'schema_version' not in data
+        if legacy:
             data = migrate_v2_to_v3(data)
-        envelope(data, ROUTE_VERSION, {'map_id', 'mode', 'role', 'anchors', 'points'})
+        envelope(
+            data,
+            ROUTE_VERSION,
+            {'map_id', 'mode', 'role', 'anchors', 'points'},
+            default_route=source == SOURCE_DEFAULT,
+        )
         check_anchors(data['anchors'])
         role, mode = data['role'], data['mode']
         if role not in ('standalone', 'entry', 'room', 'segment') or mode not in (
@@ -727,7 +738,7 @@ class BagelRoute:
             raise ValueError('路线没有点')
         route = cls(
             data['id'],
-            validate_route_name(data['name']),
+            data['name'] if legacy else validate_route_name(data['name']),
             source=source,
             points=[
                 BagelRoutePoint.from_dict(point, v3=True) for point in data['points']

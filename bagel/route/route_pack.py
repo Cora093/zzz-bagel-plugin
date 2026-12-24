@@ -113,10 +113,9 @@ def _validate(data: dict, catalog: BagelRouteCatalog) -> BagelRouteCatalog:
     for raw in payload['routes']:
         if not isinstance(raw, dict) or raw.get('schema_version') != 3:
             raise ValueError('包内路线必须为 v3')
-        route = BagelRoute.from_dict(raw, 'custom')
-        if route.route_id in defaults:
-            route.source = 'default'
-        elif not CUSTOM_ID_PATTERN.fullmatch(route.route_id):
+        source = 'default' if raw.get('id') in defaults else 'custom'
+        route = BagelRoute.from_dict(raw, source)
+        if source == 'custom' and not CUSTOM_ID_PATTERN.fullmatch(route.route_id):
             raise ValueError('自定义路线标识不合法')
         if route.route_id in ids:
             raise ValueError('包内路线标识重复')

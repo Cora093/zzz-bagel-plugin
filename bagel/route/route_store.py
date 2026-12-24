@@ -571,14 +571,22 @@ class BagelRouteStore:
             for route in pending.values():
                 self._write_route(route)
             write_yaml(self.chains_path, data)
-        except Exception:
+        except Exception as error:
+            failures = []
             for path, original in reversed(originals.items()):
-                if original is None:
-                    path.unlink(missing_ok=True)
-                elif not path.exists() or path.read_bytes() != original:
-                    tmp = path.with_suffix('.rollback')
-                    tmp.write_bytes(original)
-                    os.replace(tmp, path)
+                try:
+                    if original is None:
+                        path.unlink(missing_ok=True)
+                    elif not path.exists() or path.read_bytes() != original:
+                        tmp = path.with_suffix('.rollback')
+                        tmp.write_bytes(original)
+                        os.replace(tmp, path)
+                except OSError as rollback_error:
+                    failures.append(f'{path.name}：{rollback_error}')
+            if failures:
+                raise BagelRouteConfigError(
+                    f'保存流程链失败：{error}，未能恢复：{"；".join(failures)}'
+                ) from error
             raise
 
     def _read_routes(self) -> tuple[list[BagelRoute], list[str]]:
@@ -1102,14 +1110,20 @@ class BagelRouteStore:
 
         if path.exists():
             original = path.read_bytes()
-            if json.loads(original).get('version') == 2:
+            try:
+                old = json.loads(original)
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                raise BagelRouteConfigError(f'原路线损坏，无法备份：{path.name}') from error
+            if not isinstance(old, dict):
+                raise BagelRouteConfigError(f'原路线格式无效，无法备份：{path.name}')
+            if old.get('version') == 2:
                 backup = self.custom_dir / '.v2_backup' / path.name
                 backup.parent.mkdir(parents=True, exist_ok=True)
                 if not backup.exists():
                     tmp = backup.with_suffix('.tmp')
                     try:
                         tmp.write_bytes(original)
-                        tmp.rename(backup)
+                        os.replace(tmp, backup)
                     finally:
                         tmp.unlink(missing_ok=True)
         _atomic_write(path, text, check)

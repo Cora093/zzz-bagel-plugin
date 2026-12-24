@@ -6,7 +6,9 @@ import re
 from typing import Any
 
 ENVELOPE = {'schema_version', 'id', 'name', 'meta', 'requires', 'extensions'}
-ID_PATTERN = re.compile(r'[\w-][\w -]{0,127}')
+ID_PATTERN = re.compile(r'(?!.*\.\.)[\w-](?:[\w.-]{0,126}[\w-])?')
+# 这两个历史标识已写入玩家的路线开关，只对默认路线及其引用保留兼容。
+LEGACY_DEFAULT_IDS = ('设备检修站 D23-默认', '设备检修站 TOPS-默认')
 CUSTOM_ID_PATTERN = re.compile(r'custom_[0-9a-z_]{1,48}')
 CAPABILITIES = {'transfer.elevator'}
 
@@ -34,7 +36,9 @@ def fields(value: Any, required: set[str], optional: set[str] | None = None) -> 
         raise ValueError(f'缺少字段 {missing} 或未知字段 {extra}')
 
 
-def check_id(value: Any) -> str:
+def check_id(value: Any, *, default_route: bool = False) -> str:
+    if default_route and value in LEGACY_DEFAULT_IDS:
+        return value
     if (
         not isinstance(value, str)
         or not ID_PATTERN.fullmatch(value)
@@ -48,11 +52,18 @@ def strings(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
-def envelope(data: dict, version: int, keys: set[str], *, pack: bool = False) -> None:
+def envelope(
+    data: dict,
+    version: int,
+    keys: set[str],
+    *,
+    pack: bool = False,
+    default_route: bool = False,
+) -> None:
     fields(data, keys | {'id', 'name', 'schema_version'}, ENVELOPE)
     if type(data['schema_version']) is not int or data['schema_version'] != version:
         raise ValueError('不支持的文件版本')
-    check_id(data['id'])
+    check_id(data['id'], default_route=default_route)
     if not isinstance(data['name'], str) or not data['name'].strip():
         raise ValueError('名称不能为空')
     requires = data.get('requires', [])

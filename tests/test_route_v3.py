@@ -14,6 +14,7 @@ from bagel.route.route_model import (
     BagelRouteRef,
     migrate_v2_to_v3,
 )
+from bagel.route.route_schema import check_id
 from bagel.route.route_store import BagelRouteStore
 
 
@@ -197,3 +198,54 @@ def test_reject_dangling_anchor_and_rebinding(store):
     with pytest.raises(ValueError, match='覆盖路线'):
         store.save_chains(anchors, [chain], [first])
     assert store.load_route(first.ref).mode == 'run'
+
+
+def test_old_long_name_can_be_loaded_and_renamed(store, legacy):
+    legacy['name'] = '旧' * 41
+    store.custom_dir.mkdir()
+    path = store.custom_dir / 'custom_old.route.json'
+    path.write_text(json.dumps(legacy), encoding='utf-8')
+    route = store.load_route(BagelRouteRef('custom', 'custom_old'))
+    assert route.name == legacy['name']
+    with pytest.raises(ValueError):
+        store.rename_custom_route(route.route_id, legacy['name'])
+    store.rename_custom_route(route.route_id, '新名')
+    assert store.load_route(route.ref).name == '新名'
+
+
+def test_id_boundaries():
+    assert check_id('pack.v1') == 'pack.v1'
+    for invalid in ('a b', 'a..b', '.', '.a', 'a.', 'a/b', 'a:b', r'a\b'):
+        with pytest.raises(ValueError):
+            check_id(invalid)
+
+
+def test_corrupt_original_kept_on_backup_failure(store):
+    route = store.create_custom_route('损坏原件', 'janus_video_store')
+    path = store.custom_dir / f'{route.route_id}.route.json'
+    path.write_bytes(b'{')
+    with pytest.raises(route_store.BagelRouteConfigError, match='备份'):
+        store._write_route(route)
+    assert path.read_bytes() == b'{'
+
+
+def test_rollback_continues_after_replace_failure(store, monkeypatch):
+    anchors, chain, first, last = make_chain(store)
+    first_path = store.custom_dir / f'{first.route_id}.route.json'
+    original = first_path.read_bytes()
+    replace_file = route_store.os.replace
+
+    def fail_replace(src, dest):
+        if dest == store.chains_path:
+            raise OSError('提交失败')
+        if src.suffix == '.rollback' and dest.name.startswith(last.route_id):
+            raise OSError('还原失败')
+        replace_file(src, dest)
+
+    monkeypatch.setattr(route_store.os, 'replace', fail_replace)
+    anchors['mid']['x'] = 848
+    with pytest.raises(
+        route_store.BagelRouteConfigError, match='提交失败.*custom_b.*还原失败'
+    ):
+        store.save_chains(anchors, [chain])
+    assert first_path.read_bytes() == original
