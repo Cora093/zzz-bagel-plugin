@@ -197,7 +197,7 @@
 
 进局后游戏会自动打开局内大地图，约 30 秒后自动关闭。确认入场时认到「大地图图例」就点左上返回主动关闭，下一帧继续核对局内画面，不空等。
 
-某种特殊事件（例如「样本定位」）第一次刷出时，大地图上方还会盖一层「玩法引导」弹窗，挡住图例，见 [gameplay_guide_sample_locate.png](materials/misc/gameplay_guide_sample_locate.png)。确认入场、[超时复核](#选图与难度)和[首次启动恢复](#首次启动恢复)都先于大地图识别它：
+某种特殊事件（例如「样本定位」）第一次刷出时，大地图上方还会盖一层「玩法引导」弹窗，挡住图例，见 [gameplay_guide_sample_locate.png](materials/misc/gameplay_guide_sample_locate.png)。
 
 确认入场、[超时复核](#选图与难度)和[首次启动恢复](#首次启动恢复)都先于大地图识别「玩法引导」弹窗（区域见 `screen_info/bagel_hud.yml`）；认出后用主仓模板 `menu/btn_close` 找右上角关闭按钮并点击，找不到关闭按钮按失败重试处理，重试用完后入场停止。关闭引导后大地图仍在，按上一段关闭。
 
