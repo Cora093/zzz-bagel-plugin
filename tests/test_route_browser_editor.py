@@ -16,6 +16,7 @@ import json
 import os
 import queue
 import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -25,12 +26,8 @@ from urllib.parse import quote
 import pytest
 from one_dragon.utils import os_utils
 from PySide6.QtCore import (
-    QEventLoop,
-    QMetaObject,
     QObject,
-    Qt,
     QThread,
-    QTimer,
     QUrl,
     Signal,
 )
@@ -130,28 +127,21 @@ def _request(
 def _run_http_with_qt(app: QApplication, fn: Callable[[], Any]) -> Any:
     """在工作线程执行阻塞 HTTP 调用，同时在主线程泵 Qt 事件队列。"""
     box: dict[str, Any] = {}
-    loop = QEventLoop()
-    deadline = QTimer(loop)
-    deadline.setSingleShot(True)
-    deadline.timeout.connect(loop.quit)
-
     def _worker() -> None:
         try:
             box['value'] = fn()
         except BaseException as exc:  # pragma: no cover - 透传测试断言异常
             box['error'] = exc
-        finally:
-            QMetaObject.invokeMethod(loop, 'quit', Qt.ConnectionType.QueuedConnection)
 
     worker = threading.Thread(target=_worker, daemon=True)
     worker.start()
-    deadline.start(10_000)
-    loop.exec()
-    if not deadline.isActive():
-        raise TimeoutError('等待 HTTP + Qt 调度超时')
-    deadline.stop()
+    deadline = time.monotonic() + 10
+    while worker.is_alive():
+        if time.monotonic() >= deadline:
+            raise TimeoutError('等待 HTTP + Qt 调度超时')
+        app.processEvents()
+        worker.join(timeout=0.001)
     app.processEvents()
-    worker.join(timeout=1.0)
     if 'error' in box:
         raise box['error']
     return box['value']
@@ -464,6 +454,11 @@ def test_local_web_server_static_and_allowlist() -> None:
         assert headers['cross-origin-resource-policy'] == 'same-origin'
         assert headers['referrer-policy'] == 'no-referrer'
         assert '贝果路线编辑器' in body.decode('utf-8')
+        assert b'type="module" src="/web/js/main.js"' in body
+        for url, mime in [('/web/js/main.js', 'text/javascript'), ('/web/css/editor.css', 'text/css')]:
+            status, headers, body = _request(server.port, 'GET', url)
+            assert status == 200 and body
+            assert headers['content-type'] == f'{mime}; charset=utf-8'
 
         status, headers, body = _request(
             server.port, 'GET', '/assets/game_data/map_locator/layers.json',
@@ -481,6 +476,10 @@ def test_local_web_server_static_and_allowlist() -> None:
         assert len(img_bytes) > 0
 
         for blocked in (
+            '/web/js/../../config.py',
+            '/web/js/%2e%2e/%2e%2e/config.py',
+            '/web/css/..%5c..%5cconfig.py',
+            '/assets/game_data/bagel/layers/../keycard_rooms.yml',
             '/const.py',
             '/bagel/const.py',
             '/assets/cover.webp',
@@ -495,6 +494,31 @@ def test_local_web_server_static_and_allowlist() -> None:
         server.close()
         server.close()  # 重复关闭不抛异常
     assert server.is_closed
+
+
+def test_disconnect_only_closes_matching_stream(tmp_path: Path) -> None:
+    from bagel.gui.local_web_server import LocalWebServer
+
+    layers = tmp_path / 'assets/game_data/bagel/layers'
+    layers.mkdir(parents=True)
+    (layers / 'icons.svg').write_text('<svg/>')
+    server = LocalWebServer(tmp_path)
+    conn = http.client.HTTPConnection(server.host, server.port, timeout=3)
+    try:
+        status, headers, _ = _request(server.port, 'GET', '/assets/game_data/bagel/layers/icons.svg')
+        assert status == 200 and headers['content-type'] == 'image/svg+xml; charset=utf-8'
+        conn.request('GET', f'/api/events?client=one&token={server.token}')
+        response = conn.getresponse()
+        _read_sse_event(response)
+        path = '/api/client/disconnect?client=one'
+        assert _request(server.port, 'POST', path)[0] == 403
+        assert _request(server.port, 'POST', f'/api/client/disconnect?client=two&token={server.token}')[0] == 200
+        assert len(server._subscribers) == 1
+        assert _request(server.port, 'POST', f'{path}&token={server.token}')[0] == 200
+        assert not server._subscribers and not response.read()
+    finally:
+        conn.close()
+        server.close()
 
 
 def test_local_web_server_security_guards() -> None:
@@ -834,7 +858,7 @@ def test_editor_can_repair_active_route_with_foreign_point(qt_app: QApplication,
 
         snapshot = editor.get_state_snapshot()
         saved = next(r for r in snapshot['routes'] if r['route_id'] == route.route_id)
-        assert saved['points'] == data['points']
+        assert saved['points'] == [dict(route.points[0].to_editor(), layer=point['layer']) for point in data['points']]
         binding = next(s for s in snapshot['spawns'] if s['spawn_id'] == spawn.spawn_id)
         assert '第 2 点' in binding['problem']
         store.save_custom_route(route.route_id, route.points)
@@ -1097,6 +1121,8 @@ def test_lifecycle_reuse_browser_open_and_setting_interface(
     qt_app: QApplication, isolated_ctx: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """重复打开复用同一端口，集成启动器下也提供入口，调起默认浏览器，退出清理无挂起。"""
+    from PySide6.QtCore import QEvent
+
     from bagel.config import BagelConfig
     from bagel.gui.route_web_editor import acquire_route_editor
 
@@ -1180,6 +1206,7 @@ def test_lifecycle_reuse_browser_open_and_setting_interface(
     new_editor.close()
     page.close()
     page.deleteLater()
+    qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def test_http11_keepalive_chunked_negative_length_and_state_error() -> None:

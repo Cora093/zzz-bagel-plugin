@@ -10,7 +10,7 @@
 
 点击设置页的「打开路线编辑器」后，`BagelRouteEditor` 启动（或复用已在运行的）`LocalWebServer`，打开带本次会话随机令牌的首页地址 `http://127.0.0.1:<port>/?token=<token>`：
 
-- **静态资源**：服务仅暴露首页 `/`（映射到 `web/index.html`）与 `assets/game_data/map_locator/` 下的底图及清单；其他路径，以及含 `..`、反斜杠或越界解析的路径，一律返回 404。因为页面与底图都经由本机 HTTP 读出，插件位于本地目录、UNC 网络路径或 SMB 映射盘时行为完全一致，也不再依赖 `QtWebEngine` 或 Chromium 沙箱绕过变量。
+- **静态资源**：服务仅暴露首页 `/`（映射到 `web/index.html`）、`web/js/` 下的原生模块、`web/css/` 下的样式、`assets/game_data/bagel/layers/` 下的参考图层及 `assets/game_data/map_locator/` 下的底图和清单；其他路径，以及含 `..`、反斜杠或越界解析的路径，一律返回 404。因为页面与底图都经由本机 HTTP 读出，插件位于本地目录、UNC 网络路径或 SMB 映射盘时行为完全一致，也不再依赖 `QtWebEngine` 或 Chromium 沙箱绕过变量。
 - **REST 与 SSE**：
   - `GET /api/state` 返回完整当前状态（出生点、房间、路线、状态文案、录制/试跑/持续定位态与打点键位提示）。
   - `GET /api/events?token=...` 建立 SSE 长连接：连接时立即推送完整 `state`（刷新页面或断线重连后可恢复录制现场），随后实时推送 `data`、`status`、`busy`、`theme`、`recording_started`、`recording_stopped`、`point_added`、`point_popped`、`position`、`located`、`track_stopped` 与 `server_closing` 事件。订阅和快照在 Qt 主线程中串行建立，快照携带事件版本；服务端只发送版本更新的排队事件，避免重连后重复增删点。
@@ -24,7 +24,7 @@
 
 ## 路线文件中的点
 
-点只有全局坐标（取整）、所在完整分层与类型，顺序本身就是路线，不存连线与动作。走到点上做什么由执行时识别交互物决定。点类型清单与录制键位见 `bagel/route/route_model.py`。
+点记录 `x`、`y`、`layer`、`kind`、`params`、`note` 和 `extensions`。普通箱子子类放在 `params.category`。顺序本身就是路线，不存连线与动作。走到点上做什么由执行时识别交互物决定。点类型清单与录制键位见 `bagel/route/route_model.py`。
 
 门是按一下 F 就开的普通门；房卡门是要刷门禁卡（长按 F）才开的门，执行规则见[刷卡处](container.md#刷卡处)。
 
@@ -32,10 +32,10 @@
 
 机械保险箱下面可以标机械保险箱（概率出现）`mechanical_safe_optional` 与数据机箱 `data_chassis`（黑水基地的长按容器）；电子保险箱下面可以标电子保险箱（概率出现）`electronic_safe_optional`。编辑器下拉框里分别归在「电子保险箱」与「机械保险箱」分组下，颜色沿用所属类型。数据机箱与机械保险箱（概率出现）打开[低出货跳过](container.md#低出货跳过)时与机械保险箱一样处理；两种概率出现的保险箱在未刷出时会减少位置重试次数并跳过此点，避免卡死，详见[打点路线导航](navigation.md#出生识别与导航)。录制时先打电子保险箱或机械保险箱，再在编辑器里改类型。
 
-电梯点比其它点多两个字段，只有电梯点会写入文件：
+电梯点的 `kind` 为 `transfer`，`params.type` 为 `elevator`。编辑器提供两项设置。
 
-- **楼层文字**（`elevator_option`）：填楼层列表里出现的文字，如「负二层站台」。留空表示这电梯没有选项、进门直接移动。填了的话执行时会在电梯选项区域按这段文字匹配后点击。
-- **出梯方向**（`elevator_exit`）：决定出电梯时按住前进还是后退，保存时校验，填其他值会被拒绝。
+- **楼层文字**（`params.target_label`）：填楼层列表里出现的文字，如「负二层站台」。留空表示这电梯没有选项、进门直接移动。填了的话执行时会在电梯选项区域按这段文字匹配后点击。
+- **出梯方向**（`params.exit_direction`）：决定出电梯时按住前进还是后退，保存时校验，填其他值会被拒绝。
 
 执行规则见[电梯进出](navigation.md#电梯进出)。
 

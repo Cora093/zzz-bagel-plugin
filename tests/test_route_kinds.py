@@ -53,7 +53,8 @@ def _js_object_keys(html: str, name: str) -> set[str]:
 
 def test_web_kind_tables_match_python() -> None:
     """网页与执行悬浮窗的类型名、颜色表与 Python 一致，新增类型时两边都要加。"""
-    html = (PLUGIN_DIR / 'web' / 'index.html').read_text(encoding='utf-8')
+    html = '\n'.join((PLUGIN_DIR / 'web' / 'js' / filename).read_text(encoding='utf-8')
+                     for filename in ('state.js', 'theme.js'))
     assert _js_object_keys(html, 'KIND_LABELS') == set(KIND_LABELS)
     assert _js_object_keys(html, 'KIND_COLORS') == set(KIND_COLORS)
     assert set(run_overlay.KIND_LABELS) == set(KIND_LABELS)
