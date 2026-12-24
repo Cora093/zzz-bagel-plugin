@@ -1,5 +1,8 @@
-import { buildMapComposites, mapsReady } from './maps.js';
-import { draw } from './canvas.js';
+let redraw;
+
+export function bindThemeRedraw(callback) {
+  redraw = callback;
+}
 
 // 节点、列表和键位提示共用 CSS 色表。具体容器沿用所属类型的颜色。
 const KIND_COLORS = {
@@ -50,8 +53,7 @@ function applyTheme(theme) {
   root.dataset.theme = theme;
   colors = readCanvasColors();
   // 保留视野、表单焦点和编辑状态，仅替换底图缓存并重绘。
-  if (mapsReady) buildMapComposites();
-  draw();
+  redraw();
 }
 
 export { kindColor, colors, applyTheme };

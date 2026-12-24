@@ -1,9 +1,12 @@
 import { MAX_SCALE, canvas, ctx, getSpawn, shownRoute, state, wrap } from './state.js';
-import { draw, globalToScreen } from './canvas.js';
 import { call } from './api.js';
-import { hidePointMenu, renderAll } from './point_editor.js';
 import { colors } from './theme.js';
-import { selectMap } from './route_list.js';
+
+let draw, globalToScreen, hidePointMenu, renderAll, selectMap;
+
+export function bindMapCallbacks(callbacks) {
+  ({ draw, globalToScreen, hidePointMenu, renderAll, selectMap } = callbacks);
+}
 
 // ---------- 地图 ----------
 

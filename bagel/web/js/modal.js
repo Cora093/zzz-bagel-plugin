@@ -1,8 +1,13 @@
 import { ROOM_PREFIX, busyReason, escapeHtml, getRoom, getSpawn, groupIdOf, isCustom, isRoomAnchor, isRoomSegment, realSpawnsOnMap, routeByKey, routeKey, segmentBadge, state } from './state.js';
-import { requestToggle, selectRoute, spawnOptions } from './route_list.js';
 import { call, notify } from './api.js';
 import { guardUnsaved, nextName } from './draft.js';
 import { emit } from './extensions.js';
+
+let requestToggle, selectRoute, spawnOptions;
+
+export function bindModalActions(actions) {
+  ({ requestToggle, selectRoute, spawnOptions } = actions);
+}
 
 // 路线用途：'' 跑刀路线；'entry:<房间>' 开房卡入口段；'room:<房间>' 开房卡房间段。
 // 表单里先选大类（跑刀／开房卡），开房卡再选段和房间，提交时拼回这个字符串。

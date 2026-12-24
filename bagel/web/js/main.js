@@ -1,13 +1,24 @@
 import { DRAG_THRESHOLD, MAX_SCALE, canEdit, hasUnsavedEdits, hud, state, wrap } from './state.js';
-import { clampToMap, cycleOverlap, draw, hitPoint, hitSegment, hitSpawn, localMouse, pressPoint, renderHud, toGlobal } from './canvas.js';
-import { afterEdit, cancelInsert, deletePoint, hidePointMenu, insertPointAfter, isTypingTarget, nudgePoint, pointMenu, renderDetail, showPointMenu } from './point_editor.js';
-import { boot, focusedLayer, onFocusedLayer, resizeCanvas } from './maps.js';
-import { guardUnsaved, recordHistory, redoEdit, saveDraft, undoEdit } from './draft.js';
-import { selectSpawn } from './route_list.js';
-import { closeModal, modalOpen, openCreateRoute, openManage, openRecordDialog } from './modal.js';
+import { clampToMap, cycleOverlap, draw, globalToScreen, hitPoint, hitSegment, hitSpawn, localMouse, pressPoint, renderHud, toGlobal } from './canvas.js';
+import { afterEdit, cancelInsert, deletePoint, hidePointMenu, insertPointAfter, isTypingTarget, nudgePoint, pointMenu, renderAll, renderDetail, showPointMenu } from './point_editor.js';
+import { bindMapCallbacks, boot, buildMapComposites, focusedLayer, mapsReady, onFocusedLayer, resizeCanvas } from './maps.js';
+import { bindDraftCallbacks, guardUnsaved, recordHistory, redoEdit, saveDraft, undoEdit } from './draft.js';
+import { bindListRender, requestToggle, selectMap, selectRoute, selectSpawn, spawnOptions } from './route_list.js';
+import { bindModalActions, closeModal, modalOpen, openCreateRoute, openManage, openRecordDialog, showModal } from './modal.js';
+import { bindThemeRedraw } from './theme.js';
 import { AUTH_TOKEN, DEFAULT_KEY_HINTS, call, renderKeyHints, setTopStatus, syncTopBar } from './api.js';
 import { emit } from './extensions.js';
 import { connectEvents } from './events.js';
+
+// 先装配跨模块操作，再监听输入和建立 SSE 连接。
+bindThemeRedraw(() => {
+  if (mapsReady) buildMapComposites();
+  draw();
+});
+bindMapCallbacks({ draw, globalToScreen, hidePointMenu, renderAll, selectMap });
+bindDraftCallbacks({ afterEdit, renderAll, closeModal, showModal });
+bindModalActions({ requestToggle, selectRoute, spawnOptions });
+bindListRender(renderAll);
 
 wrap.addEventListener('mousedown', (e) => {
   if (e.button !== 0) return;

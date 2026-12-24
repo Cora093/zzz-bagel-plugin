@@ -1,8 +1,12 @@
 import { HISTORY_LIMIT, canEdit, clone, escapeHtml, getSpawn, groupIdOf, hasUnsavedEdits, resetDraft, savedRoute, state } from './state.js';
-import { afterEdit, renderAll } from './point_editor.js';
 import { call, notify } from './api.js';
-import { closeModal, showModal } from './modal.js';
 import { panIntoView, renderMapTabs, showFloorOf } from './maps.js';
+
+let afterEdit, renderAll, closeModal, showModal;
+
+export function bindDraftCallbacks(callbacks) {
+  ({ afterEdit, renderAll, closeModal, showModal } = callbacks);
+}
 
 // ---------- 撤销与重做 ----------
 

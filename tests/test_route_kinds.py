@@ -1,6 +1,7 @@
 """路线点类型：具体容器类别的读写、交互归类，以及网页与 Python 两份类型表一致。"""
 
 import re
+from graphlib import TopologicalSorter
 
 from bagel.defs import PLUGIN_DIR
 from bagel.gui import run_overlay
@@ -12,6 +13,18 @@ from bagel.route.route_model import (
     BagelRoutePoint,
     interaction_kind,
 )
+
+
+def test_editor_imports_are_acyclic() -> None:
+    modules = {}
+    for path in (PLUGIN_DIR / 'web' / 'js').glob('*.js'):
+        code = path.read_text(encoding='utf-8')
+        modules[path.name] = re.findall(
+            r'''^(?:import|export)\s+(?:[^;]*?\bfrom\s+)?['"]\./([^'"]+\.js)['"]''',
+            code, re.M,
+        )
+    assert 'events.js' in modules['main.js']
+    assert set(TopologicalSorter(modules).static_order()) == modules.keys()
 
 
 def test_point_round_trip_and_interaction_kind() -> None:

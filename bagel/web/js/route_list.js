@@ -1,10 +1,15 @@
 import { activeRouteOf, busyReason, escapeHtml, getSpawn, groupIdOf, isCustom, realSpawnsOnMap, resetDraft, routeByKey, routeKey, routesForSpawn, segmentBadge, slotName, slotPeers, spawnsOnMap, state } from './state.js';
 import { defaultFloor, fitMap, focusRoute, renderMapTabs } from './maps.js';
-import { renderAll } from './point_editor.js';
 import { activateCall, notify } from './api.js';
 import { guardUnsaved } from './draft.js';
 import { emit } from './extensions.js';
 import { closeModal, openCopyRoute, openCreateRoute, openTrial, showModal } from './modal.js';
+
+let renderAll;
+
+export function bindListRender(callback) {
+  renderAll = callback;
+}
 
 // ---------- 选择 ----------
 
