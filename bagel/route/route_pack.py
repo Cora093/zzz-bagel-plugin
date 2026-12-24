@@ -146,7 +146,9 @@ def _validate(data: dict, catalog: BagelRouteCatalog) -> BagelRouteCatalog:
     return assets
 
 
-def validate_pack(store: BagelRouteStore, raw: bytes | str) -> BagelRouteCatalog:
+def _read_pack(
+    store: BagelRouteStore, raw: bytes | str
+) -> tuple[BagelRouteCatalog, dict[str, str]]:
     if isinstance(raw, str):
         raw = raw.encode('utf-8')
     if not isinstance(raw, bytes) or len(raw) > MAX_PACK_BYTES:
@@ -158,7 +160,8 @@ def validate_pack(store: BagelRouteStore, raw: bytes | str) -> BagelRouteCatalog
             parse_constant=_reject_constant,
             parse_float=_finite_float,
         )
-        return _validate(data, store.load_assets())
+        assets = _validate(data, store.load_assets())
+        return assets, {'pack_id': data['id'], 'version': data['version']}
     except (
         KeyError,
         TypeError,
@@ -167,6 +170,11 @@ def validate_pack(store: BagelRouteStore, raw: bytes | str) -> BagelRouteCatalog
         OverflowError,
     ) as error:
         raise ValueError('路线包数据无效') from error
+
+
+def validate_pack(store: BagelRouteStore, raw: bytes | str) -> BagelRouteCatalog:
+    assets, _ = _read_pack(store, raw)
+    return assets
 
 
 @serialized
@@ -230,22 +238,54 @@ def _new_name(name: str, used: set[str], limit: int = 128) -> str:
         index += 1
 
 
+class ImportResult(list[BagelRouteRef]):
+    """列表兼容旧调用方，按写入顺序包含新增和覆盖的引用。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.imported: list[BagelRouteRef] = []
+        self.skipped: list[BagelRouteRef] = []
+        self.overwritten: list[BagelRouteRef] = []
+        self.id_map: dict[BagelRouteRef, BagelRouteRef] = {}
+        self.anchor_id_map: dict[str, str] = {}
+
+    def record(
+        self,
+        original: BagelRouteRef,
+        target: BagelRouteRef,
+        *,
+        skip: bool = False,
+        overwrite: bool = False,
+    ) -> None:
+        self.id_map[original] = target
+        if skip:
+            self.skipped.append(original)
+            return
+        self.append(target)
+        if overwrite:
+            self.overwritten.append(target)
+        else:
+            self.imported.append(target)
+
+
 @serialized
 def import_pack(
     store: BagelRouteStore, raw: bytes | str, *, conflict: str = 'rename'
-) -> list[BagelRouteRef]:
+) -> ImportResult:
     if conflict not in ('rename', 'skip', 'overwrite'):
         raise ValueError('不支持的冲突处理方式')
-    incoming = validate_pack(store, raw)
+    incoming, source = _read_pack(store, raw)
+    result = ImportResult()
     catalog = store.load_assets()
     anchors = deepcopy(catalog.anchors)
-    rename = {}
+    rename = result.anchor_id_map
     for key, anchor in incoming.anchors.items():
         target = key
         if key in anchors:
             if conflict == 'skip':
                 if anchor != anchors[key]:
                     raise ValueError('同名锚点位置或内容不同，无法复用')
+                rename[key] = key
                 continue
             if conflict == 'rename':
                 target = _new_name(key, set(anchors) | incoming.anchors.keys())
@@ -253,7 +293,6 @@ def import_pack(
         rename[key] = target
     existing = {r.route_id: r for r in catalog.routes}
     names = {r.name: r for r in catalog.routes}
-    remap = {}
     pending = []
     for route in incoming.routes:
         original = route.ref
@@ -262,9 +301,12 @@ def import_pack(
         }
         match = existing.get(route.route_id) or names.get(route.name)
         if match and conflict == 'skip':
-            remap[original] = match.ref
+            result.record(original, match.ref, skip=True)
             continue
-        if match and conflict == 'overwrite' and match.source == 'custom':
+        overwrite = (
+            match is not None and conflict == 'overwrite' and match.source == 'custom'
+        )
+        if overwrite:
             route.route_id = match.route_id
             if route.name in names and names[route.name].route_id != route.route_id:
                 raise ValueError('路线名称与另一条路线冲突')
@@ -274,28 +316,34 @@ def import_pack(
             if route.name in names:
                 route.name = _new_name(route.name, set(names), ROUTE_NAME_LIMIT)
         route.source = 'custom'
+        route.meta['source'] = source.copy()
         existing[route.route_id] = route
         names[route.name] = route
-        remap[original] = route.ref
+        result.record(original, route.ref, overwrite=overwrite)
         pending.append(route)
     chains = {c['id']: c for c in catalog.chains}
-    imported = [r.ref for r in pending]
     for chain in incoming.chains:
         key = chain['id']
+        original = BagelRouteRef('custom', key, 'chain')
         if key in chains:
             if conflict == 'skip':
+                result.record(original, original, skip=True)
                 continue
             if conflict == 'rename':
                 key = _new_name(key, set(chains))
         chain['id'] = key
+        chain.setdefault('meta', {})['source'] = source.copy()
         chain['anchors'] = {
             side: rename.get(k, k) for side, k in chain['anchors'].items()
         }
         chain['segments'] = [
-            remap[BagelRouteRef.from_dict(item)].to_dict() for item in chain['segments']
+            result.id_map[BagelRouteRef.from_dict(item)].to_dict()
+            for item in chain['segments']
         ]
+        result.record(
+            original, BagelRouteRef('custom', key, 'chain'), overwrite=key in chains
+        )
         chains[key] = chain
-        imported.append(BagelRouteRef('custom', key, 'chain'))
-    if imported:
+    if result:
         store.save_chains(anchors, list(chains.values()), pending)
-    return imported
+    return result

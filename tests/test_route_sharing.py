@@ -16,6 +16,7 @@ from bagel.route.route_pack import (
 )
 from bagel.route.route_presets import PRIVATE_KEYS, PresetStore
 from bagel.route.route_schema import digest
+from bagel.route.route_stats import route_version
 from bagel.route.route_store import BagelRouteStore
 
 from .test_route_v3 import make_chain
@@ -286,12 +287,22 @@ def test_pack_graph(store, tmp_path):
     )
     dest = BagelRouteStore(None, tmp_path / 'other')
     imported = import_pack(dest, raw)
+    assert imported.imported == imported and not imported.overwritten
+    source = {'pack_id': 'test', 'version': '1.0.0'}
+    assert dest.load_route(first.ref).meta['source'] == source
+    assert dest.load_assets().chains[0]['meta']['source'] == source
+    assert route_version(first) == route_version(dest.load_route(first.ref))
     assert (
         len(imported) == 3 and len(dest.load_assets().resolve(imported[-1]).points) == 3
     )
-    assert import_pack(dest, raw, conflict='skip') == []
-    assert import_pack(dest, raw, conflict='overwrite') == imported
+    skipped = import_pack(dest, raw, conflict='skip')
+    assert skipped == [] and skipped.skipped == imported
+    overwritten = import_pack(dest, raw, conflict='overwrite')
+    assert overwritten == imported and overwritten.overwritten == imported
+    assert not overwritten.imported
     copies = import_pack(dest, raw)
+    assert [copies.id_map[ref] for ref in imported] == copies.imported
+    assert copies.anchor_id_map['mid'] != 'mid'
     assert not set(copies) & set(imported)
     assert len(dest.load_assets().resolve(copies[-1]).points) == 3
     assert not dest.settings_path.exists()
