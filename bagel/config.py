@@ -33,8 +33,6 @@ from .defs import (
     LOW_PRIORITY_QUALITIES,
     LOW_PRIORITY_TYPES,
     MAP_BLACKWATER,
-    MAP_JANUS,
-    MAP_OUTSKIRTS,
     MAP_RALLY,
     MAPS,
     MAX_RUN_HOURS,
@@ -768,14 +766,6 @@ class BagelMode(Enum):
     RUN = ConfigItem('跑刀', MODE_RUN, '按路线开箱，把物品带出来卖钱')
     KEYCARD = ConfigItem('开房卡', MODE_KEYCARD, '用仓库里的门禁卡开房间，适合补图鉴')
     RALLY = ConfigItem('拉力模式', MODE_RALLY, '三图随机入场，按各图配置跑刀或开房卡')
-
-
-class BagelMap(Enum):
-    """地图。"""
-
-    JANUS = ConfigItem('雅努斯幻境', MAP_JANUS)
-    OUTSKIRTS = ConfigItem('城郊幻境', MAP_OUTSKIRTS)
-    BLACKWATER = ConfigItem('黑水基地', MAP_BLACKWATER)
 
 
 class BagelDifficulty(Enum):
