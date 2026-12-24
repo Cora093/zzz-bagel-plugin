@@ -16,17 +16,28 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 from typing import TYPE_CHECKING, Any
 
 import yaml
 from one_dragon.utils.log_utils import log
 
 from ..defs import DIFFICULTIES, PLUGIN_DIR, get_plugin_data_dir
+from .route_chains import (
+    check_anchor,
+    check_bindings,
+    check_route,
+    join_chain,
+    registered_layers,
+    sync_endpoints,
+    system_anchors,
+    validate_graph,
+)
 from .route_model import (
     SEGMENT_ENTRY,
     SEGMENT_ROOM,
@@ -47,6 +58,7 @@ from .route_model import (
     now_iso,
     validate_route_name,
 )
+from .route_schema import CUSTOM_ID_PATTERN, fields
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -71,11 +83,23 @@ ROUTE_SUFFIX: str = '.route.json'
 CUSTOM_PREFIX: str = 'custom_'
 """自定义路线标识前缀。"""
 
-CUSTOM_ID_PATTERN: re.Pattern[str] = re.compile(r'^custom_[0-9a-z_]{1,48}$')
-"""自定义路线标识的合法形式；写入前检查，防止借标识写到默认路线或目录外。"""
 
 SETTINGS_VERSION: int = 1
 """开启选择配置的格式版本。"""
+
+_store_lock = RLock()
+
+
+def serialized(method):
+    """同进程内的编辑器、配置页与导入共享读改写锁。"""
+
+    @wraps(method)
+    def locked(*args, **kwargs):
+        with _store_lock:
+            return method(*args, **kwargs)
+
+    return locked
+
 
 class BagelRouteConfigError(Exception):
     """路线配置无法使用：配置损坏、引用失效或写入被拒绝。"""
@@ -136,6 +160,19 @@ class BagelRouteCatalog:
     """已登记的开房卡房间。"""
     keycard: dict[str, BagelKeycardSelection] = field(default_factory=dict)
     """房间标识 → 开房卡开启选择；缺少记录按全部关闭处理。"""
+
+    anchors: dict = field(default_factory=dict)
+    chains: list[dict] = field(default_factory=list)
+
+    def resolve(self, ref: BagelRouteRef) -> BagelRoute | None:
+        if ref.kind == 'route':
+            return self.route(ref)
+        chain = next((c for c in self.chains if c['id'] == ref.route_id), None)
+        return (
+            join_chain(chain, self.routes)
+            if chain and ref.source == SOURCE_CUSTOM
+            else None
+        )
 
     def spawn(self, spawn_id: str) -> BagelSpawnPoint | None:
         """按标识找出生点。"""
@@ -237,8 +274,8 @@ class BagelRouteCatalog:
         route = self.route(ref)
         if route is None:
             return f'{spawn.name}开启的路线 {ref} 不存在或已损坏'
-        if route.keycard is not None:
-            return f'「{route.name}」是开房卡{route.keycard.label}，不能作为跑刀路线开启'
+        if route.mode != 'run' or route.role != 'standalone':
+            return f'「{route.name}」不能作为跑刀路线开启'
         if route.spawn_id != spawn_id:
             return f'{spawn.name}开启的路线「{route.name}」绑定的是其他出生点'
         problem = check_route_start(route, spawn) or check_run_points(route)
@@ -368,6 +405,7 @@ class BagelRouteStore:
         self.data_dir: Path = data_dir if data_dir is not None else get_plugin_data_dir(ctx)
         self.custom_dir: Path = self.data_dir / 'routes'
         self.sample_dir: Path = PLUGIN_DIR.joinpath(*SAMPLE_DIR)
+        self.chains_path = self.data_dir / 'route_chains.yml'
         self.settings_path: Path = self.data_dir / 'route_settings.yml'
         self.spawn_path: Path = PLUGIN_DIR.joinpath(*SPAWN_FILE)
         self.room_path: Path = PLUGIN_DIR.joinpath(*ROOM_FILE)
@@ -440,7 +478,103 @@ class BagelRouteStore:
             raise BagelRouteConfigError('开房卡房间清单中有重复标识')
         return rooms
 
+    @serialized
+    def load_assets(self) -> BagelRouteCatalog:
+        """只读资产，不初始化或改写玩家的开启选择。"""
+        catalog = BagelRouteCatalog(self.load_spawns(), [], {}, rooms=self.load_rooms())
+        if self.chains_path.exists():
+            data = yaml.safe_load(self.chains_path.read_text(encoding='utf-8'))
+            fields(data, {'schema_version', 'anchors', 'chains'})
+            if (
+                type(data['schema_version']) is not int
+                or data['schema_version'] != 1
+                or not isinstance(data['anchors'], dict)
+                or not isinstance(data['chains'], list)
+            ):
+                raise ValueError('流程链文件格式错误')
+            catalog.anchors, catalog.chains = data['anchors'], data['chains']
+        routes, catalog.errors = self._read_routes()
+        system = system_anchors(catalog)
+        for route in routes:
+            try:
+                check_bindings(route, system, catalog.anchors)
+            except ValueError as error:
+                catalog.errors.append(f'{route.name}：{error}')
+            else:
+                catalog.routes.append(route)
+        validate_graph(catalog)
+        return catalog
+
     def load_routes(self) -> tuple[list[BagelRoute], list[str]]:
+        assets = self.load_assets()
+        return assets.routes, assets.errors
+
+    @serialized
+    def save_chains(
+        self, anchors: dict, chains: list[dict], routes: Sequence[BagelRoute] = ()
+    ) -> None:
+        """整体提交锚点与流程链，可随附新建或变更的自定义段。"""
+        assets = self.load_assets()
+        if assets.errors:
+            raise BagelRouteConfigError('；'.join(assets.errors))
+        changed_keys = {
+            key for key, value in anchors.items() if value != assets.anchors.get(key)
+        }
+        assets.anchors, assets.chains = anchors, chains
+        pending = {}
+        for route in routes:
+            if route.source != SOURCE_CUSTOM or route.ref in pending:
+                raise ValueError('默认路线只读或路线标识重复')
+            existing = assets.route(route.ref)
+            if existing and (
+                existing.map_id,
+                existing.mode,
+                existing.role,
+                existing.spawn_id,
+                existing.keycard,
+            ) != (
+                route.map_id,
+                route.mode,
+                route.role,
+                route.spawn_id,
+                route.keycard,
+            ):
+                raise ValueError('覆盖路线不能更换地图、模式、段类型或系统绑定')
+            pending[route.ref] = BagelRoute.from_dict(route.to_dict(), SOURCE_CUSTOM)
+        assets.routes = [r for r in assets.routes if r.ref not in pending] + list(
+            pending.values()
+        )
+        system = system_anchors(assets)
+        layers = registered_layers()
+        for route in assets.routes:
+            check_bindings(route, system, anchors)
+        for key in changed_keys:
+            check_anchor(key, anchors[key], layers)
+        for route in sync_endpoints(assets, changed_keys):
+            pending[route.ref] = route
+        validate_graph(assets)
+        for route in pending.values():
+            check_route(route, system, anchors, layers)
+        data = {'schema_version': 1, 'anchors': anchors, 'chains': chains}
+        paths = [self._route_path(ref) for ref in pending] + [self.chains_path]
+        originals = {
+            path: path.read_bytes() if path.exists() else None for path in paths
+        }
+        try:
+            for route in pending.values():
+                self._write_route(route)
+            write_yaml(self.chains_path, data)
+        except Exception:
+            for path, original in reversed(originals.items()):
+                if original is None:
+                    path.unlink(missing_ok=True)
+                elif not path.exists() or path.read_bytes() != original:
+                    tmp = path.with_suffix('.rollback')
+                    tmp.write_bytes(original)
+                    os.replace(tmp, path)
+            raise
+
+    def _read_routes(self) -> tuple[list[BagelRoute], list[str]]:
         """读出默认与自定义路线，损坏的文件跳过并记录原因。
 
         Returns:
@@ -455,7 +589,7 @@ class BagelRouteStore:
             for path in sorted(directory.glob(f'*{ROUTE_SUFFIX}')):
                 try:
                     route = self._read_route(path, source)
-                except (OSError, ValueError) as error:
+                except (OSError, ValueError, TypeError, RecursionError) as error:
                     log.warning('跳过损坏的贝果路线文件 %s：%s', path.name, error)
                     errors.append(f'{path.name}：{error}')
                     continue
@@ -463,21 +597,24 @@ class BagelRouteStore:
         routes.sort(key=lambda item: (item.source != SOURCE_DEFAULT, item.name))
         return routes, errors
 
+    @serialized
     def load_catalog(self) -> BagelRouteCatalog:
         """读出出生点、路线与开启选择，并为未配置的房间开启默认段。
 
         Raises:
             BagelRouteConfigError: 出生点清单或开启选择配置损坏。
         """
-        spawns = self.load_spawns()
-        rooms = self.load_rooms()
+        try:
+            catalog = self.load_assets()
+        except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
+            raise BagelRouteConfigError(f'无法加载流程链：{error}') from error
+        spawns, rooms, errors = catalog.spawns, catalog.rooms, catalog.errors
         self._ensure_settings(spawns, rooms)
-        routes, errors = self.load_routes()
         active, keycard = self._read_settings()
         # 没有默认路线可开的未记录出生点按关闭处理；已有记录（含关闭）不会被新发布的默认路线改写。
         for spawn in spawns:
             active.setdefault(spawn.spawn_id, None)
-        catalog = BagelRouteCatalog(spawns, routes, active, errors, rooms, keycard)
+        catalog.active, catalog.keycard = active, keycard
         for spawn_id in list(active):
             if catalog.spawn(spawn_id) is None:
                 errors.append(f'开启选择中的出生点 {spawn_id} 未登记，已忽略')
@@ -488,6 +625,7 @@ class BagelRouteStore:
                 del keycard[room_id]
         return catalog
 
+    @serialized
     def load_route(self, ref: BagelRouteRef) -> BagelRoute:
         """按引用读出一条路线。
 
@@ -498,7 +636,10 @@ class BagelRouteStore:
         if not path.is_file():
             raise BagelRouteConfigError(f'路线不存在：{ref}')
         try:
-            return self._read_route(path, ref.source)
+            route = self._read_route(path, ref.source)
+            assets = self.load_assets()
+            check_bindings(route, system_anchors(assets), assets.anchors)
+            return route
         except (OSError, ValueError) as error:
             raise BagelRouteConfigError(f'路线 {ref} 无法读取：{error}') from error
 
@@ -572,6 +713,7 @@ class BagelRouteStore:
 
     # ---------- 写入 ----------
 
+    @serialized
     def set_active_route(self, spawn_id: str, ref: BagelRouteRef | None) -> None:
         """设置某个出生点当前开启的路线；None 表示关闭该出生点的全部路线。
 
@@ -585,8 +727,8 @@ class BagelRouteStore:
             route = catalog.route(ref)
             if route is None:
                 raise BagelRouteConfigError(f'路线不存在：{ref}')
-            if route.keycard is not None:
-                raise BagelRouteConfigError(f'「{route.name}」是开房卡{route.keycard.label}，不能作为跑刀路线开启')
+            if route.mode != 'run' or route.role != 'standalone':
+                raise BagelRouteConfigError(f'「{route.name}」不能作为跑刀路线开启')
             if route.spawn_id != spawn_id:
                 raise BagelRouteConfigError(f'路线「{route.name}」绑定的是其他出生点')
             problem = check_route_start(route, catalog.spawn(spawn_id)) or check_run_points(route)
@@ -595,6 +737,7 @@ class BagelRouteStore:
         catalog.active[spawn_id] = ref
         self._write_settings(catalog.active, catalog.keycard)
 
+    @serialized
     def set_keycard_route(self, room_id: str, spawn_id: str | None, ref: BagelRouteRef | None) -> None:
         """设置某个房间的开房卡开启选择。
 
@@ -632,6 +775,7 @@ class BagelRouteStore:
             selection.entries[spawn_id] = ref
         self._write_settings(catalog.active, catalog.keycard)
 
+    @serialized
     def create_custom_route(
         self, name: str, spawn_id: str,
         points: list[BagelRoutePoint] | None = None, activate: bool = False,
@@ -701,6 +845,7 @@ class BagelRouteStore:
                     log.warning('贝果开房卡%s「%s」已保存，但未开启：%s', keycard.label, route.name, error)
         return route
 
+    @serialized
     def copy_route(self, ref: BagelRouteRef, name: str) -> BagelRoute:
         """复制一条路线为新的自定义路线，副本初始关闭。
 
@@ -708,12 +853,20 @@ class BagelRouteStore:
             ValueError: 名称无效或重名。
             BagelRouteConfigError: 源路线不存在或写入失败。
         """
-        source = self.load_route(ref)
-        return self.create_custom_route(
-            name, source.spawn_id, points=list(source.points), keycard=source.keycard,
-        )
+        route = self.load_route(ref).copy()
+        route.name = self._unique_name_check(self.load_assets(), name)
+        problem = check_route_map(route, route.map_id)
+        if problem:
+            raise ValueError(problem)
+        route.route_id, route.source = self._new_custom_id(), SOURCE_CUSTOM
+        route.meta.update(created_at=now_iso(), updated_at=now_iso())
+        self._write_route(route)
+        return route
 
-    def save_custom_route(self, route_id: str, points: list[BagelRoutePoint]) -> BagelRoute:
+    @serialized
+    def save_custom_route(
+        self, route_id: str, points: list[BagelRoutePoint]
+    ) -> BagelRoute:
         """保存自定义路线的节点；默认路线拒绝写入。
 
         Raises:
@@ -721,16 +874,33 @@ class BagelRouteStore:
             ValueError: 节点无效。
         """
         ref = self._custom_ref(route_id)
-        route = self.load_route(ref)
-        spawn = self._start_anchor(route)
+        assets = self.load_assets()
+        route = assets.route(ref)
+        if route is None:
+            raise BagelRouteConfigError(f'路线不存在：{ref}')
         route.points = list(points)
+        route.ended_at = now_iso()
+        if not points:
+            raise ValueError('路线没有点')
+        if (
+            route.role == 'segment'
+            or any(key in assets.anchors for key in route.anchors.values())
+            or any(ref.to_dict() in c['segments'] for c in assets.chains)
+        ):
+            for side, point in [('start', points[0]), ('end', points[-1])]:
+                key = route.anchors[side]
+                if key in assets.anchors:
+                    assets.anchors[key].update(x=point.x, y=point.y, layer=point.layer)
+            self.save_chains(assets.anchors, assets.chains, [route])
+            return route
+        spawn = self._start_anchor(route)
         problem = check_route_start(route, spawn) or check_run_points(route)
         if problem is not None:
             raise ValueError(problem)
-        route.ended_at = now_iso()
         self._write_route(route)
         return route
 
+    @serialized
     def rename_custom_route(self, route_id: str, name: str) -> BagelRoute:
         """修改自定义路线的显示名称；标识与文件名不变。
 
@@ -747,6 +917,7 @@ class BagelRouteStore:
         self._write_route(route)
         return route
 
+    @serialized
     def delete_custom_route(self, route_id: str) -> None:
         """删除一条自定义路线。
 
@@ -761,6 +932,8 @@ class BagelRouteStore:
         if not path.is_file():
             raise BagelRouteConfigError(f'路线不存在：{ref}')
         catalog = self.load_catalog()
+        if any(ref.to_dict() in chain['segments'] for chain in catalog.chains):
+            raise BagelRouteConfigError('路线仍被流程链引用')
         changed = False
         for spawn_id, active in catalog.active.items():
             if active == ref:
@@ -879,7 +1052,7 @@ class BagelRouteStore:
     def _route_path(self, ref: BagelRouteRef) -> Path:
         """引用对应的文件路径；标识不合法时拒绝。"""
         if ref.source == SOURCE_CUSTOM:
-            if not CUSTOM_ID_PATTERN.match(ref.route_id):
+            if not CUSTOM_ID_PATTERN.fullmatch(ref.route_id):
                 raise BagelRouteConfigError(f'自定义路线标识不合法：{ref.route_id}')
             return self.custom_dir / f'{ref.route_id}{ROUTE_SUFFIX}'
         if any(ch in ref.route_id for ch in '\\/:*?"<>|') or ref.route_id in ('.', '..'):
@@ -888,7 +1061,7 @@ class BagelRouteStore:
 
     def _custom_ref(self, route_id: str) -> BagelRouteRef:
         """把标识当作自定义路线引用；默认路线或非法标识一律拒绝写入。"""
-        if not CUSTOM_ID_PATTERN.match(route_id):
+        if not CUSTOM_ID_PATTERN.fullmatch(route_id):
             raise BagelRouteConfigError('默认路线只读，复制后再修改')
         return BagelRouteRef(SOURCE_CUSTOM, route_id)
 
@@ -898,14 +1071,18 @@ class BagelRouteStore:
         suffix = SAMPLE_SUFFIX if source == SOURCE_DEFAULT else ROUTE_SUFFIX
         if path.name != f'{route.route_id}{suffix}':
             raise ValueError(f'文件名与路线标识 {route.route_id} 不一致')
-        if source == SOURCE_CUSTOM and not CUSTOM_ID_PATTERN.match(route.route_id):
+        if source == SOURCE_CUSTOM and not CUSTOM_ID_PATTERN.fullmatch(route.route_id):
             raise ValueError(f'自定义路线标识不合法：{route.route_id}')
+        if any(point.kind == 'transfer' for point in route.points):
+            raise ValueError('尚不支持地铁传送')
         return route
 
     def _write_route(self, route: BagelRoute) -> None:
         """写入自定义路线：同目录临时文件写入、读回核对后替换。"""
         if route.source != SOURCE_CUSTOM:
             raise BagelRouteConfigError('默认路线只读，复制后再修改')
+        if any(point.kind == 'transfer' for point in route.points):
+            raise ValueError('尚不支持地铁传送')
         path = self._route_path(route.ref)
         text = json.dumps(route.to_dict(), ensure_ascii=False, indent=1)
 
@@ -916,6 +1093,18 @@ class BagelRouteStore:
                     f'读回点数不一致：写入 {len(route.points)}，读回 {len(reloaded.points)}',
                 )
 
+        if path.exists():
+            original = path.read_bytes()
+            if json.loads(original).get('version') == 2:
+                backup = self.custom_dir / '.v2_backup' / path.name
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                if not backup.exists():
+                    tmp = backup.with_suffix('.tmp')
+                    try:
+                        tmp.write_bytes(original)
+                        tmp.rename(backup)
+                    finally:
+                        tmp.unlink(missing_ok=True)
         _atomic_write(path, text, check)
 
     def _read_settings(
@@ -962,13 +1151,7 @@ class BagelRouteStore:
         }
         if keycard:
             data['keycard_routes'] = {room_id: selection.to_json() for room_id, selection in keycard.items()}
-        text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
-
-        def check(tmp: Path) -> None:
-            if yaml.safe_load(tmp.read_text(encoding='utf-8')) != data:
-                raise ValueError('读回内容不一致')
-
-        _atomic_write(self.settings_path, text, check)
+        write_yaml(self.settings_path,data)
 
     def _new_custom_id(self) -> str:
         """生成一个未被占用的自定义路线标识。"""
@@ -986,6 +1169,14 @@ class BagelRouteStore:
         if any(route.name == name and route.ref != ignore for route in catalog.routes):
             raise ValueError(f'已经有同名路线：{name}')
         return name
+
+
+def write_yaml(path: Path, data: dict) -> None:
+    def check(tmp: Path) -> None:
+        if yaml.safe_load(tmp.read_text(encoding='utf-8')) != data:
+            raise ValueError('读回内容不一致')
+
+    _atomic_write(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False), check)
 
 
 def _atomic_write(path: Path, text: str, check: Any) -> None:

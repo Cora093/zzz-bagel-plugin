@@ -1,0 +1,204 @@
+"""共享锚点、流程链及多段路线的联合校验。"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from graphlib import CycleError, TopologicalSorter
+from math import hypot
+from typing import TYPE_CHECKING
+
+from ..defs import PLUGIN_DIR
+from .route_model import (
+    BagelRoute,
+    BagelRouteRef,
+    check_entry_segment,
+    check_room_segment,
+    check_route_map,
+    check_route_start,
+    map_id_of,
+    room_anchor_id,
+)
+from .route_schema import check_anchors, check_id, coordinate, envelope, fields
+
+if TYPE_CHECKING:
+    from .route_store import BagelRouteCatalog
+
+
+def registered_layers() -> set[str]:
+    path = PLUGIN_DIR / 'assets/game_data/map_locator/layers.json'
+    layers = json.loads(path.read_bytes())['layers']
+    return {item['map_id'] + '/' + item['name'] for item in layers}
+
+
+def system_anchors(catalog: BagelRouteCatalog) -> dict:
+    return {
+        **{f'spawn:{s.spawn_id}': s for s in catalog.spawns},
+        **{room_anchor_id(r.room_id): r for r in catalog.rooms},
+    }
+
+
+def check_bindings(route: BagelRoute, system: dict, anchors: dict) -> None:
+    for key in route.anchors.values():
+        if key is None:
+            continue
+        if key in system:
+            map_id = system[key].map_id
+        elif key in anchors:
+            map_id = anchors[key]['map_id']
+        else:
+            raise ValueError(f'锚点未登记：{key}')
+        if route.map_id != map_id:
+            raise ValueError(f'锚点 {key} 不在路线地图上')
+
+
+def check_anchor(key: str, anchor: dict, layers: set[str]) -> None:
+    check_id(key.removeprefix('anchor:'))
+    fields(anchor, {'name', 'map_id', 'x', 'y', 'layer'}, {'note', 'extensions'})
+    if not isinstance(anchor['name'], str) or not anchor['name'].strip():
+        raise ValueError('缺少锚点名称')
+    if not isinstance(anchor.get('note', ''), str) or not isinstance(
+        anchor.get('extensions', {}), dict
+    ):
+        raise ValueError('锚点备注或扩展无效')
+    coordinate(anchor['x'])
+    coordinate(anchor['y'])
+    if anchor['layer'] not in layers or map_id_of(anchor['layer']) != anchor['map_id']:
+        raise ValueError('锚点分层未登记')
+
+
+def check_route(
+    route: BagelRoute, system: dict, anchors: dict, layers: set[str]
+) -> None:
+    check_bindings(route, system, anchors)
+    problem = check_route_map(route, route.map_id)
+    if route.spawn_id:
+        problem = problem or check_route_start(route, system[route.anchors['start']])
+    if route.is_room_segment:
+        problem = problem or check_room_segment(route, system[route.anchors['start']])
+    if route.is_entry_segment:
+        problem = problem or check_entry_segment(route, system[route.anchors['end']])
+    if problem:
+        raise ValueError(problem)
+    for point in route.points:
+        dest = point.transfer.get('dest_layer')
+        if point.kind == 'transfer':
+            raise ValueError('尚不支持地铁传送')
+        if point.layer not in layers or (
+            dest and (dest not in layers or map_id_of(dest) != route.map_id)
+        ):
+            raise ValueError('路线分层未登记')
+    for side, point in [('start', route.points[0]), ('end', route.points[-1])]:
+        key = route.anchors[side]
+        if key is None:
+            continue
+        if key in system:
+            anchor = system[key]
+            if (
+                point.layer != anchor.layer
+                or hypot(anchor.x - point.x, anchor.y - point.y) > anchor.radius
+            ):
+                raise ValueError(f'端点超出锚点半径：{key}')
+        else:
+            custom = anchors[key]
+            if (point.x, point.y, point.layer) != (
+                custom['x'],
+                custom['y'],
+                custom['layer'],
+            ):
+                raise ValueError(f'端点与锚点不一致：{key}')
+
+
+def chain_routes(
+    chain: dict, routes: dict[BagelRouteRef, BagelRoute]
+) -> list[BagelRoute]:
+    envelope(chain, 1, {'map_id', 'mode', 'anchors', 'segments'})
+    check_anchors(chain['anchors'])
+    if not isinstance(chain['segments'], list) or not chain['segments']:
+        raise ValueError('流程链没有路线')
+    refs = [BagelRouteRef.from_dict(item) for item in chain['segments']]
+    if len(set(refs)) != len(refs) or any(
+        ref.kind != 'route' or ref not in routes for ref in refs
+    ):
+        raise ValueError('流程链引用缺失、重复或嵌套')
+    parts = [routes[ref] for ref in refs]
+    if any((p.map_id, p.mode) != (chain['map_id'], chain['mode']) for p in parts):
+        raise ValueError('流程链地图或模式不一致')
+    if chain['anchors'] != {
+        'start': parts[0].anchors['start'],
+        'end': parts[-1].anchors['end'],
+    }:
+        raise ValueError('流程链端点不一致')
+    for left, right in zip(parts, parts[1:], strict=False):
+        if not left.anchors['end'] or left.anchors['end'] != right.anchors['start']:
+            raise ValueError('流程链接缝不连续')
+    return parts
+
+
+def validate_graph(catalog: BagelRouteCatalog, *, include_all: bool = False) -> None:
+    system, layers = system_anchors(catalog), registered_layers()
+    for key, anchor in catalog.anchors.items():
+        check_anchor(key, anchor, layers)
+    routes = {r.ref: r for r in catalog.routes}
+    required = set()
+    ids = set()
+    for chain in catalog.chains:
+        parts = chain_routes(chain, routes)
+        if chain['id'] in ids:
+            raise ValueError('流程链标识重复')
+        ids.add(chain['id'])
+        required.update(p.ref for p in parts)
+    graph = TopologicalSorter()
+    for route in routes.values():
+        start, end = route.anchors['start'], route.anchors['end']
+        if (
+            include_all
+            or route.ref in required
+            or route.role == 'segment'
+            or start in catalog.anchors
+            or end in catalog.anchors
+        ):
+            check_route(route, system, catalog.anchors, layers)
+        if start and end:
+            graph.add(end, start)
+    try:
+        graph.prepare()
+    except CycleError as error:
+        raise ValueError('锚点连接形成环路') from error
+
+
+def sync_endpoints(catalog: BagelRouteCatalog, keys: set[str]) -> list[BagelRoute]:
+    """只同步位置，保留各段的交互类型、备注及扩展。"""
+    changed = []
+    for route in catalog.routes:
+        if route.source != 'custom':
+            continue
+        for side, index in [('start', 0), ('end', -1)]:
+            key = route.anchors[side]
+            if key in keys:
+                anchor = catalog.anchors[key]
+                route.points[index] = replace(
+                    route.points[index],
+                    x=anchor['x'],
+                    y=anchor['y'],
+                    layer=anchor['layer'],
+                )
+                if not changed or changed[-1] is not route:
+                    changed.append(route)
+    return changed
+
+
+def join_chain(chain: dict, routes: list[BagelRoute]) -> BagelRoute:
+    parts = chain_routes(chain, {r.ref: r for r in routes})
+    points = list(parts[0].points)
+    for part in parts[1:]:
+        first = part.points[0]
+        skip = points[-1].topology() == first.topology() or first.kind == 'beacon'
+        points.extend(part.points[int(skip) :])
+    return BagelRoute(
+        chain['id'],
+        chain['name'],
+        mode=chain['mode'],
+        anchors=chain['anchors'],
+        points=points,
+    )

@@ -956,7 +956,7 @@ class BagelRouteEditor(QObject):
         """把一个点推给网页，同时画到悬浮窗上。"""
         if self._closed:
             return
-        data = point.to_dict()
+        data = point.to_editor()
         with self._state_lock:
             self._live_points.append(data)
         self._publish('point_added', {'point': data})
