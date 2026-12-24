@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -90,6 +91,35 @@ def route_version(route: BagelRoute) -> str:
     return hashlib.sha1(content.encode('utf-8')).hexdigest()[:8]
 
 
+def _is_int(value: object) -> bool:
+    """是否为非布尔的整数。"""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: object) -> bool:
+    """是否为非布尔的有限实数。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _validate_container(item: object) -> BagelContainerStat:
+    """校验并还原单条容器明细。"""
+    if not isinstance(item, dict):
+        raise ValueError('容器明细须为对象')
+    try:
+        stat = BagelContainerStat(**item)
+    except TypeError as error:
+        raise ValueError(f'容器明细字段无效：{error}') from error
+    if (
+        not _is_int(stat.point)
+        or not isinstance(stat.kind, str)
+        or not _is_finite_number(stat.seconds)
+        or (stat.income is not None and not _is_int(stat.income))
+        or not isinstance(stat.low_yield, bool)
+    ):
+        raise ValueError('容器明细字段类型无效')
+    return stat
+
+
 @dataclass
 class BagelRouteRecord:
     """一局的路线数据。"""
@@ -145,16 +175,55 @@ class BagelRouteRecord:
         """从一行记录还原。
 
         Raises:
-            ValueError: 版本不对或字段缺失。
+            ValueError: 版本不对、字段缺失或字段类型不合法。
         """
-        if not isinstance(data, dict) or data.get('version') != RECORD_VERSION:
+        if (
+            not isinstance(data, dict)
+            or not _is_int(data.get('version'))
+            or data.get('version') != RECORD_VERSION
+        ):
             raise ValueError('不支持的记录版本')
         try:
+            raw_containers = data['containers']
             record = cls(**{name: data[name] for name in cls.__dataclass_fields__})
-            record.containers = [BagelContainerStat(**item) for item in record.containers]
-            return record
         except (KeyError, TypeError) as error:
             raise ValueError(f'记录字段缺失：{error}') from error
+        if not isinstance(raw_containers, list):
+            raise ValueError('记录字段 containers 须为列表')
+        record.containers = [_validate_container(item) for item in raw_containers]
+        cls._validate_fields(record)
+        return record
+
+    @classmethod
+    def _validate_fields(cls, record: BagelRouteRecord) -> None:
+        """校验还原后的字段类型，拦截损坏的 JSONL 记录。"""
+        for name in ('ended_at', 'plugin_version', 'mode', 'difficulty', 'outcome'):
+            if not isinstance(getattr(record, name), str):
+                raise ValueError(f'记录字段 {name} 须为字符串')
+        for name in (
+            'map_id', 'spawn_id', 'route_source', 'route_id', 'route_name',
+            'route_version', 'room_id', 'fail_status', 'fail_reason', 'fail_kind',
+        ):
+            value = getattr(record, name)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f'记录字段 {name} 须为字符串或空')
+        for name in ('card_used', 'sold'):
+            if not isinstance(getattr(record, name), bool):
+                raise ValueError(f'记录字段 {name} 须为布尔值')
+        if not _is_int(record.instance):
+            raise ValueError('记录字段 instance 须为整数')
+        for name in ('income', 'safe_capacity', 'fail_point'):
+            value = getattr(record, name)
+            if value is not None and not _is_int(value):
+                raise ValueError(f'记录字段 {name} 须为整数或空')
+        if not _is_finite_number(record.seconds):
+            raise ValueError('记录字段 seconds 须为有限数值')
+        if record.route_seconds is not None and not _is_finite_number(record.route_seconds):
+            raise ValueError('记录字段 route_seconds 须为有限数值或空')
+        if not isinstance(record.red, dict) or not all(
+            isinstance(key, str) and _is_int(count) for key, count in record.red.items()
+        ):
+            raise ValueError('记录字段 red 须为字符串到整数的映射')
 
 
 class BagelRouteRecorder:

@@ -1,14 +1,18 @@
 """检查路线历史从写入到按出生点汇总的结果。"""
 
 import json
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
+import pytest
+
 from bagel.defs import DIFFICULTY_HARD, DIFFICULTY_HAZARD, MODE_KEYCARD, MODE_RUN
 from bagel.route.route_model import BagelRoute
 from bagel.route.route_stats import (
+    RECORD_VERSION,
     BagelRouteRecord,
     BagelRouteRecorder,
     report_lines,
@@ -21,6 +25,7 @@ from bagel.stats import (
     OUTCOME_UNSUPPORTED,
     BagelContainerStat,
     BagelRunStats,
+    parse_value,
 )
 
 
@@ -167,3 +172,77 @@ def test_failures_and_containers_in_route_row(tmp_path: Path) -> None:
     row = next(index for index, line in enumerate(lines) if route.name in line)
     assert '成功率 71%（导航 1、阵亡 1）' in lines[row]
     assert not any('公文包' in line or '电子保险箱' in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    ('text', 'expected'),
+    [
+        ('0', 0),
+        ('0.0K', 0),
+        ('3476500', 3_476_500),
+        ('1,220,000', 1_220_000),
+        ('198.5K', 198_500),
+        ('198.5k', 198_500),
+        ('1.25M', 1_250_000),
+        ('收益：198.5K 元', 198_500),
+        ('获得 3,476,500 齿轮硬币', 3_476_500),
+        ('198.5K.', 198_500),
+        ('1.2.3K', None),
+        ('.5K', None),
+        ('-100', None),
+        ('- 100', None),
+        ('-1.5K', None),
+        ('−100', None),
+        ('100.K', None),
+        ('100.', None),
+        ('9' * 400, None),
+        ('9' * 308 + 'K', None),
+        ('', None),
+        ('无数字', None),
+    ],
+)
+def test_parse_value_boundaries(text: str, expected: int | None) -> None:
+    """收益数字解析保留合法格式，拦截畸形小数、负数和溢出串。"""
+    assert parse_value(text) == expected
+
+
+@pytest.mark.parametrize(
+    'patch_fields',
+    [
+        {'seconds': True},
+        {'seconds': '60'},
+        {'seconds': float('nan')},
+        {'seconds': float('inf')},
+        {'route_seconds': float('-inf')},
+        {'income': '1000'},
+        {'income': False},
+        {'map_id': 123},
+        {'map_id': ['城郊幻境']},
+        {'ended_at': 20261223},
+        {'safe_capacity': '9'},
+        {'card_used': 1},
+        {'red': {'装备': '1'}},
+        {'containers': 'bad'},
+        {'containers': [{'point': '0', 'kind': 'briefcase', 'seconds': 10, 'income': 100}]},
+        {'containers': [{'point': 0, 'kind': 'briefcase', 'seconds': float('nan'), 'income': 100}]},
+    ],
+)
+def test_route_record_from_json_rejects_bad_field_types(
+    tmp_path: Path, patch_fields: dict[str, Any],
+) -> None:
+    """字段类型损坏的记录在 from_json 阶段抛 ValueError，load 跳过后不影响 report_lines。"""
+    now = datetime.now().astimezone()
+    good = _record(now, '城郊幻境', MODE_RUN, DIFFICULTY_HAZARD, None, OUTCOME_UNSUPPORTED, seconds=60, income=1000)
+    payload = {'version': RECORD_VERSION, **asdict(good), **patch_fields}
+    with pytest.raises(ValueError):
+        BagelRouteRecord.from_json(payload)
+
+    catalog = BagelRouteStore(Mock(), tmp_path).load_catalog()
+    history = BagelRouteRecorder(Mock(), tmp_path / 'bad_types.jsonl')
+    history.append(good)
+    with history.path().open('a', encoding='utf-8') as file:
+        file.write(json.dumps(payload, ensure_ascii=False, allow_nan=True) + '\n')
+    loaded = history.load(now)
+    assert loaded == [good]
+    lines = report_lines(loaded, catalog)
+    assert lines and lines[0].startswith('城郊幻境 · 跑刀 · 高危 · ')

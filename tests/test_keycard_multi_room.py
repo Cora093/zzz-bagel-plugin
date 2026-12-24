@@ -9,6 +9,7 @@ import pytest
 from one_dragon.base.operation.operation_base import OperationResult
 
 from bagel import app as bagel_app
+from bagel import usage
 from bagel.operation.check_keycard import KeycardStock
 from bagel.route.route_store import BagelRouteCatalog, BagelRouteConfigError
 
@@ -146,7 +147,10 @@ def test_buy_limit_auto_buy_off_and_full_warehouse_decisions() -> None:
     assert full._card_decision() == (True, full.STATUS_CONTINUE)
     full._card_stocks = {'a': 0, 'b': 0, 'c': 0}
     ok, status = full._card_decision()
-    assert not ok and '仓库已满' in status
+    assert not ok and '仓库已满' in status and '买的门禁卡放不下' in status
+    guidance = usage.stop_guidance(status)
+    assert '门禁卡' in guidance and '安全箱' not in guidance
+    assert '安全箱' in usage.stop_guidance('仓库已满，本局保留物品无法入仓，停止并保留现场')
 
 
 def test_cards_out_routes_to_buy_continue_or_end() -> None:
