@@ -177,31 +177,89 @@ def test_cards_out_routes_to_buy_continue_or_end() -> None:
 
 
 def test_auto_buy_records_purchase_and_checks_next_stock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """一次进商店，空位不够时轮流补卡；买到的房间解除刷卡停用、库存改为未知；下次读数没增加就停止任务。"""
+    """空位不够时轮流补卡。到账前冻结额度，到账后仅逐笔记入与订单相符的增量。"""
     app = _app()
     app._card_stocks = {'a': 0, 'b': 0, 'c': 0}
     app._swipe_disabled = {'a'}
     app._stock_known = True
     app._warehouse_capacity = (273, 280)
     buy = Mock()
-    buy.return_value.bought = [('房间甲', 3), ('房间乙', 2), ('房间丙', 2)]
+    buy.return_value.submitted = [('房间甲', 3), ('房间乙', 2), ('房间丙', 2)]
     buy.return_value.execute.return_value = OperationResult(True, '已成功购买房卡')
     monkeypatch.setattr(bagel_app, 'BagelBuyKeycard', buy)
     monkeypatch.setattr(app, 'screenshot', Mock())
     result = app.auto_buy_cards()
     assert result.is_success
     buy.assert_called_once_with(app.ctx, [('房间甲', 3), ('房间乙', 2), ('房间丙', 2)])
-    assert app._cards_bought == 7
-    assert app._buy_pending == {'a': 0, 'b': 0, 'c': 0}
-    assert app._swipe_disabled == set()
+    assert app._cards_bought == app._stats.cards_bought == 0
+    assert app._buy_pending == {'a': (0, 3), 'b': (0, 2), 'c': (0, 2)}
+    assert app._swipe_disabled == {'a'}
     assert app._card_stocks == {'a': None, 'b': None, 'c': None}
     assert not app._stock_known
     assert app._rooms_to_buy() == []
     app._apply_stock(KeycardStock({'a': 3, 'b': 0, 'c': 1}, (280, 280)))
-    assert app._buy_pending == {}
-    assert app._buy_unconfirmed == ['b']
+    assert app._buy_pending == {'b': (0, 2), 'c': (0, 2)}
+    assert app._cards_bought == app._stats.cards_bought == 3
+    assert app._swipe_disabled == set()
+    assert app._purchase_orders() == []
     ok, status = app._card_decision()
-    assert not ok and '房间乙' in status
+    assert not ok and '房间乙' in status and '房间丙' in status
+
+
+@pytest.mark.parametrize('actual', [None, 2, 4, 5, 6])
+def test_entry_accounts_only_for_exact_delta(monkeypatch: pytest.MonkeyPatch, actual: int | None) -> None:
+    """从自动购买衔接到失败重开，只有目标卡如数到账才允许入场、记账一次。"""
+    app = _app(reserve=2)
+    app.config.buy_keycard_limit = 3
+    app._card_stocks = {'a': 3, 'b': 3, 'c': 2}
+    app._warehouse_capacity = (277, 280)
+    app.failure_retry_pending = True
+    app.initial_clear_pending = False
+    app._init_network()
+    app._current_node = app._node_map['自动购买房卡']
+    monkeypatch.setattr(app, 'screenshot', Mock())
+    monkeypatch.setattr(app, 'round_by_find_area', Mock(return_value=Mock(is_success=False)))
+    buy = Mock()
+    buy.return_value.submitted = [('房间丙', 3)]
+    buy.return_value.execute.return_value = OperationResult(True, '待核对')
+    monkeypatch.setattr(bagel_app, 'BagelBuyKeycard', buy)
+    result = app.auto_buy_cards()
+    assert app._get_next_node(result).cn == '零携带入场'
+    assert app._cards_bought == app._stats.cards_bought == 0
+    assert app._buy_pending == {'c': (2, 3)}
+    assert app._need_buy_groups() == []
+    assert app.auto_buy_cards().is_fail
+    buy.assert_called_once_with(app.ctx, [('房间丙', 3)])
+
+    enter = Mock()
+    stock = KeycardStock({'a': 5, 'b': 3, 'c': actual}, (280, 280))
+    enter.return_value.card_stock = stock
+    enter.return_value.execute.return_value = OperationResult(actual == 5, '核对库存')
+    monkeypatch.setattr(bagel_app, 'BagelEnter', enter)
+    result = app.enter()
+    assert enter.call_args.kwargs['card_buy_pending'] == {'c': 5}
+    assert enter.call_args.kwargs['check_card_stock']
+    assert app._card_stocks == stock.counts
+    if actual == 5:
+        assert result.is_success and app.attempts == 1 and not app._buy_pending
+        app._apply_stock(stock)
+        assert app._cards_bought == app._stats.cards_bought == 3
+    else:
+        assert result.is_fail and '房间丙' in result.status and app.attempts == 0
+        assert app._cards_bought == app._stats.cards_bought == 0
+        assert app._buy_pending == {'c': (2, 3)}
+
+
+def test_run_mode_skips_shop_and_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = _app()
+    app.config.is_keycard = False
+    app._card_stocks = dict.fromkeys(app._room_names, 0)
+    app._warehouse_capacity = (0, 280)
+    buy = Mock()
+    monkeypatch.setattr(bagel_app, 'BagelBuyKeycard', buy)
+    assert app.auto_buy_cards().is_fail
+    buy.assert_not_called()
+    assert app._card_decision() == (True, app.STATUS_CONTINUE)
 
 
 def test_keycard_missing_disables_only_that_room(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -305,7 +363,7 @@ def test_keycard_missing_with_reserve_records_observed_count_without_zeroing(mon
 def test_enter_stops_immediately_when_buy_unconfirmed(monkeypatch: pytest.MonkeyPatch) -> None:
     """入场核验拿到未增加的买后读数时，enter() 立即失败，不会进入局内让成功上限掩盖。"""
     app = _app()
-    app._buy_pending = {'a': 0, 'b': 0}
+    app._buy_pending = {'a': (0, 3), 'b': (0, 3)}
     app._stock_known = False
     app.initial_clear_pending = False
     app.screenshot = Mock()  # type: ignore[method-assign]
@@ -318,7 +376,8 @@ def test_enter_stops_immediately_when_buy_unconfirmed(monkeypatch: pytest.Monkey
     result = app.enter()
     assert result.is_fail and '房间甲' in (result.status or '')
     assert app.attempts == 0
-    assert enter_cls.call_args.kwargs['card_buy_pending'] == {'a': 0, 'b': 0}
+    assert enter_cls.call_args.kwargs['card_buy_pending'] == {'a': 3, 'b': 3}
+    assert app._cards_bought == app._stats.cards_bought == 3
 
 
 def test_keycard_missing_refreshes_warehouse_capacity_and_fallback_pack_read(monkeypatch: pytest.MonkeyPatch) -> None:

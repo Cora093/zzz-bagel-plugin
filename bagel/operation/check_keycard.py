@@ -95,7 +95,7 @@ class BagelCheckKeycard(BagelOperation):
             unavailable: 照常读张数、但不算作可用的房间，例如本次运行刷卡处已显示没卡的房间。
             need_groups: 每组是一个出生点能去的房间；某组都不可用时以 ``STATUS_NEED_BUY`` 结束，
                 由调用方先买卡。为空时只在全部房间都不可用时停止。
-            buy_pending: 已自动买卡、尚未核验到账的房间 -> 买前张数；入场前必须读清且多于买前张数。
+            buy_pending: 待核验的房间 -> 购前张数加计划增量；入场前必须逐房间完全相符。
         """
         super().__init__(ctx, op_name='贝果-核对房卡库存', timeout_seconds=90)
         self.map_name: str = map_name
@@ -331,34 +331,20 @@ class BagelCheckKeycard(BagelOperation):
     def _stock_outcome(self) -> OperationRoundResult:
         """按全部房间的读数给出库存结论；刚买过卡的房间必须先确认到账再放行。"""
         counts = {room_id: self.counts.get(room_id) for room_id, _name in self.rooms}
+        stock = KeycardStock(counts=counts, capacity=self.capacity)
+        unconfirmed = [room_id for room_id, expected in self.buy_pending.items() if counts.get(room_id) != expected]
+        if unconfirmed:
+            labels = dict(self.rooms)
+            names = '、'.join(labels.get(room_id, room_id) for room_id in unconfirmed)
+            path = save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
+            log.error('贝果门禁卡库存：「%s」到账张数未能核实，现场截图 %s', names, path)
+            return self.round_fail(
+                f'自动买卡后「{names}」的到账张数未能核实，停止任务，请到仓库核对门禁卡和齿轮硬币',
+                data=stock,
+            )
         if all(count is None for count in counts.values()):
             names = '、'.join(name for _room_id, name in self.rooms)
             return self._fail(f'卡包「{self.map_name}」页里没读到「{names}」的持有张数')
-        stock = KeycardStock(counts=counts, capacity=self.capacity)
-        if self.buy_pending:
-            room_labels = dict(self.rooms)
-            unknown_bought = [
-                room_labels.get(room_id, room_id)
-                for room_id in self.buy_pending
-                if room_id in counts and counts[room_id] is None
-            ]
-            if unknown_bought:
-                names = '、'.join(unknown_bought)
-                return self._fail(
-                    f'自动买卡后未能读出「{names}」的门禁卡张数，停止入场；请到仓库核对门禁卡和齿轮硬币',
-                )
-            unconfirmed = [
-                room_id for room_id, before in self.buy_pending.items()
-                if room_id in counts and counts[room_id] is not None and counts[room_id] <= before
-            ]
-            if unconfirmed:
-                names = '、'.join(room_labels.get(room_id, room_id) for room_id in unconfirmed)
-                path = save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
-                log.error('贝果门禁卡库存：自动买卡后「%s」的门禁卡张数没有增加；现场截图 %s', names, path)
-                return self.round_fail(
-                    f'自动买卡后「{names}」的门禁卡张数没有增加，停止任务；请到仓库核对门禁卡和齿轮硬币',
-                    data=stock,
-                )
         if any(count is None for count in counts.values()):
             path = save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
             log.warning('贝果门禁卡库存：有房间张数未知，按可用处理，到刷卡处再确认；现场截图 %s', path)

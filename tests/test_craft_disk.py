@@ -388,7 +388,7 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
             True, '已入仓', data={'sale_completed': False, 'carried_s_disks': 3},
         )
         mock_return.return_value.execute.return_value = OperationResult(True, '已返回贝果入口')
-        mock_buy.return_value.bought = [('房间甲', 3)]
+        mock_buy.return_value.submitted = [('房间甲', 3)]
         mock_buy.return_value.execute.side_effect = lambda: (events.append('buy'), OperationResult(True, 'ok'))[1]
         mock_craft.return_value.last_screenshot = None
         mock_craft.return_value.execute.side_effect = lambda: (events.append('craft'), OperationResult(True, 'ok'))[1]
@@ -411,7 +411,7 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
         patch('bagel.app.BagelBuyKeycard') as mock_buy,
         patch('bagel.app.BagelCraftDisk') as mock_craft,
     ):
-        mock_buy.return_value.bought = []
+        mock_buy.return_value.submitted = []
         mock_buy.return_value.execute.side_effect = lambda: (
             events.append('buy'),
             OperationResult(False, '门禁卡兑换未完成，可能齿轮硬币不足'),
@@ -435,7 +435,7 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
         patch('bagel.app.BagelCraftDisk') as mock_craft,
     ):
         mock_return.return_value.execute.return_value = OperationResult(True, '已返回贝果入口')
-        mock_buy.return_value.bought = [('房间甲', 3)]
+        mock_buy.return_value.submitted = [('房间甲', 3)]
         mock_buy.return_value.execute.side_effect = lambda: (events.append('buy'), OperationResult(True, 'ok'))[1]
         mock_craft.return_value.last_screenshot = None
         mock_craft.return_value.execute.side_effect = lambda: (events.append('craft'), OperationResult(True, 'ok'))[1]
