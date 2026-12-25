@@ -816,6 +816,11 @@ class BagelApp(ZApplication):
             return message
         if reason.endswith(message):
             return reason
+        if '到账张数未能核实' in reason:
+            return message
+        if '核对门禁卡和齿轮硬币' in reason:
+            base = reason.split('，请核对门禁卡和齿轮硬币')[0].split('，请到仓库核对门禁卡和齿轮硬币')[0]
+            return f'{base}；{message}'
         return f'{reason}；{message}'
 
     def _card_decision(self) -> tuple[bool, str]:
@@ -895,11 +900,17 @@ class BagelApp(ZApplication):
             return self.round_success(self.STATUS_CARDS_OUT)
         self._spawn_hud_misses = 0
         checking_purchase = keycard and bool(self._buy_pending)
-        retrying_failure = self.failure_retry_pending and not checking_purchase
+        stop_after_stock = checking_purchase and (
+            self._craft_pending or self._time_limit_reason() is not None
+        )
+        retrying_failure = self.failure_retry_pending and not stop_after_stock
         if retrying_failure:
             self.failure_retry_pending = False
             log.warning('贝果失败重开：%s；%s', self.failure_reason, self._failure_progress())
-        log.info('贝果：准备第 %s 次入场', self.attempts + 1)
+        if stop_after_stock:
+            log.info('贝果开房卡：前往备战核对门禁卡到账')
+        else:
+            log.info('贝果：准备第 %s 次入场', self.attempts + 1)
         started = self._stats.clock()
         self._round_ledger = None
         self._round_survey = 0
@@ -918,7 +929,7 @@ class BagelApp(ZApplication):
             difficulty=self.config.run_difficulty,
             map_name=map_name,
             check_card_stock=checking_purchase or (keycard and not self._stock_known),
-            stop_after_stock=checking_purchase,
+            stop_after_stock=stop_after_stock,
             card_rooms=tuple(self._room_names.items()) if keycard else (),
             card_rooms_by_map=self._card_rooms_by_map() if keycard else (),
             card_reserve=self.config.keycard_reserve if keycard else 0,
@@ -936,7 +947,7 @@ class BagelApp(ZApplication):
             self._apply_stock(operation.card_stock)
         if keycard and self._buy_pending:
             return self.round_fail(self._pending_message(result.status), data=result.data)
-        if checking_purchase and result.success:
+        if stop_after_stock and result.success:
             return self.round_success('已核对房卡到账')
         if result.success:
             self.attempts += 1
@@ -946,7 +957,7 @@ class BagelApp(ZApplication):
                 self._entry_map = map_name
         if keycard and not result.success and result.status in BagelCheckKeycard.STOP_STATUSES:
             return self.round_success(self.STATUS_CARDS_OUT)
-        if retrying_failure and not result.success:
+        if (retrying_failure or (stop_after_stock and self.failure_retry_pending)) and not result.success:
             return self._finish_failed_round(result, '额外入场')
         return self.round_by_op_result(result, wait=1)
 
@@ -989,7 +1000,7 @@ class BagelApp(ZApplication):
     @node_from(from_name='没有门禁卡退出', status=STATUS_CARDS_OUT, ignore_status=False)
     @operation_node(name='门禁卡用完结束', screenshot_before_round=False)
     def finish_cards_out(self) -> OperationRoundResult:
-        """入场前发现没有可用的卡或有出生点无房可去：能买就去商店买；还有房间可去就照常入场；否则正常结束任务。"""
+        """入场前缺卡或仅核对到账后停在备战：能买就去商店；待合成或到期则在此处理；无卡时正常结束。"""
         ok, decision = self._card_decision()
         if not ok:
             return self.round_fail(decision)

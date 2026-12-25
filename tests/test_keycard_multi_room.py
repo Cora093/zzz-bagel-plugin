@@ -215,7 +215,7 @@ def test_auto_buy_records_purchase_and_checks_next_stock(monkeypatch: pytest.Mon
 
 @pytest.mark.parametrize('actual', [None, 2, 4, 5, 6])
 def test_entry_accounts_only_for_exact_delta(monkeypatch: pytest.MonkeyPatch, actual: int | None) -> None:
-    """从自动购买衔接到失败重开，只有目标卡如数到账才允许入场、记账一次。"""
+    """无待合成且未到期时，核对通过即在同一次入场完成进入，不再冗余退回选图；异常立即停止。"""
     app = _app(reserve=2)
     app.config.buy_keycard_limit = 3
     app._card_stocks = {'a': 3, 'b': 3, 'c': 2}
@@ -241,28 +241,143 @@ def test_entry_accounts_only_for_exact_delta(monkeypatch: pytest.MonkeyPatch, ac
     enter = Mock()
     stock = KeycardStock({'a': 5, 'b': 3, 'c': actual}, (280, 280))
     enter.return_value.card_stock = stock
-    enter.return_value.execute.return_value = OperationResult(actual == 5, '核对库存')
+    enter.return_value.auction_coin_claimed = False
+    enter.return_value.execute.return_value = OperationResult(actual == 5, '已进入城郊幻境高危')
     monkeypatch.setattr(bagel_app, 'BagelEnter', enter)
     result = app.enter()
     assert enter.call_args.kwargs['card_buy_pending'] == {'c': 5}
     assert enter.call_args.kwargs['check_card_stock']
-    assert enter.call_args.kwargs['stop_after_stock']
+    assert not enter.call_args.kwargs['stop_after_stock']
     assert app._card_stocks == stock.counts
     if actual == 5:
-        assert result.is_success and app.attempts == 0 and not app._buy_pending
-        assert app.failure_retry_pending
+        # 正常无合成：一次入场直接完成核账与入场，不再二次调用 BagelEnter
+        assert result.is_success and app.attempts == 1 and not app._buy_pending
+        assert not app.failure_retry_pending
+        assert enter.call_count == 1
         app._current_node = app._node_map['零携带入场']
-        assert app._get_next_node(result).cn == '门禁卡用完结束'
-        assert app.finish_cards_out().status == app.STATUS_CONTINUE
-        enter.return_value.card_stock = None
-        assert app.enter().is_success and app.attempts == 1
-        assert not app.failure_retry_pending and not enter.call_args.kwargs['stop_after_stock']
+        assert app._get_next_node(result).cn == '识别出生点'
         app._apply_stock(stock)
         assert app._cards_bought == app._stats.cards_bought == 3
     else:
         assert result.is_fail and '房间丙' in result.status and app.attempts == 0
+        assert result.status.count('核对门禁卡和齿轮硬币') == 1
         assert app._cards_bought == app._stats.cards_bought == 0
         assert app._buy_pending == {'c': (2, 3)}
+
+
+def test_entry_stops_after_stock_when_deadline_reached_without_craft(monkeypatch: pytest.MonkeyPatch) -> None:
+    """无待合成但买卡后已到截止时间：核对到账后停在备战，不再开新局。"""
+    app = _app()
+    app._buy_pending = {'c': (0, 3)}
+    app._stock_known = False
+    app._craft_pending = False
+    app.initial_clear_pending = False
+    monkeypatch.setattr(app, 'screenshot', Mock())
+    monkeypatch.setattr(app, 'round_by_find_area', Mock(return_value=Mock(is_success=False)))
+    monkeypatch.setattr(app, '_time_limit_reason', Mock(return_value='已到指定时刻'))
+    enter = Mock()
+    enter.return_value.auction_coin_claimed = False
+    enter.return_value.card_stock = KeycardStock({'a': 3, 'b': 3, 'c': 3}, (203, 280))
+    enter.return_value.execute.return_value = OperationResult(True, '已核对房卡库存')
+    monkeypatch.setattr(bagel_app, 'BagelEnter', enter)
+
+    app._init_network()
+    app._current_node = app._node_map['零携带入场']
+    result = app.enter()
+    assert enter.call_args.kwargs['stop_after_stock'] is True
+    assert result.is_success and result.status == '已核对房卡到账' and app.attempts == 0
+    assert app._cards_bought == 3 and not app._buy_pending
+    app._current_node = app._get_next_node(result)
+    assert app._current_node.cn == '门禁卡用完结束'
+    end = app.finish_cards_out()
+    assert end.is_success and end.status == app.STATUS_TIME_LIMIT
+
+
+def test_cross_map_pending_dedups_warning_and_preserves_failure_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    """跨图多卡待核：首图不符时列出全部待核房间且提示仅出现一次；首图核实后次图失败保留原失败原因。"""
+    from bagel.operation.enter import BagelEnter
+
+    app = _app()
+    app.config.mode = 'rally'
+    app.config.is_rally = True
+    app.config.is_keycard = False
+    app.config.uses_keycard = True
+    app._room_names = {'r1': '雅努斯房间', 'r2': '城郊房间'}
+    app._room_maps = {'r1': '雅努斯幻境', 'r2': '城郊幻境'}
+    app._spawn_rooms = {'s1': ['r1'], 's2': ['r2']}
+    app._buy_pending = {'r1': (0, 3), 'r2': (0, 3)}
+    app._stock_known = False
+    app.initial_clear_pending = False
+    monkeypatch.setattr(app, 'screenshot', Mock())
+    monkeypatch.setattr(app, 'round_by_find_area', Mock(return_value=Mock(is_success=False)))
+
+    def map1_mismatch(_ctx, map_name, _rooms, **_kwargs):
+        checker = Mock()
+        if map_name == '雅努斯幻境':
+            checker.execute.return_value = OperationResult(
+                False,
+                '自动买卡后「雅努斯房间」的到账张数未能核实，停止任务，请到仓库核对门禁卡和齿轮硬币',
+                data=KeycardStock({'r1': 2}, (202, 280)),
+            )
+            return checker
+        raise AssertionError('首图失败应直接中止')
+
+    def run_check(enter_op: BagelEnter) -> OperationResult:
+        enter_op.screenshot = Mock()  # type: ignore[method-assign]
+        rr = enter_op.check_stock()
+        return OperationResult(rr.is_success, rr.status, rr.data)
+
+    with monkeypatch.context() as mp:
+        checker_cls = Mock(side_effect=map1_mismatch)
+        checker_cls.STOP_STATUSES = bagel_app.BagelCheckKeycard.STOP_STATUSES
+        mp.setattr('bagel.operation.enter.BagelCheckKeycard', checker_cls)
+        mp.setattr(BagelEnter, 'execute', run_check)
+        res = app.enter()
+    assert res.is_fail
+    assert '雅努斯房间' in res.status and '城郊房间' in res.status
+    assert res.status.count('到账张数未能核实') == 1
+    assert res.status.count('核对门禁卡和齿轮硬币') == 1
+
+    # 首图待核通过，次图（无待核）读取失败且存在失败重开原因：保留原始失败原因
+    app._buy_pending = {'r1': (0, 3)}
+    app._stock_known = False
+    app.failure_retry_pending = True
+    app.failure_reason = '局内导航超时'
+
+    def map2_read_fail(_ctx, map_name, _rooms, **_kwargs):
+        checker = Mock()
+        if map_name == '雅努斯幻境':
+            checker.execute.return_value = OperationResult(True, '房卡库存充足', data=KeycardStock({'r1': 3}, (203, 280)))
+        else:
+            checker.execute.return_value = OperationResult(False, '卡包「城郊幻境」页里没读到「城郊房间」的持有张数')
+        return checker
+
+    with monkeypatch.context() as mp:
+        checker_cls2 = Mock(side_effect=map2_read_fail)
+        checker_cls2.STOP_STATUSES = bagel_app.BagelCheckKeycard.STOP_STATUSES
+        mp.setattr('bagel.operation.enter.BagelCheckKeycard', checker_cls2)
+        mp.setattr(BagelEnter, 'execute', run_check)
+        res2 = app.enter()
+    assert res2.is_fail and '局内导航超时' in res2.status and not app._buy_pending
+    assert app._cards_bought == 3
+
+
+def test_buy_failure_with_pending_dedups_coin_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """兑换失败且有待核订单时，保留原始原因（如硬币不足），核对提示只出现一次。"""
+    app = _app()
+    app._card_stocks = {'a': 0, 'b': 0, 'c': 3}
+    app._warehouse_capacity = (200, 280)
+    monkeypatch.setattr(app, 'screenshot', Mock())
+    buy = Mock()
+    buy.return_value.submitted = [('房间甲', 3)]
+    buy.return_value.execute.return_value = OperationResult(
+        False, '「房间甲」兑换弹窗未关闭，可能齿轮硬币不足，请核对门禁卡和齿轮硬币',
+    )
+    monkeypatch.setattr(bagel_app, 'BagelBuyKeycard', buy)
+    res = app.auto_buy_cards()
+    assert res.is_fail
+    assert '可能齿轮硬币不足' in res.status and '房间甲' in res.status
+    assert res.status.count('核对门禁卡和齿轮硬币') == 1
 
 
 @pytest.mark.parametrize(('failure', 'expected', 'submitted'), [
