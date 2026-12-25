@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from threading import Event
 from typing import TYPE_CHECKING
 
@@ -122,14 +123,19 @@ def card_title_score(text: str, target: str) -> float:
     return common_len / max(len(clean_text), len(clean_target))
 
 
+_MULTIPLY_MARKS: str = r'×xX✕✖✗✘╳⨯\*∗'
+"""乘号与乘号变体字符集；归一化全半角后，商品名中不得混入这些符号。"""
+
+
 def _normalize_card_name(text: str) -> str:
-    """归一化弹窗卡名中的空白、间隔号与括号变体，便于唯一性比对。"""
-    return re.sub(r'[\s·「」『』【】\[\]（）()]', '', text)
+    """归一化全半角、空白、间隔号与括号变体，便于唯一性比对。"""
+    return re.sub(r'[\s·「」『』【】\[\]（）()]', '', unicodedata.normalize('NFKC', text))
 
 
 def parse_exchange_item(text: str) -> tuple[str, str] | None:
-    """解析兑换弹窗商品行：必须存在唯一数量分隔符与合法正整数，返回 ``(纯卡名, 张数文本)``。"""
-    match = re.fullmatch(r'([^×xX]+)[×xX]([1-9][0-9]*)', text)
+    """解析兑换弹窗商品行：归一化全半角后，必须仅含唯一数量分隔符与合法正整数。"""
+    compact = ''.join(unicodedata.normalize('NFKC', text).split())
+    match = re.fullmatch(rf'([^{_MULTIPLY_MARKS}]+)[×xX]([1-9][0-9]*)', compact)
     if match is None:
         return None
     return match[1], match[2]
@@ -138,12 +144,16 @@ def parse_exchange_item(text: str) -> tuple[str, str] | None:
 def dialog_card_matches(observed: str, target: str) -> bool:
     """判断兑换弹窗识别到的卡名是否唯一指向目标门禁卡。
 
-    归一化后完全一致直接放行；7 字以上卡名允许极少数 OCR 错漏或长名折行，但必须高于
-    ``DIALOG_CARD_MIN_SCORE`` 且明显领先于其余全部已知门禁卡，拒绝落入相似卡之间的模糊结果。
+    归一化全半角与括号后，拒绝卡名内残留额外数字或乘号变体；完全一致直接放行；7 字以上卡名
+    允许极少数 OCR 错漏或长名折行，但必须高于 ``DIALOG_CARD_MIN_SCORE`` 且明显领先于其余已知门禁卡。
     """
     clean_obs = _normalize_card_name(observed)
     clean_target = _normalize_card_name(target)
     if not clean_obs or not clean_target:
+        return False
+    if re.search(rf'[{_MULTIPLY_MARKS}]', clean_obs) and not re.search(rf'[{_MULTIPLY_MARKS}]', clean_target):
+        return False
+    if re.findall(r'\d+', clean_obs) != re.findall(r'\d+', clean_target):
         return False
     if clean_obs == clean_target:
         return True
@@ -233,6 +243,7 @@ class BagelBuyKeycard(BagelOperation):
     def _reset_exchange(self) -> None:
         """只在新订单开始时重置弹窗与加号预算，暂停不返还已发出的点击。"""
         self._dialog_checks: int = 0
+        self._dialog_read_started: bool = False
         self._plus_remaining: int | None = None
         self._plus_sent: int = 0
         self._gain_seen: bool = False
@@ -415,13 +426,13 @@ class BagelBuyKeycard(BagelOperation):
         resumed = self._exchange_paused.is_set()
         if resumed:
             self._exchange_paused.clear()
-            if self._plus_sent > 0:
+            if self._dialog_read_started or self._plus_sent > 0:
                 return self.round_fail(
-                    f'「{self.room_name}」调整兑换数量期间发生暂停，无法核实最新数量，已保留现场停止，请核对弹窗',
+                    f'「{self.room_name}」核对或调整兑换数量期间发生暂停，无法核实最新数量，已保留现场停止，请核对弹窗',
                 )
             time.sleep(0.3)
 
-        # 尚未开始加量时（含选卡后暂离恢复），统一复用剩余弹窗加载等待轮次。
+        # 尚未出现弹窗时（含选卡后暂离恢复），统一复用剩余弹窗加载等待轮次。
         reuse_frame = False
         if self._plus_remaining is None:
             interrupted = self._exchange_interruption()
@@ -436,6 +447,7 @@ class BagelBuyKeycard(BagelOperation):
                 if self._dialog_checks > DIALOG_WAIT_MAX:
                     return self.round_fail('未能呼出门禁卡兑换确认弹窗')
                 return self.round_wait('等待兑换确认弹窗', wait=0.5)
+            self._dialog_read_started = True
             reuse_frame = True
 
         expect_target = self._plus_remaining == 0
@@ -515,8 +527,10 @@ class BagelBuyKeycard(BagelOperation):
         while stalled < EXCHANGE_READ_ATTEMPTS:
             if not first:
                 if time.monotonic() >= deadline:
-                    break
+                    return None, f'「{self.room_name}」核对兑换数量超时，请核对弹窗'
                 time.sleep(0.3)
+                if time.monotonic() >= deadline:
+                    return None, f'「{self.room_name}」核对兑换数量超时，请核对弹窗'
             if self._exchange_paused.is_set() or not self.ctx.run_context.is_context_running:
                 return None, None
             if not (first and reuse_first):
@@ -528,27 +542,40 @@ class BagelBuyKeycard(BagelOperation):
                 last_count = None
                 last_error = f'无法确认「{self.room_name}」与兑换数量，请核对弹窗'
                 stalled += 1
+                if time.monotonic() >= deadline:
+                    return None, f'「{self.room_name}」核对兑换数量超时，请核对弹窗'
                 continue
+            self._dialog_read_started = True
             item = ''.join(''.join(self._ocr_texts(DIALOG_ITEM_RECT)).split())
             parsed = parse_exchange_item(item)
             if parsed is None:
                 last_count = None
                 last_error = f'无法确认「{self.room_name}」与兑换数量，请核对弹窗'
                 stalled += 1
+                if time.monotonic() >= deadline:
+                    return None, f'「{self.room_name}」核对兑换数量超时，请核对弹窗'
                 continue
             observed_name, count_text = parsed
             if not dialog_card_matches(observed_name, self.room_name):
                 last_count = None
                 last_error = f'弹窗商品「{observed_name}」与目标「{self.room_name}」不符，请核对弹窗'
                 stalled += 1
+                if time.monotonic() >= deadline:
+                    return None, f'「{self.room_name}」核对兑换数量超时，请核对弹窗'
                 continue
-            label = ''.join(''.join(self._ocr_texts(DIALOG_COUNT_RECT)).split())
+            label = ''.join(
+                unicodedata.normalize('NFKC', ''.join(self._ocr_texts(DIALOG_COUNT_RECT))).split(),
+            )
             if not re.fullmatch(r'兑换数量[×xX]' + count_text, label):
                 last_count = None
                 last_error = f'「{self.room_name}」两处兑换数量不一致，请核对弹窗'
                 stalled += 1
+                if time.monotonic() >= deadline:
+                    return None, f'「{self.room_name}」核对兑换数量超时，请核对弹窗'
                 continue
             current = int(count_text)
+            if time.monotonic() >= deadline:
+                return None, f'「{self.room_name}」核对兑换数量超时，请核对弹窗'
             if current >= self.count or not expect_target:
                 return current, None
             last_count = current

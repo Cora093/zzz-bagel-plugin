@@ -265,26 +265,44 @@ def test_entry_accounts_only_for_exact_delta(monkeypatch: pytest.MonkeyPatch, ac
         assert app._buy_pending == {'c': (2, 3)}
 
 
-@pytest.mark.parametrize('cross', ['already', 'map', 'stock', 'zero_loadout', 'craft_reenter', 'never'])
+@pytest.mark.parametrize('mode', ['card', 'run', 'rally_run', 'rally_card'])
+@pytest.mark.parametrize('cross', ['already', 'map', 'stock', 'zero_loadout', 'delay', 'ocr', 'reclick', 'craft_reenter', 'never'])
 def test_deadline_crossed_during_enter_stages_stops_before_hollow(
-    monkeypatch: pytest.MonkeyPatch, cross: str,
+    monkeypatch: pytest.MonkeyPatch, mode: str, cross: str,
 ) -> None:
-    """用真实宿主节点与出边验证：选图、核账、零携带或合成后重进期间跨过截止，均停在前往空洞前。"""
+    """真实宿主调用链：选图、核账、零携带、预等待、OCR、备战补点及合成后重进跨过截止，均零控制器入场点击。"""
+    from types import SimpleNamespace as NS
+
     from bagel.operation import enter as enter_mod
     from bagel.operation.check_keycard import BagelCheckKeycard
     from bagel.operation.enter import BagelEnter
 
+    uses_keycard = mode in ('card', 'rally_card')
+    if cross in ('stock', 'craft_reenter') and not uses_keycard:
+        return
+
     app = _app()
+    app.config.is_rally = mode.startswith('rally')
+    app.config.uses_keycard = uses_keycard
+    app.config.is_keycard = mode == 'card'
+    app.config.run_difficulty = '高危'
     app.config.auto_craft_disk = cross == 'craft_reenter'
     app._stock_known = False
-    app._buy_pending = {'c': (0, 3)}
+    if uses_keycard:
+        app._buy_pending = {'c': (0, 3)}
     app._craft_pending = cross == 'craft_reenter'
     app.disks_since_craft = 3 if cross == 'craft_reenter' else 0
     app.initial_clear_pending = False
-    app.ctx.run_context.is_context_pause = False
-    app.ctx.run_context.is_context_stop = False
-    app.ctx.run_context.is_context_running = True
-    app.ctx.controller.screenshot.return_value = (0.0, None)
+    ctx = app.ctx
+    ctx.run_context.is_context_pause = False
+    ctx.run_context.is_context_stop = False
+    ctx.run_context.is_context_running = True
+    ctx.controller.screenshot.return_value = (0.0, None)
+    ctx.screen_loader.get_area.return_value = NS(
+        is_text_area=True, is_template_area=False, can_match=True,
+        rect=None, color_range=None, text='前往空洞', lcs_percent=0.7,
+        pc_alt=False, gamepad_key=None, goto_list=[],
+    )
     monkeypatch.setattr(app, 'screenshot', Mock())
     monkeypatch.setattr(app, 'round_by_find_area', Mock(return_value=Mock(is_success=False)))
     monkeypatch.setattr(Operation, '_after_round_wait', lambda *_a, **_kw: None)
@@ -295,34 +313,53 @@ def test_deadline_crossed_during_enter_stages_stops_before_hollow(
     monkeypatch.setattr(enter_mod, 'carried_slot_state', lambda *_a, **_kw: False)
 
     expired = [cross == 'already']
-    hollow_clicks: list[bool] = []
-    enter_inits = [0]
+    controller_clicks: list[bool] = []
+    enter_maps: list[str] = []
+    reclick_round = [0]
 
-    def deadline() -> str | None:
-        return '已到指定时刻' if expired[0] else None
+    def fake_sleep(seconds: float) -> None:
+        if seconds == 0.3 and (cross == 'delay' or (cross == 'reclick' and len(controller_clicks) == 1)):
+            expired[0] = True
 
-    monkeypatch.setattr(app, '_time_limit_reason', deadline)
+    def fake_ocr(*_args: object, **_kwargs: object) -> list[NS]:
+        if cross == 'ocr' or (cross == 'craft_reenter' and len(enter_maps) == 2):
+            expired[0] = True
+        return [NS(data='前往空洞', center=(10, 10))]
+
+    def fake_click(*_args: object, **_kwargs: object) -> bool:
+        controller_clicks.append(expired[0])
+        return True
+
+    ctx.ocr_service.get_ocr_result_list.side_effect = fake_ocr
+    ctx.controller.click.side_effect = fake_click
+    monkeypatch.setattr('bagel.operation.enter.time.sleep', fake_sleep)
+    monkeypatch.setattr(app, '_time_limit_reason', lambda: '已到指定时刻' if expired[0] else None)
 
     def init_enter(op: BagelEnter) -> None:
-        enter_inits[0] += 1
-        if cross == 'map' or (cross == 'craft_reenter' and enter_inits[0] == 2):
-            expired[0] = True
-        op._current_node = op._node_map['核对零携带']
+        enter_maps.append(op.map_name)
+        op._current_node = op._node_map['选择地图']
         op.need_investment = False
         op.is_bagel_result = lambda: False
+        op._map_state = lambda: 'ok'
 
         def has(name: str, _screen: str = '贝果-局内') -> bool:
-            if cross == 'zero_loadout' and name == '预设组合' and op.stock_checked:
+            if cross == 'zero_loadout' and name == '预设组合' and (not uses_keycard or op.stock_checked):
                 expired[0] = True
+            if cross == 'reclick' and op._current_node is not None and op._current_node.cn == '确认入场并等待加载':
+                if name == '按键-普通攻击':
+                    return False
+                if name == '预设组合':
+                    reclick_round[0] += 1
+                    op._entry_clicked_at = op.operation_usage_time - 5.0
+                    return True
             return name in ('预设组合', '按键-普通攻击')
 
         op._has = has  # type: ignore[method-assign]
 
-        def click_hollow(*_args: object, **_kwargs: object):
-            hollow_clicks.append(expired[0])
-            return op.round_success()
-
-        op.round_by_find_and_click_area = click_hollow  # type: ignore[method-assign]
+    def read_map(*_args: object, **_kwargs: object) -> str:
+        if cross == 'map':
+            expired[0] = True
+        return enter_maps[-1]
 
     def check_stock(_op: BagelCheckKeycard) -> OperationResult:
         if cross == 'stock':
@@ -333,32 +370,35 @@ def test_deadline_crossed_during_enter_stages_stops_before_hollow(
     craft.return_value.last_screenshot = None
     craft.return_value.execute.return_value = OperationResult(True, '已合成')
     monkeypatch.setattr(BagelEnter, 'handle_init', init_enter)
+    monkeypatch.setattr(enter_mod, 'read_area', read_map)
+    monkeypatch.setattr(enter_mod, 'read_entry_warning_text', lambda *_a, **_kw: '')
     monkeypatch.setattr(BagelCheckKeycard, 'execute', check_stock)
     monkeypatch.setattr(bagel_app, 'BagelCraftDisk', craft)
 
-    app._init_network()
-    app._current_node = app._node_map['零携带入场']
-    result = app.enter()
-    if result.status == '已核对房卡到账':
-        app._current_node = app._get_next_node(result)
-        assert app._current_node.cn == '门禁卡用完结束'
-        result = app.finish_cards_out()
-        if result.status == app.STATUS_CONTINUE:
-            app._current_node = app._get_next_node(result)
-            assert app._current_node.cn == '零携带入场'
-            result = app.enter()
+    def init_app() -> None:
+        app._current_node = app._node_map['零携带入场']
+        app._node_map['识别出生点'].op_method = lambda obj: obj.round_fail('离线钩子结束')
 
-    assert app._cards_bought == app._stats.cards_bought == 3
+    monkeypatch.setattr(app, 'handle_init', init_app)
+    monkeypatch.setattr(app, 'after_operation_done', Mock())
+    res = Operation.execute(app)
+
+    assert app._cards_bought == app._stats.cards_bought == (3 if uses_keycard else 0)
     assert not app._buy_pending
     if cross == 'never':
-        assert result.is_success and enter_inits[0] == 1
-        assert hollow_clicks == [False] and app.attempts == 1
-        assert app._get_next_node(result).cn == '识别出生点'
+        assert len(enter_maps) == 1
+        assert controller_clicks == [False] and app.attempts == 1
+        assert res.status == '离线钩子结束'
         craft.assert_not_called()
+    elif cross == 'reclick':
+        # 首次点击未到期但未离备战；3 秒后补点时已到期，拦截补点且不发第二次点击
+        assert len(enter_maps) == 1
+        assert controller_clicks == [False] and app.attempts == 0
+        assert res.success and res.status == '已到指定时刻'
     else:
-        assert result.is_success and result.status == app.STATUS_TIME_LIMIT and result.data == '已到指定时刻'
-        assert app._get_next_node(result).cn == '结束时间到'
-        assert hollow_clicks == [] and app.attempts == 0
+        assert len(enter_maps) == (2 if cross == 'craft_reenter' else 1)
+        assert controller_clicks == [] and app.attempts == 0
+        assert res.success and res.status == '已到指定时刻'
         assert craft.return_value.execute.call_count == (1 if cross == 'craft_reenter' else 0)
 
 

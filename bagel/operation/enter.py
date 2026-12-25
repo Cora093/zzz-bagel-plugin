@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import TYPE_CHECKING
 
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
+from one_dragon.utils import str_utils
+from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 from zzz_od.operation.back_to_normal_world import BackToNormalWorld
 from zzz_od.operation.transport import Transport
@@ -495,6 +498,61 @@ class BagelEnter(BagelOperation):
             until_find_all=[('贝果-备战', '预设组合')], success_wait=1, retry_wait=1,
         )
 
+    def _deadline_reason(self) -> str | None:
+        deadline_check = getattr(self, 'deadline_check', None)
+        return deadline_check() if deadline_check is not None else None
+
+    def _click_enter_hollow(self, *, pre_delay: float = 0.3) -> OperationRoundResult:
+        """插件内先等再识别备战「前往空洞」，在发出控制器点击前最后一次复核截止时间。"""
+        if (reason := self._deadline_reason()) is not None:
+            return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
+        area = self.ctx.screen_loader.get_area('贝果-备战', '前往空洞')
+        if area is None:
+            return self.round_fail('区域未配置 前往空洞')
+        if (area.is_text_area or area.is_template_area) and not area.can_match:
+            return self.round_retry('未找到 前往空洞')
+        if pre_delay > 0:
+            time.sleep(pre_delay)
+        if (reason := self._deadline_reason()) is not None:
+            return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
+
+        to_click = None
+        if area.is_text_area:
+            ocr_result_list = self.ctx.ocr_service.get_ocr_result_list(
+                image=self.last_screenshot,
+                rect=area.rect,
+                color_range=area.color_range,
+                crop_first=True,
+            )
+            target_text = gt(area.text, 'game')
+            for ocr_result in ocr_result_list:
+                if str_utils.find_by_lcs(target_text, ocr_result.data, percent=area.lcs_percent):
+                    to_click = ocr_result.center
+                    break
+        elif area.is_template_area:
+            mrl = self.ctx.tm.crop_and_match_template(
+                self.last_screenshot, area.rect, area.template_sub_dir, area.template_id,
+                threshold=area.template_match_threshold,
+            )
+            if mrl.max is not None:
+                to_click = mrl.max.center + area.rect.left_top
+        else:
+            to_click = area.center
+
+        if to_click is None:
+            return self.round_retry('未找到 前往空洞')
+        if (reason := self._deadline_reason()) is not None:
+            return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
+
+        clicked = self.ctx.controller.click(
+            to_click, pc_alt=area.pc_alt, gamepad_key=area.gamepad_key,
+        )
+        if clicked:
+            self.node_clicked = True
+            self.update_screen_after_operation('贝果-备战', '前往空洞')
+            return self.round_success('前往空洞')
+        return self.round_retry('点击失败 前往空洞')
+
     @node_from(from_name='打开备战')
     @node_from(from_name='清空启动战备')
     @node_from(from_name='核对房卡库存', ignore_status=False)
@@ -521,13 +579,10 @@ class BagelEnter(BagelOperation):
             return self.round_fail(f'无法确认零携带，请先清空武备、装备、道具、背包和安全箱；容器 {values}，槽位 {states}')
         if self.check_card_stock and not self.stock_checked:
             return self.round_success(self.STATUS_NEED_STOCK_CHECK)
-        deadline_check = getattr(self, 'deadline_check', None)
-        if deadline_check is not None:
-            reason = deadline_check()
-            if reason is not None:
-                return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
-        result = self.round_by_find_and_click_area(self.last_screenshot, '贝果-备战', '前往空洞')
+        result = self._click_enter_hollow()
         if result.is_success:
+            if result.status == self.STATUS_TIME_LIMIT:
+                return result
             self.zero_checked = True
             self._entry_clicked_at = self.operation_usage_time
             self._entry_reclicked = False
@@ -691,9 +746,11 @@ class BagelEnter(BagelOperation):
         if (not self.confirmed_warnings and not self._entry_reclicked
                 and self.operation_usage_time - self._entry_clicked_at >= _ENTRY_RECLICK_SECONDS
                 and self._has('预设组合', '贝果-备战')):
-            # 「前往空洞」点击后一直没有弹窗、仍停在备战页时，补点一次；之后只等待。
-            result = self.round_by_find_and_click_area(self.last_screenshot, '贝果-备战', '前往空洞')
+            # 「前往空洞」点击后一直没有弹窗、仍停在备战页时，补点一次；补点前复核截止时间。
+            result = self._click_enter_hollow()
             if result.is_success:
+                if result.status == self.STATUS_TIME_LIMIT:
+                    return result
                 self._entry_reclicked = True
                 return self.round_wait('补点前往空洞', wait=1)
         return self.round_wait('等待贝果加载完成', wait=1)
