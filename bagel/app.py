@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import re
 import time
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -816,12 +817,14 @@ class BagelApp(ZApplication):
             return message
         if reason.endswith(message):
             return reason
-        if '到账张数未能核实' in reason:
-            return message
-        if '核对门禁卡和齿轮硬币' in reason:
-            base = reason.split('，请核对门禁卡和齿轮硬币')[0].split('，请到仓库核对门禁卡和齿轮硬币')[0]
-            return f'{base}；{message}'
-        return f'{reason}；{message}'
+        cleaned = re.sub(
+            r'(?:；)?自动买卡后「[^」]+」的到账张数未能核实，停止任务，请到仓库核对门禁卡和齿轮硬币$',
+            '',
+            reason,
+        )
+        cleaned = cleaned.split('，请核对门禁卡和齿轮硬币')[0].split('，请到仓库核对门禁卡和齿轮硬币')[0]
+        cleaned = cleaned.rstrip('；')
+        return f'{cleaned}；{message}' if cleaned else message
 
     def _card_decision(self) -> tuple[bool, str]:
         """开房卡／拉力模式结算后或入场前决定去向：``(是否正常, 状态)``，不正常时状态就是停止原因。
@@ -937,6 +940,7 @@ class BagelApp(ZApplication):
             card_need_groups=self._need_buy_groups() if keycard else (),
             card_buy_pending={room: before + planned for room, (before, planned) in self._buy_pending.items()} if keycard else None,
             claim_daily_auction_coin=claim_daily_auction_coin,
+            deadline_check=self._time_limit_reason,
         )
         result = operation.execute()
         if operation.auction_coin_claimed and self.run_record is not None:
@@ -946,7 +950,16 @@ class BagelApp(ZApplication):
         if keycard and operation.card_stock is not None:
             self._apply_stock(operation.card_stock)
         if keycard and self._buy_pending:
-            return self.round_fail(self._pending_message(result.status), data=result.data)
+            reason = result.status
+            if (retrying_failure or (stop_after_stock and self.failure_retry_pending)) and self.failure_reason:
+                if reason and not reason.startswith('自动买卡后'):
+                    reason = f'本局失败：{self.failure_reason}；额外入场失败：{reason}'
+                else:
+                    reason = f'本局失败：{self.failure_reason}'
+            return self.round_fail(self._pending_message(reason), data=result.data)
+        if result.success and result.status == BagelEnter.STATUS_TIME_LIMIT:
+            log.info('贝果结束条件满足：%s，不再入场。', result.data)
+            return self.round_success(self.STATUS_TIME_LIMIT, data=result.data)
         if stop_after_stock and result.success:
             return self.round_success('已核对房卡到账')
         if result.success:
@@ -1611,6 +1624,7 @@ class BagelApp(ZApplication):
             f'最后一局失败：{self.failure_reason}',
         )
 
+    @node_from(from_name='零携带入场', status=STATUS_TIME_LIMIT)
     @node_from(from_name='判断成功局数', status=STATUS_TIME_LIMIT)
     @node_from(from_name='返回入口', status=STATUS_TIME_LIMIT)
     @node_from(from_name='判断连续失败次数', status=STATUS_TIME_LIMIT)

@@ -49,8 +49,8 @@ DIALOG_WAIT_MAX: int = 5
 """点击房卡后等待兑换确认弹窗出现的最大轮次。"""
 EXCHANGE_READ_ATTEMPTS: int = 3
 """单次核对兑换弹窗的最大停滞帧数（首次 + 最多额外重读两帧）。"""
-EXCHANGE_RISING_EXTRA_ATTEMPTS: int = 3
-"""加量后数量仍在单调递增接近目标时，额外允许等待的帧数上限。"""
+EXCHANGE_READ_TIMEOUT_SECONDS: float = 12.0
+"""加量后持续追帧核对的单调时钟总上限（秒），低于节点 20 秒超时，防止长动画无限等待。"""
 _KNOWN_CARD_NAMES: tuple[str, ...] = (
     '巴哈姆特仓库二层', '风蚀公路加油站', '风蚀公路汽车旅馆二层',
     '无力野人镇芝邦邦餐厅', '无力野人镇仓储中心二层板房', '绮梦沙滩魅影水族馆西门',
@@ -125,6 +125,14 @@ def card_title_score(text: str, target: str) -> float:
 def _normalize_card_name(text: str) -> str:
     """归一化弹窗卡名中的空白、间隔号与括号变体，便于唯一性比对。"""
     return re.sub(r'[\s·「」『』【】\[\]（）()]', '', text)
+
+
+def parse_exchange_item(text: str) -> tuple[str, str] | None:
+    """解析兑换弹窗商品行：必须存在唯一数量分隔符与合法正整数，返回 ``(纯卡名, 张数文本)``。"""
+    match = re.fullmatch(r'([^×xX]+)[×xX]([1-9][0-9]*)', text)
+    if match is None:
+        return None
+    return match[1], match[2]
 
 
 def dialog_card_matches(observed: str, target: str) -> bool:
@@ -226,6 +234,7 @@ class BagelBuyKeycard(BagelOperation):
         """只在新订单开始时重置弹窗与加号预算，暂停不返还已发出的点击。"""
         self._dialog_checks: int = 0
         self._plus_remaining: int | None = None
+        self._plus_sent: int = 0
         self._gain_seen: bool = False
         self._result_confirmed: bool = False
         self._finish_checks: int = 0
@@ -406,11 +415,15 @@ class BagelBuyKeycard(BagelOperation):
         resumed = self._exchange_paused.is_set()
         if resumed:
             self._exchange_paused.clear()
+            if self._plus_sent > 0:
+                return self.round_fail(
+                    f'「{self.room_name}」调整兑换数量期间发生暂停，无法核实最新数量，已保留现场停止，请核对弹窗',
+                )
             time.sleep(0.3)
 
-        # 首次进入尚未开始加量时，先等待兑换确认弹窗加载完成。
+        # 尚未开始加量时（含选卡后暂离恢复），统一复用剩余弹窗加载等待轮次。
         reuse_frame = False
-        if self._plus_remaining is None and not resumed:
+        if self._plus_remaining is None:
             interrupted = self._exchange_interruption()
             if interrupted is not None:
                 return interrupted
@@ -451,6 +464,7 @@ class BagelBuyKeycard(BagelOperation):
                 if interrupted is not None:
                     return interrupted
                 self._plus_remaining -= 1
+                self._plus_sent += 1
                 if not self.ctx.controller.click(PLUS_BUTTON_POS):
                     return self.round_fail('调整兑换数量失败，请核对弹窗')
                 time.sleep(0.08)
@@ -489,15 +503,19 @@ class BagelBuyKeycard(BagelOperation):
     def _read_exchange_count(
         self, *, expect_target: bool, reuse_first: bool = False,
     ) -> tuple[int | None, str | None]:
-        """有限重读弹窗卡名与两处数量；加量后若数量仍在单调递增接近目标可适当延帧。"""
+        """有限重读弹窗卡名与两处数量；加量后若数量严格递增接近目标则复位停滞计数，并受总时限约束。"""
         last_count: int | None = None
         last_error: str | None = None
         highest_below: int | None = None
         stalled = 0
-        rising = 0
+        progress = 0
+        max_progress = max(0, self.count - 1)
+        deadline = time.monotonic() + EXCHANGE_READ_TIMEOUT_SECONDS
         first = True
         while stalled < EXCHANGE_READ_ATTEMPTS:
             if not first:
+                if time.monotonic() >= deadline:
+                    break
                 time.sleep(0.3)
             if self._exchange_paused.is_set() or not self.ctx.run_context.is_context_running:
                 return None, None
@@ -512,34 +530,38 @@ class BagelBuyKeycard(BagelOperation):
                 stalled += 1
                 continue
             item = ''.join(''.join(self._ocr_texts(DIALOG_ITEM_RECT)).split())
-            match = re.fullmatch(r'(.+)[×xX]([1-9][0-9]*)', item)
-            if match is None:
+            parsed = parse_exchange_item(item)
+            if parsed is None:
                 last_count = None
                 last_error = f'无法确认「{self.room_name}」与兑换数量，请核对弹窗'
                 stalled += 1
                 continue
-            if not dialog_card_matches(match[1], self.room_name):
+            observed_name, count_text = parsed
+            if not dialog_card_matches(observed_name, self.room_name):
                 last_count = None
-                last_error = f'弹窗商品「{match[1]}」与目标「{self.room_name}」不符，请核对弹窗'
+                last_error = f'弹窗商品「{observed_name}」与目标「{self.room_name}」不符，请核对弹窗'
                 stalled += 1
                 continue
             label = ''.join(''.join(self._ocr_texts(DIALOG_COUNT_RECT)).split())
-            if not re.fullmatch(r'兑换数量[×xX]' + match[2], label):
+            if not re.fullmatch(r'兑换数量[×xX]' + count_text, label):
                 last_count = None
                 last_error = f'「{self.room_name}」两处兑换数量不一致，请核对弹窗'
                 stalled += 1
                 continue
-            current = int(match[2])
+            current = int(count_text)
             if current >= self.count or not expect_target:
                 return current, None
             last_count = current
             last_error = None
-            if highest_below is None or current > highest_below:
+            if highest_below is None:
                 highest_below = current
-                if stalled > 0 and rising < EXCHANGE_RISING_EXTRA_ATTEMPTS:
-                    rising += 1
-                    continue
-            stalled += 1
+                stalled = 1
+            elif current > highest_below and progress < max_progress:
+                highest_below = current
+                progress += 1
+                stalled = 1
+            else:
+                stalled += 1
         return last_count, last_error
 
     def _unknown_result(self) -> OperationRoundResult:

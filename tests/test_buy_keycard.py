@@ -12,12 +12,14 @@ from bagel.operation.buy_keycard import (
     CONFIRM_BUTTON_POS,
     DIALOG_COUNT_RECT,
     DIALOG_ITEM_RECT,
+    EXCHANGE_READ_TIMEOUT_SECONDS,
     ORDER_MAX_COUNT,
     PLUS_BUTTON_POS,
     SHOP_BACK_POS,
     BagelBuyKeycard,
     card_title_score,
     dialog_card_matches,
+    parse_exchange_item,
     plan_keycard_orders,
 )
 
@@ -163,25 +165,111 @@ def test_same_display_different_actual_never_overbuys(
 
 
 def test_large_order_rising_animation_waits_and_stalls_safely(monkeypatch: pytest.MonkeyPatch) -> None:
-    """大张数递增动画追帧时允许延帧直至达标；递增后停滞不足目标则停止。"""
-    op = _exchange(monkeypatch, 5, [1, 2, 3, 4, 5])
-    assert op.confirm_exchange().is_success
-    assert op.ctx.controller.click.call_args_list == [call(PLUS_BUTTON_POS)] * 4 + [call(CONFIRM_BUTTON_POS)]
+    """长数量严格递增追帧可达 30 张；停滞、超量、反复波动或超过单调时限均安全停止。"""
+    # 1. 30 张持续严格递增追帧成功
+    op30 = _exchange(monkeypatch, 30, [1] + list(range(2, 31)))
+    assert op30.confirm_exchange().is_success
+    assert op30.ctx.controller.click.call_args_list == [call(PLUS_BUTTON_POS)] * 29 + [call(CONFIRM_BUTTON_POS)]
+    assert op30.submitted == [('目标房间', 30)]
 
+    # 2. 递增后停滞不足目标：3 帧停滞即停止，不补点不确认
     op_stall = _exchange(monkeypatch, 5, [1, 2, 3, 4, 4, 4])
     res = op_stall.confirm_exchange()
     assert res.is_fail and '不足目标 5 张' in (res.status or '')
     assert op_stall.ctx.controller.click.call_args_list == [call(PLUS_BUTTON_POS)] * 4
     assert op_stall.submitted == []
 
+    # 3. 30 张加量后超量立即拦截
+    op_over = _exchange(monkeypatch, 30, [1, 31])
+    res_over = op_over.confirm_exchange()
+    assert res_over.is_fail and '超过目标 30 张' in (res_over.status or '')
+    assert op_over.submitted == []
+
+    # 4. 数量反复波动不重置停滞计数，有限帧内停止
+    op_osc = _exchange(monkeypatch, 5, [1, 2, 3, 2, 3])
+    res_osc = op_osc.confirm_exchange()
+    assert res_osc.is_fail and '不足目标 5 张' in (res_osc.status or '')
+    assert op_osc.submitted == []
+
+    # 5. 超过单调时钟总时限立即中止追帧
+    clock = iter([0.0, 1.0, EXCHANGE_READ_TIMEOUT_SECONDS + 1.0])
+    monkeypatch.setattr('bagel.operation.buy_keycard.time.monotonic', lambda: next(clock))
+    op_timeout = _exchange(monkeypatch, 30, [1, 2, 3, 4, 5])
+    res_timeout = op_timeout.confirm_exchange()
+    assert res_timeout.is_fail and op_timeout.submitted == []
+
+
+def test_duplicate_quantity_markers_rejected_on_initial_and_final(monkeypatch: pytest.MonkeyPatch) -> None:
+    """商品行含重复或非法数量标记（×1×3、×3×3、×0x3、×03）在首读与终读均拒绝，保留含数字真卡名。"""
+    long_room = '无力野人镇仓储中心二层板房'
+    for bad_suffix in ('×1×3', '×3×3', '×0x3', '×03'):
+        assert parse_exchange_item(long_room + bad_suffix) is None
+        # 首读持续冲突：0 次加号、0 次确认
+        op_init = _exchange(monkeypatch, 3, [(long_room + bad_suffix, '兑换数量×3')] * 3, room=long_room)
+        assert op_init.confirm_exchange().is_fail
+        assert op_init.ctx.controller.click.call_args_list == []
+        assert op_init.submitted == []
+        # 加量后终读持续冲突：2 次加号、0 次确认
+        op_final = _exchange(monkeypatch, 3, [1] + [(long_room + bad_suffix, '兑换数量×3')] * 3, room=long_room)
+        assert op_final.confirm_exchange().is_fail
+        assert op_final.ctx.controller.click.call_args_list == [call(PLUS_BUTTON_POS)] * 2
+        assert op_final.submitted == []
+
+    # 含数字卡名（中层7号样本收押区）正常通过
+    digit_room = '中层7号样本收押区'
+    assert parse_exchange_item(f'{digit_room}×3') == (digit_room, '3')
+    op_digit = _exchange(monkeypatch, 3, [1, 3], room=digit_room)
+    assert op_digit.confirm_exchange().is_success
+    assert op_digit.submitted == [(digit_room, 3)]
+
+    # 拆框乱序拼出重复数量标记同样拒绝
+    ctx = Mock()
+    ctx.run_context.is_context_stop = False
+    ctx.run_context.is_context_running = True
+    ctx.controller.click.return_value = True
+    op_split = BagelBuyKeycard(ctx, [(long_room, 3)])
+    monkeypatch.setattr('bagel.operation.buy_keycard.time.sleep', lambda _seconds: None)
+    monkeypatch.setattr(op_split, '_dialog_open', lambda: True)
+    monkeypatch.setattr(op_split, 'screenshot', Mock())
+    ctx.ocr_service.get_ocr_result_list.side_effect = lambda image, rect, crop_first: (
+        [
+            Mock(data='×3', rect=Rect(1140, 424, 1180, 462)),
+            Mock(data=f'{long_room}×1', rect=Rect(790, 424, 1130, 462)),
+        ]
+        if rect == DIALOG_ITEM_RECT
+        else [Mock(data='兑换数量×3', rect=Rect(870, 595, 1030, 630))]
+    )
+    assert op_split.confirm_exchange().is_fail
+    assert ctx.controller.click.call_args_list == []
+    assert op_split.submitted == []
+
 
 def test_slow_dialog_load_waits_and_fails_after_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """慢弹窗最多等待 5 轮加载；商店前期暂停在点击房卡前清零，不干扰新弹窗等待。"""
+    """慢弹窗最多等待 5 轮；选卡后暂停或等待中二次暂停保留剩余等待轮次，超限停止。"""
     op = _exchange(monkeypatch, 3, [None, None, None, 1, 3])
     for _ in range(3):
         assert op.confirm_exchange().result == OperationRoundResultEnum.WAIT
     assert op.confirm_exchange().is_success
     assert op.ctx.controller.click.call_args_list == [call(PLUS_BUTTON_POS)] * 2 + [call(CONFIRM_BUTTON_POS)]
+
+    # 选卡后尚未加量时发生暂停，仍完整享有 5 轮慢弹窗等待（与非暂停同为 5 帧）
+    op_after_select = _exchange(monkeypatch, 3, [None, None, None, 1, 3])
+    op_after_select.handle_resume()
+    for _ in range(3):
+        assert op_after_select.confirm_exchange().result == OperationRoundResultEnum.WAIT
+    assert op_after_select.confirm_exchange().is_success
+    assert op_after_select.screenshot.call_count == 5
+
+    # 等待弹窗过程中二次暂停，已消耗轮次不重置，总等待仍严格封顶 5 轮
+    op_mid_pause = _exchange(monkeypatch, 3, [None] * 6)
+    assert op_mid_pause.confirm_exchange().result == OperationRoundResultEnum.WAIT
+    op_mid_pause._on_pause()
+    op_mid_pause.handle_resume()
+    for _ in range(4):
+        assert op_mid_pause.confirm_exchange().result == OperationRoundResultEnum.WAIT
+    res_mid = op_mid_pause.confirm_exchange()
+    assert res_mid.is_fail and '未能呼出' in (res_mid.status or '')
+    assert op_mid_pause.screenshot.call_count == 6
 
     # 点击房卡前发生的暂停被 find_and_select_card 清零
     op_shop_pause = _exchange(monkeypatch, 3, [None, None, 1, 3])
@@ -193,13 +281,6 @@ def test_slow_dialog_load_waits_and_fails_after_limit(monkeypatch: pytest.Monkey
     for _ in range(2):
         assert op_shop_pause.confirm_exchange().result == OperationRoundResultEnum.WAIT
     assert op_shop_pause.confirm_exchange().is_success
-
-    # 超过 5 轮仍未呼出弹窗则失败
-    op_timeout = _exchange(monkeypatch, 3, [None] * 6)
-    for _ in range(5):
-        assert op_timeout.confirm_exchange().result == OperationRoundResultEnum.WAIT
-    res = op_timeout.confirm_exchange()
-    assert res.is_fail and '未能呼出' in (res.status or '')
 
 
 def test_ocr_reading_order_and_long_card_names(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -277,53 +358,88 @@ def test_interrupted_exchange_does_not_confirm(monkeypatch: pytest.MonkeyPatch, 
     op.ctx.controller.click.assert_called_once_with(PLUS_BUTTON_POS)
 
 
-def test_resume_reads_actual_quantity_before_continuing(monkeypatch: pytest.MonkeyPatch) -> None:
-    op = _exchange(monkeypatch, 5, [1, 3, 5])
+@pytest.mark.parametrize('lag', range(6))
+def test_pause_after_plus_with_manual_input_and_lag_never_overbuys(
+    monkeypatch: pytest.MonkeyPatch, lag: int,
+) -> None:
+    """已发加号后暂停期间若有外部手动加量且画面滞后，恢复时立即保留现场停止，严禁续加或超买。"""
+    room = '无力野人镇仓储中心二层板房'
+    ctx = Mock()
+    ctx.run_context.is_context_stop = False
+    ctx.run_context.is_context_running = True
+    op = BagelBuyKeycard(ctx, [(room, 3)])
+    monkeypatch.setattr('bagel.operation.buy_keycard.time.sleep', lambda _seconds: None)
+    actual = 1
+    visible = 1
+    history = [1]
+    sent = 0
+    purchased: list[int] = []
 
-    def pause(point: Point) -> bool:
-        assert point == PLUS_BUTTON_POS
-        op.handle_resume()
+    def screenshot() -> None:
+        nonlocal visible
+        history.append(actual)
+        visible = history[max(0, len(history) - 1 - lag)]
+
+    def click(point: Point) -> bool:
+        nonlocal actual, sent
+        if point == PLUS_BUTTON_POS:
+            actual += 1
+            history.append(actual)
+            if sent == 0:
+                op._on_pause()
+                actual += 1  # 暂停期间手动再加 1 张（真实已达 3）
+                op.handle_resume()
+            sent += 1
+        else:
+            assert point == CONFIRM_BUTTON_POS
+            purchased.append(actual)
         return True
 
-    op.ctx.controller.click.side_effect = pause
+    monkeypatch.setattr(op, 'screenshot', screenshot)
+    monkeypatch.setattr(op, '_dialog_open', lambda: True)
+    monkeypatch.setattr(
+        op, '_ocr_texts',
+        lambda rect: [(room if rect == DIALOG_ITEM_RECT else '兑换数量') + f'×{visible}'],
+    )
+    ctx.controller.click.side_effect = click
     assert op.confirm_exchange().result == OperationRoundResultEnum.WAIT
-    op.ctx.controller.click.side_effect = None
-    assert op.confirm_exchange().is_success
-    assert op.ctx.controller.click.call_args_list == [call(PLUS_BUTTON_POS)] * 3 + [call(CONFIRM_BUTTON_POS)]
-
-
-def test_repeated_pause_never_replenishes_plus_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    """每次加号都被暂停且被吞，整笔最多发出 target - initial = 2 次加号，绝不补点也不确认。"""
-    op = _exchange(monkeypatch, 3, [1, 1, 1, 1, 1])
-
-    def pause(point: Point) -> bool:
-        assert point == PLUS_BUTTON_POS
-        op._on_pause()
-        return True
-
-    op.ctx.controller.click.side_effect = pause
-    for _ in range(2):
-        assert op.confirm_exchange().result == OperationRoundResultEnum.WAIT
     result = op.confirm_exchange()
-    assert result.is_fail and '不足目标 3 张' in (result.status or '')
-    assert op.ctx.controller.click.call_args_list == [call(PLUS_BUTTON_POS)] * 2
-    assert op.submitted == []
+    assert result.is_fail and '暂停' in (result.status or '') and '核对弹窗' in (result.status or '')
+    assert sent == 1 and purchased == [] and op.submitted == []
 
 
-def test_pause_during_final_read_invalidates_frame(monkeypatch: pytest.MonkeyPatch) -> None:
-    op = _exchange(monkeypatch, 3, [1, 3, 3] + [('另一房间×3', '兑换数量×3')] * 3)
+def test_pause_before_plus_can_resume_and_complete(monkeypatch: pytest.MonkeyPatch) -> None:
+    """尚未发出任何加号前（初读期间）暂停，恢复后用新画面核对并按一轮差额完成兑换。"""
+    op = _exchange(monkeypatch, 5, [1, 3, 5])
+    read = op._ocr_texts
+
+    def pause_on_first_read(rect: object) -> list[str]:
+        if rect == DIALOG_COUNT_RECT and op.screenshot.call_count == 1:
+            op._on_pause()
+            op.handle_resume()
+        return read(rect)
+
+    monkeypatch.setattr(op, '_ocr_texts', pause_on_first_read)
+    assert op.confirm_exchange().result == OperationRoundResultEnum.WAIT
+    assert op.confirm_exchange().is_success
+    assert op.ctx.controller.click.call_args_list == [call(PLUS_BUTTON_POS)] * 2 + [call(CONFIRM_BUTTON_POS)]
+    assert op.submitted == [('目标房间', 5)]
+
+
+def test_pause_during_final_read_after_plus_stops_safely(monkeypatch: pytest.MonkeyPatch) -> None:
+    """已发加号后在终读阶段发生暂停，恢复后无法证实最新数量，直接保留现场停止且零确认。"""
+    op = _exchange(monkeypatch, 3, [1, 3])
     read = op._ocr_texts
 
     def pause(rect: object) -> list[str]:
-        if rect == DIALOG_COUNT_RECT and op.screenshot.call_count in (2, 3):
+        if rect == DIALOG_COUNT_RECT and op.screenshot.call_count == 2:
             op._on_pause()
         return read(rect)
 
     monkeypatch.setattr(op, '_ocr_texts', pause)
-    for _ in range(2):
-        assert op.confirm_exchange().result == OperationRoundResultEnum.WAIT
+    assert op.confirm_exchange().result == OperationRoundResultEnum.WAIT
     result = op.confirm_exchange()
-    assert result.is_fail and '不符' in (result.status or '')
+    assert result.is_fail and '暂停' in (result.status or '')
     assert op.ctx.controller.click.call_args_list == [call(PLUS_BUTTON_POS)] * 2
     assert op.submitted == []
 

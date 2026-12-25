@@ -265,32 +265,159 @@ def test_entry_accounts_only_for_exact_delta(monkeypatch: pytest.MonkeyPatch, ac
         assert app._buy_pending == {'c': (2, 3)}
 
 
-def test_entry_stops_after_stock_when_deadline_reached_without_craft(monkeypatch: pytest.MonkeyPatch) -> None:
-    """无待合成但买卡后已到截止时间：核对到账后停在备战，不再开新局。"""
+@pytest.mark.parametrize('cross', ['already', 'map', 'stock', 'zero_loadout', 'craft_reenter', 'never'])
+def test_deadline_crossed_during_enter_stages_stops_before_hollow(
+    monkeypatch: pytest.MonkeyPatch, cross: str,
+) -> None:
+    """用真实宿主节点与出边验证：选图、核账、零携带或合成后重进期间跨过截止，均停在前往空洞前。"""
+    from bagel.operation import enter as enter_mod
+    from bagel.operation.check_keycard import BagelCheckKeycard
+    from bagel.operation.enter import BagelEnter
+
     app = _app()
-    app._buy_pending = {'c': (0, 3)}
+    app.config.auto_craft_disk = cross == 'craft_reenter'
     app._stock_known = False
-    app._craft_pending = False
+    app._buy_pending = {'c': (0, 3)}
+    app._craft_pending = cross == 'craft_reenter'
+    app.disks_since_craft = 3 if cross == 'craft_reenter' else 0
     app.initial_clear_pending = False
+    app.ctx.run_context.is_context_pause = False
+    app.ctx.run_context.is_context_stop = False
+    app.ctx.run_context.is_context_running = True
+    app.ctx.controller.screenshot.return_value = (0.0, None)
     monkeypatch.setattr(app, 'screenshot', Mock())
     monkeypatch.setattr(app, 'round_by_find_area', Mock(return_value=Mock(is_success=False)))
-    monkeypatch.setattr(app, '_time_limit_reason', Mock(return_value='已到指定时刻'))
-    enter = Mock()
-    enter.return_value.auction_coin_claimed = False
-    enter.return_value.card_stock = KeycardStock({'a': 3, 'b': 3, 'c': 3}, (203, 280))
-    enter.return_value.execute.return_value = OperationResult(True, '已核对房卡库存')
-    monkeypatch.setattr(bagel_app, 'BagelEnter', enter)
+    monkeypatch.setattr(Operation, '_after_round_wait', lambda *_a, **_kw: None)
+    monkeypatch.setattr('bagel.operation.operation.release_inputs_safely', Mock())
+    monkeypatch.setattr(enter_mod, 'read_containers', lambda *_a, **_kw: {})
+    monkeypatch.setattr(enter_mod, 'complete_containers', lambda *_a, **_kw: True)
+    monkeypatch.setattr(enter_mod, 'zero_containers', lambda *_a, **_kw: True)
+    monkeypatch.setattr(enter_mod, 'carried_slot_state', lambda *_a, **_kw: False)
+
+    expired = [cross == 'already']
+    hollow_clicks: list[bool] = []
+    enter_inits = [0]
+
+    def deadline() -> str | None:
+        return '已到指定时刻' if expired[0] else None
+
+    monkeypatch.setattr(app, '_time_limit_reason', deadline)
+
+    def init_enter(op: BagelEnter) -> None:
+        enter_inits[0] += 1
+        if cross == 'map' or (cross == 'craft_reenter' and enter_inits[0] == 2):
+            expired[0] = True
+        op._current_node = op._node_map['核对零携带']
+        op.need_investment = False
+        op.is_bagel_result = lambda: False
+
+        def has(name: str, _screen: str = '贝果-局内') -> bool:
+            if cross == 'zero_loadout' and name == '预设组合' and op.stock_checked:
+                expired[0] = True
+            return name in ('预设组合', '按键-普通攻击')
+
+        op._has = has  # type: ignore[method-assign]
+
+        def click_hollow(*_args: object, **_kwargs: object):
+            hollow_clicks.append(expired[0])
+            return op.round_success()
+
+        op.round_by_find_and_click_area = click_hollow  # type: ignore[method-assign]
+
+    def check_stock(_op: BagelCheckKeycard) -> OperationResult:
+        if cross == 'stock':
+            expired[0] = True
+        return OperationResult(True, '库存充足', KeycardStock({'a': 3, 'b': 3, 'c': 3}, (203, 280)))
+
+    craft = Mock()
+    craft.return_value.last_screenshot = None
+    craft.return_value.execute.return_value = OperationResult(True, '已合成')
+    monkeypatch.setattr(BagelEnter, 'handle_init', init_enter)
+    monkeypatch.setattr(BagelCheckKeycard, 'execute', check_stock)
+    monkeypatch.setattr(bagel_app, 'BagelCraftDisk', craft)
 
     app._init_network()
     app._current_node = app._node_map['零携带入场']
     result = app.enter()
-    assert enter.call_args.kwargs['stop_after_stock'] is True
-    assert result.is_success and result.status == '已核对房卡到账' and app.attempts == 0
-    assert app._cards_bought == 3 and not app._buy_pending
-    app._current_node = app._get_next_node(result)
-    assert app._current_node.cn == '门禁卡用完结束'
-    end = app.finish_cards_out()
-    assert end.is_success and end.status == app.STATUS_TIME_LIMIT
+    if result.status == '已核对房卡到账':
+        app._current_node = app._get_next_node(result)
+        assert app._current_node.cn == '门禁卡用完结束'
+        result = app.finish_cards_out()
+        if result.status == app.STATUS_CONTINUE:
+            app._current_node = app._get_next_node(result)
+            assert app._current_node.cn == '零携带入场'
+            result = app.enter()
+
+    assert app._cards_bought == app._stats.cards_bought == 3
+    assert not app._buy_pending
+    if cross == 'never':
+        assert result.is_success and enter_inits[0] == 1
+        assert hollow_clicks == [False] and app.attempts == 1
+        assert app._get_next_node(result).cn == '识别出生点'
+        craft.assert_not_called()
+    else:
+        assert result.is_success and result.status == app.STATUS_TIME_LIMIT and result.data == '已到指定时刻'
+        assert app._get_next_node(result).cn == '结束时间到'
+        assert hollow_clicks == [] and app.attempts == 0
+        assert craft.return_value.execute.call_count == (1 if cross == 'craft_reenter' else 0)
+
+
+@pytest.mark.parametrize('craft', [False, True])
+@pytest.mark.parametrize('mode', ['error', 'mismatch', 'unknown'])
+def test_cross_map_both_pending_preserves_failure_reason_and_dedups_warning(
+    monkeypatch: pytest.MonkeyPatch, craft: bool, mode: str,
+) -> None:
+    """两图都有待核订单且处于失败重开：首图记账 3、次图异常时同时保留原失败原因与单次待核提示，不合成不入场。"""
+    from bagel.operation.check_keycard import BagelCheckKeycard
+    from bagel.operation.enter import BagelEnter
+
+    app = _app()
+    app.config.mode = 'rally'
+    app.config.is_rally = True
+    app.config.is_keycard = False
+    app.config.uses_keycard = True
+    app._room_names = {'r1': '雅努斯房间', 'r2': '城郊房间'}
+    app._room_maps = {'r1': '雅努斯幻境', 'r2': '城郊幻境'}
+    app._spawn_rooms = {'s1': ['r1'], 's2': ['r2']}
+    app._buy_pending = {'r1': (1, 3), 'r2': (2, 2)}
+    app._stock_known = False
+    app._craft_pending = craft
+    app.disks_since_craft = 3 if craft else 0
+    app.failure_retry_pending = True
+    app.failure_reason = '局内导航超时'
+    app.initial_clear_pending = False
+    monkeypatch.setattr(app, 'screenshot', Mock())
+    monkeypatch.setattr(app, 'round_by_find_area', Mock(return_value=Mock(is_success=False)))
+    monkeypatch.setattr('bagel.operation.check_keycard.save_screenshot', Mock(return_value='mock'))
+
+    def fake_check(checker: BagelCheckKeycard) -> OperationResult:
+        room_id = checker.rooms[0][0]
+        if room_id == 'r2' and mode == 'error':
+            return OperationResult(False, '图二读取失败')
+        actual = 4 if room_id == 'r1' else (None if mode == 'unknown' else 3)
+        checker.counts = {room_id: actual}
+        outcome = checker._stock_outcome()
+        return OperationResult(outcome.is_success, outcome.status, outcome.data)
+
+    def run_check(enter_op: BagelEnter) -> OperationResult:
+        enter_op.screenshot = Mock()  # type: ignore[method-assign]
+        rr = enter_op.check_stock()
+        return OperationResult(rr.is_success, rr.status, rr.data)
+
+    monkeypatch.setattr(BagelCheckKeycard, 'execute', fake_check)
+    monkeypatch.setattr(BagelEnter, 'execute', run_check)
+    res = app.enter()
+    assert res.is_fail and app.attempts == 0
+    assert app._cards_bought == app._stats.cards_bought == 3
+    assert app._buy_pending == {'r2': (2, 2)}
+    assert app._maybe_craft_disk() is None
+    assert '局内导航超时' in res.status
+    if mode == 'error':
+        assert '图二读取失败' in res.status
+    assert res.status.count('城郊房间') == 1
+    assert '雅努斯房间' not in res.status
+    assert res.status.count('到账张数未能核实') == 1
+    assert res.status.count('核对门禁卡和齿轮硬币') == 1
 
 
 def test_cross_map_pending_dedups_warning_and_preserves_failure_reason(monkeypatch: pytest.MonkeyPatch) -> None:
