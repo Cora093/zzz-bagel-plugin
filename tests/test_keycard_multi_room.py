@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
+from one_dragon.base.operation.operation import Operation
 from one_dragon.base.operation.operation_base import OperationResult
 
 from bagel import app as bagel_app
 from bagel import usage
+from bagel.operation.buy_keycard import (
+    CONFIRM_BUTTON_POS,
+    DIALOG_ITEM_RECT,
+    GAIN_TITLE_RECT,
+    BagelBuyKeycard,
+)
 from bagel.operation.check_keycard import KeycardStock
 from bagel.route.route_store import BagelRouteCatalog, BagelRouteConfigError
 
@@ -239,15 +246,119 @@ def test_entry_accounts_only_for_exact_delta(monkeypatch: pytest.MonkeyPatch, ac
     result = app.enter()
     assert enter.call_args.kwargs['card_buy_pending'] == {'c': 5}
     assert enter.call_args.kwargs['check_card_stock']
+    assert enter.call_args.kwargs['stop_after_stock']
     assert app._card_stocks == stock.counts
     if actual == 5:
-        assert result.is_success and app.attempts == 1 and not app._buy_pending
+        assert result.is_success and app.attempts == 0 and not app._buy_pending
+        assert app.failure_retry_pending
+        app._current_node = app._node_map['零携带入场']
+        assert app._get_next_node(result).cn == '门禁卡用完结束'
+        assert app.finish_cards_out().status == app.STATUS_CONTINUE
+        enter.return_value.card_stock = None
+        assert app.enter().is_success and app.attempts == 1
+        assert not app.failure_retry_pending and not enter.call_args.kwargs['stop_after_stock']
         app._apply_stock(stock)
         assert app._cards_bought == app._stats.cards_bought == 3
     else:
         assert result.is_fail and '房间丙' in result.status and app.attempts == 0
         assert app._cards_bought == app._stats.cards_bought == 0
         assert app._buy_pending == {'c': (2, 3)}
+
+
+@pytest.mark.parametrize(('failure', 'expected', 'submitted'), [
+    ('取消', '人工结束', 1),
+    ('超时', '执行超时', 1),
+    ('点击异常', '异常', 1),
+    ('换卡中断', '人工结束', 1),
+    ('第二笔异常', '异常', 2),
+])
+def test_host_interruption_keeps_submitted_orders(
+    monkeypatch: pytest.MonkeyPatch, failure: str, expected: str, submitted: int,
+) -> None:
+    """从兑换节点运行宿主循环，覆盖节点抛错及宿主直接结束。仅模拟画面和输入。"""
+    app = _app()
+    app._card_stocks = {'a': 0, 'b': 0, 'c': 3}
+    app._warehouse_capacity = (278, 280)
+    ctx = app.ctx
+    ctx.run_context.is_context_running = True
+    ctx.run_context.is_context_pause = False
+    ctx.run_context.is_context_stop = False
+    ctx.controller.screenshot.return_value = (0.0, None)
+    op = BagelBuyKeycard(ctx, [('房间甲', 1), ('房间乙', 1)])
+    op.need_check_game_win = False
+    monkeypatch.setattr(bagel_app, 'BagelBuyKeycard', Mock(return_value=op))
+    monkeypatch.setattr('bagel.operation.operation.release_inputs_safely', Mock())
+    monkeypatch.setattr('bagel.operation.buy_keycard.time.sleep', Mock())
+
+    def start_exchange() -> None:
+        op._current_node = op._node_map['兑换确认弹窗']
+
+    def ocr(rect: object) -> list[str]:
+        if rect == GAIN_TITLE_RECT:
+            return [] if op._gain_seen else ['获得']
+        if rect == DIALOG_ITEM_RECT:
+            return [f'{op.room_name}×1']
+        return ['兑换数量×1']
+
+    def click(point: object) -> bool:
+        if point != CONFIRM_BUTTON_POS:
+            return True
+        if failure == '取消':
+            ctx.run_context.is_context_stop = True
+        elif failure == '超时':
+            op.timeout_seconds = 0
+        elif failure == '点击异常' or (failure == '第二笔异常' and op.room_name == '房间乙'):
+            raise RuntimeError('点击回执丢失')
+        return True
+
+    def scroll(**_kwargs: object) -> None:
+        if failure == '换卡中断':
+            ctx.run_context.is_context_stop = True
+
+    monkeypatch.setattr(op, 'handle_init', start_exchange)
+    monkeypatch.setattr(op, '_ocr_texts', ocr)
+    monkeypatch.setattr(op, '_dialog_open', lambda: op._current_node.cn == '兑换确认弹窗')
+    monkeypatch.setattr(op, '_in_shop', lambda: True)
+    monkeypatch.setattr(op, '_match_card_rect', lambda: DIALOG_ITEM_RECT)
+    ctx.controller.drag_to.side_effect = scroll
+    ctx.controller.click.side_effect = click
+    result = app.auto_buy_cards()
+    assert result.is_fail and expected in result.status
+    assert '房间甲' in result.status and ('房间乙' in result.status) == (submitted == 2)
+    assert '核对门禁卡和齿轮硬币' in result.status
+    assert ctx.controller.click.call_args_list.count(call(CONFIRM_BUTTON_POS)) == submitted
+    assert len(app._buy_pending) == submitted and app._cards_bought == 0
+    assert app._purchase_orders() == []
+
+
+def test_host_stops_between_purchase_and_stock_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """商店成功返回后宿主直接停机，应用收尾仍须列出待核订单。"""
+    app = _app()
+    app._card_stocks = {'a': 3, 'b': 3, 'c': 0}
+    app._warehouse_capacity = (277, 280)
+    app.ctx.run_context.is_context_stop = False
+    app.ctx.run_context.is_context_pause = False
+    app.ctx.controller.screenshot.return_value = (0.0, None)
+
+    def start_purchase() -> None:
+        app._current_node = app._node_map['自动购买房卡']
+
+    def submit() -> OperationResult:
+        app.ctx.run_context.is_context_stop = True
+        return OperationResult(True, '已提交兑换')
+
+    buy = Mock()
+    buy.return_value.submitted = [('房间丙', 3)]
+    buy.return_value.execute.side_effect = submit
+    monkeypatch.setattr(bagel_app, 'BagelBuyKeycard', buy)
+    monkeypatch.setattr(app, 'handle_init', start_purchase)
+    monkeypatch.setattr(app, '_finish_stats', Mock())
+    monkeypatch.setattr(bagel_app.ZApplication, 'after_operation_done', Mock())
+    result = Operation.execute(app)
+    assert not result.success and result.status.startswith('人工结束')
+    assert '房间丙' in result.status and '核对门禁卡和齿轮硬币' in result.status
+    assert app._task_conclusion(result).count('核对门禁卡和齿轮硬币') == 1
+    buy.return_value.execute.assert_called_once()
 
 
 def test_run_mode_skips_shop_and_inventory(monkeypatch: pytest.MonkeyPatch) -> None:

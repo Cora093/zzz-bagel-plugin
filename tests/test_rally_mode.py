@@ -362,6 +362,7 @@ def test_enter_check_stock_uses_real_map_tab_for_rally() -> None:
     enter.card_unavailable = frozenset()
     enter.card_need_groups = ()
     enter.card_buy_pending = {}
+    enter.stop_after_stock = False
     enter.card_stock = None
     enter.stock_checked = False
     enter.screenshot = Mock()

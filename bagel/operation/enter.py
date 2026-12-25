@@ -78,6 +78,7 @@ class BagelEnter(BagelOperation):
         card_unavailable: Collection[str] = (), card_need_groups: Sequence[Collection[str]] = (),
         card_buy_pending: Mapping[str, int] | None = None,
         claim_daily_auction_coin: bool = False,
+        stop_after_stock: bool = False,
     ) -> None:
         """正式应用首次入场允许清空并重建快捷手册入口；独立工具默认复用现有贝果页。
 
@@ -90,7 +91,8 @@ class BagelEnter(BagelOperation):
             card_reserve: 保留张数；持有张数不多于它就按没有可用的卡处理。全部房间都没有可用的卡时不入场。
             card_unavailable: 照常读张数、但不算作可用的房间。
             card_need_groups: 各出生点能去的房间；某组都没有可用的卡时不入场，由调用方先买卡。
-            card_buy_pending: 已自动买卡、尚未核验到账的房间 -> 买前张数；入场前必须读清并确认增加。
+            card_buy_pending: 待核验的房间 -> 预期总库存（购前张数加计划增量）。
+            stop_after_stock: 核对库存后停在备战，由应用决定是否合成和入场。
             claim_daily_auction_coin: 首次来到贝果计划-主页面时是否先进入拍卖大亨领取每日竞拍硬币。
         """
         timeout = 660 if allow_clear_loadout else 240
@@ -112,6 +114,7 @@ class BagelEnter(BagelOperation):
         self.card_need_groups: tuple[frozenset[str], ...] = tuple(frozenset(group) for group in card_need_groups)
         self.card_buy_pending: dict[str, int] = dict(card_buy_pending) if card_buy_pending else {}
         self.check_card_stock: bool = check_card_stock
+        self.stop_after_stock = stop_after_stock
         self.card_stock: KeycardStock | None = None
         """本次入场核对到的各房间门禁卡张数；没核对或一个房间都没读到为 None。"""
         self.stock_checked: bool = False
@@ -490,7 +493,7 @@ class BagelEnter(BagelOperation):
 
     @node_from(from_name='打开备战')
     @node_from(from_name='清空启动战备')
-    @node_from(from_name='核对房卡库存')
+    @node_from(from_name='核对房卡库存', ignore_status=False)
     @operation_node(name='核对零携带', timeout_seconds=15)
     def verify_zero_loadout(self) -> OperationRoundResult:
         """未知先重读；首次非零转入清空，其余入场继续拒绝残留。"""
@@ -531,6 +534,8 @@ class BagelEnter(BagelOperation):
         以停止状态结束，``data`` 为读数，由调用方买卡或结束任务。
         """
         self.stock_checked = True
+        # 有状态的成功结果结束本操作，默认无状态的成功结果继续核对零携带。
+        status = '已核对房卡库存' if self.stop_after_stock else None
         groups = self.card_rooms_by_map or ((self.map_name, self.card_rooms),)
         if len(groups) == 1:
             stock_map, stock_rooms = groups[0]
@@ -544,13 +549,13 @@ class BagelEnter(BagelOperation):
                 self.card_stock = result.data
             if not result.success:
                 return self.round_fail(result.status, data=result.data)
-            return self.round_success(wait=0.5)
+            return self.round_success(status, wait=0.5)
 
         merged_counts: dict[str, int | None] = {}
         capacity: tuple[int, int] | None = None
         for stock_map, stock_rooms in groups:
             room_ids = {room_id for room_id, _name in stock_rooms}
-            pending = {room_id: before for room_id, before in self.card_buy_pending.items() if room_id in room_ids}
+            pending = {room_id: expected for room_id, expected in self.card_buy_pending.items() if room_id in room_ids}
             result = BagelCheckKeycard(
                 self.ctx, stock_map, stock_rooms, from_prepare=True,
                 reserve=self.card_reserve, unavailable=self.card_unavailable, need_groups=(),
@@ -576,7 +581,7 @@ class BagelEnter(BagelOperation):
             return self.round_fail(BagelCheckKeycard.STATUS_NONE_AVAILABLE, data=self.card_stock)
         if any(not any(_usable(room_id) for room_id in group) for group in self.card_need_groups):
             return self.round_fail(BagelCheckKeycard.STATUS_NEED_BUY, data=self.card_stock)
-        return self.round_success(wait=0.5)
+        return self.round_success(status, wait=0.5)
 
     @node_from(from_name='核对零携带', status='需要清空启动战备')
     @operation_node(name='清空启动战备', screenshot_before_round=False)

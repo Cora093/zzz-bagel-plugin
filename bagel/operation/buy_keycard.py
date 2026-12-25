@@ -331,7 +331,7 @@ class BagelBuyKeycard(BagelOperation):
                 return self.round_fail(f'无法确认「{self.room_name}」与兑换数量，请核对弹窗')
             if current > self.count:
                 return self.round_fail(f'「{self.room_name}」兑换数量 {current} 张超过目标 {self.count} 张，请核对弹窗')
-            if current == self.count and not initial:
+            if current == self.count and (not initial or self._corrected):
                 break
 
             needed = self.count - current
@@ -371,7 +371,7 @@ class BagelBuyKeycard(BagelOperation):
         return None
 
     def _read_exchange_count(self, *, settling: bool) -> int | None:
-        """每帧独立核对商品与两处数量。加量后或恢复时，低于目标须连续两帧一致才可补点。"""
+        """补点前后均须连续两帧一致。每次调用独立取证，暂停前的帧不能参与恢复后的判断。"""
         previous = None
         for attempt in range(3):
             if attempt:
@@ -394,7 +394,10 @@ class BagelBuyKeycard(BagelOperation):
                 previous = None
                 continue
             current = int(match[2])
-            if not settling or current >= self.count or current == previous:
+            # 补点后的第一个目标值可能仍是首轮加号的动画，须等下一帧。
+            if current > self.count or current == previous:
+                return current
+            if not self._corrected and (not settling or current == self.count):
                 return current
             previous = current
         return None

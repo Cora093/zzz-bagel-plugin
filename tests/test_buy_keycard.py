@@ -79,7 +79,7 @@ def test_exchange_reads_initial_and_final(monkeypatch: pytest.MonkeyPatch, targe
 
 
 @pytest.mark.parametrize(('frames', 'plus', 'confirmed'), [
-    ([1, 2, 2, 3], 3, True),  # 吞一次加号，按实数补一次
+    ([1, 2, 2, 3, 3], 3, True),  # 吞一次加号，按实数补一次
     ([1, 2, 2, 2, 2], 3, False),  # 补点仍被吞
     ([1, 1, 2, 3], 2, True),  # 加号动画还在刷新
     ([1, ('目标房间×2', '兑换数量×3'), ('', ''), 3], 2, True),
@@ -103,6 +103,47 @@ def test_exchange_rechecks_before_clicking(
     assert op.screenshot.call_count == len(frames)
     assert op.ctx.controller.click.call_args_list == [call(PLUS_BUTTON_POS)] * plus + [call(CONFIRM_BUTTON_POS)] * confirmed
     assert len(op.submitted) == int(confirmed)
+
+
+@pytest.mark.parametrize('swallowed', [False, True])
+@pytest.mark.parametrize('pauses', [0, 2])
+def test_delayed_quantity_after_correction(monkeypatch: pytest.MonkeyPatch, swallowed: bool, pauses: int) -> None:
+    """界面滞后于真实数量。补点后的首个 3 可能属于首轮，恢复后也须重新确认稳定。"""
+    [(room, target)] = plan_keycard_orders([('目标房间', 3)], 3, (277, 280))
+    frames = [1, 2, 2, *([3] * pauses), 3, 3 if swallowed else 4]
+    op = _exchange(monkeypatch, target, frames)
+    actual = 1
+    received = 0
+    plus = 0
+    read = op._ocr_texts
+
+    def click(point: Point) -> bool:
+        nonlocal actual, received, plus
+        if point == PLUS_BUTTON_POS:
+            plus += 1
+            if not (swallowed and plus == 2):
+                actual += 1
+        else:
+            assert point == CONFIRM_BUTTON_POS
+            received += actual
+        return True
+
+    def delayed(rect: object) -> list[str]:
+        if rect == DIALOG_COUNT_RECT and 4 <= op.screenshot.call_count < 4 + pauses:
+            op._on_pause()
+        return read(rect)
+
+    monkeypatch.setattr(op, '_ocr_texts', delayed)
+    op.ctx.controller.click.side_effect = click
+    for _ in range(pauses):
+        assert op.confirm_exchange().result == OperationRoundResultEnum.WAIT
+    result = op.confirm_exchange()
+    assert plus == 3 and actual == (3 if swallowed else 4)
+    assert received == (3 if swallowed else 0)
+    assert op.ctx.controller.click.call_args_list.count(call(CONFIRM_BUTTON_POS)) == int(swallowed)
+    assert op.submitted == ([(room, target)] if swallowed else [])
+    assert result.is_success if swallowed else result.is_fail
+    assert op.screenshot.call_count == len(frames)
 
 
 @pytest.mark.parametrize('stop', [False, True])
@@ -221,7 +262,7 @@ def test_card_title_only_matches_own_card() -> None:
 
 def test_multiple_orders_buy_in_one_visit(monkeypatch: pytest.MonkeyPatch) -> None:
     """两笔各吞一次点击，各自补点后只提交一次，换房间前滑回商品列表顶部。"""
-    op = _exchange(monkeypatch, 3, [1, 2, 2, 3, 1, 1, 1, 2])
+    op = _exchange(monkeypatch, 3, [1, 2, 2, 3, 3, 1, 1, 1, 2, 2])
     op.orders = (('房间甲', 3), ('房间乙', 2))
     op._scroll_count = 2
     for index in range(2):

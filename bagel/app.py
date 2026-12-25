@@ -224,6 +224,9 @@ class BagelApp(ZApplication):
 
     def after_operation_done(self, result: OperationResult) -> None:
         """正式任务停止也保存现场，程序错误或收尾失败不能只留下旧的局内截图。"""
+        # 宿主可在任意两轮之间直接结束，绕过节点中的失败分支。
+        if self._buy_pending:
+            result.status = self._pending_message(result.status)
         try:
             if not result.success and self.last_screenshot is not None:
                 self.screenshot()
@@ -246,6 +249,8 @@ class BagelApp(ZApplication):
     def _task_conclusion(self, result: OperationResult) -> str:
         """结论放在总结首行，停止详情留在原始错误日志和运行记录里。"""
         if not result.success:
+            if self._buy_pending:
+                return f'已停止：{self._pending_message(result.status)}'
             reason = (result.status or '执行异常').split('；')[0]
             return f'已停止：{reason}'
         reason = self._time_limit_stop_note or result.status or '正常结束'
@@ -804,9 +809,14 @@ class BagelApp(ZApplication):
             self._swipe_disabled.discard(room_id)
             log.info('贝果开房卡：「%s」门禁卡已到账 %s 张', self._room_names[room_id], planned)
 
-    def _pending_message(self) -> str:
+    def _pending_message(self, reason: str | None = None) -> str:
         names = '、'.join(self._room_names[room_id] for room_id in self._buy_pending)
-        return f'自动买卡后「{names}」的到账张数未能核实，停止任务，请到仓库核对门禁卡和齿轮硬币'
+        message = f'自动买卡后「{names}」的到账张数未能核实，停止任务，请到仓库核对门禁卡和齿轮硬币'
+        if not reason:
+            return message
+        if reason.endswith(message):
+            return reason
+        return f'{reason}；{message}'
 
     def _card_decision(self) -> tuple[bool, str]:
         """开房卡／拉力模式结算后或入场前决定去向：``(是否正常, 状态)``，不正常时状态就是停止原因。
@@ -884,7 +894,8 @@ class BagelApp(ZApplication):
         ):
             return self.round_success(self.STATUS_CARDS_OUT)
         self._spawn_hud_misses = 0
-        retrying_failure = self.failure_retry_pending
+        checking_purchase = keycard and bool(self._buy_pending)
+        retrying_failure = self.failure_retry_pending and not checking_purchase
         if retrying_failure:
             self.failure_retry_pending = False
             log.warning('贝果失败重开：%s；%s', self.failure_reason, self._failure_progress())
@@ -906,7 +917,8 @@ class BagelApp(ZApplication):
             ),
             difficulty=self.config.run_difficulty,
             map_name=map_name,
-            check_card_stock=keycard and not self._stock_known,
+            check_card_stock=checking_purchase or (keycard and not self._stock_known),
+            stop_after_stock=checking_purchase,
             card_rooms=tuple(self._room_names.items()) if keycard else (),
             card_rooms_by_map=self._card_rooms_by_map() if keycard else (),
             card_reserve=self.config.keycard_reserve if keycard else 0,
@@ -923,7 +935,9 @@ class BagelApp(ZApplication):
         if keycard and operation.card_stock is not None:
             self._apply_stock(operation.card_stock)
         if keycard and self._buy_pending:
-            return self.round_fail(self._pending_message())
+            return self.round_fail(self._pending_message(result.status), data=result.data)
+        if checking_purchase and result.success:
+            return self.round_success('已核对房卡到账')
         if result.success:
             self.attempts += 1
             self._stats.start_round(self.attempts, started)
@@ -971,6 +985,7 @@ class BagelApp(ZApplication):
         self._apply_stock(KeycardStock(merged_counts, capacity))
 
     @node_from(from_name='零携带入场', status=STATUS_CARDS_OUT, ignore_status=False)
+    @node_from(from_name='零携带入场', status='已核对房卡到账')
     @node_from(from_name='没有门禁卡退出', status=STATUS_CARDS_OUT, ignore_status=False)
     @operation_node(name='门禁卡用完结束', screenshot_before_round=False)
     def finish_cards_out(self) -> OperationRoundResult:
@@ -983,6 +998,13 @@ class BagelApp(ZApplication):
             if reason is not None:
                 log.info('贝果结束条件满足：%s，不再入场。', reason)
                 return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
+            if self._craft_pending and not self.ctx.run_context.is_context_stop:
+                craft_failure = self._run_pending_craft(failed_round=self.failure_retry_pending)
+                if craft_failure is not None:
+                    return craft_failure
+                reason = self._time_limit_reason()
+                if reason is not None:
+                    return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
             return self.round_success('继续入场')
         if decision != self.STATUS_BUY_CARDS:
             return self.round_success(self.STATUS_CARDS_OUT)
@@ -1017,13 +1039,10 @@ class BagelApp(ZApplication):
         self.screenshot()
         if not result.success:
             log.error('贝果自动购买门禁卡失败：%s (%s)', result.status, result.data)
-            return self.round_fail(f'自动购买门禁卡失败：{result.status}')
+            reason = f'自动购买门禁卡失败：{result.status}'
+            return self.round_fail(self._pending_message(reason) if self._buy_pending else reason, data=result.data)
         if op.submitted != requested:
             return self.round_fail('门禁卡兑换结果不明，请核对门禁卡和齿轮硬币')
-        if self._time_limit_reason() is None and not self.ctx.run_context.is_context_stop:
-            craft_failure = self._run_pending_craft(failed_round=self.failure_retry_pending)
-            if craft_failure is not None:
-                return craft_failure
         return self.round_success('待核对房卡到账')
 
     @node_from(from_name='零携带入场')
@@ -1394,6 +1413,8 @@ class BagelApp(ZApplication):
 
     def _maybe_craft_disk(self) -> OperationResult | None:
         """累计入仓数据存盘满 3 张后，从入口前往解算中心一键合成高速迷宫存盘并返回主页面。"""
+        if self._buy_pending:
+            return None
         if not self._craft_pending and self.disks_since_craft < CRAFT_DISK_TRIGGER_COUNT:
             return None
         if not self._auto_craft_disk():
