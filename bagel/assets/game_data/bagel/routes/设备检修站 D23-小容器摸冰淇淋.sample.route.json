@@ -1,0 +1,252 @@
+{
+ "version": 2,
+ "route_id": "设备检修站 D23-小容器摸冰淇淋",
+ "name": "设备检修站 D23-小容器摸冰淇淋",
+ "spawn_id": "blackwater_maintenance_d23",
+ "started_at": "2026-12-22T01:11:38+08:00",
+ "ended_at": "2026-12-22T02:30:56+08:00",
+ "points": [
+  {
+   "x": 373,
+   "y": 211,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 377,
+   "y": 249,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 377,
+   "y": 257,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "medical_station"
+  },
+  {
+   "x": 365,
+   "y": 234,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 324,
+   "y": 234,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 313,
+   "y": 235,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "box"
+  },
+  {
+   "x": 307,
+   "y": 235,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "box"
+  },
+  {
+   "x": 308,
+   "y": 195,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 242,
+   "y": 197,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 246,
+   "y": 316,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 262,
+   "y": 369,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 260,
+   "y": 380,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "weapon_box"
+  },
+  {
+   "x": 337,
+   "y": 380,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "beacon"
+  },
+  {
+   "x": 328,
+   "y": 375,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "crate"
+  },
+  {
+   "x": 335,
+   "y": 397,
+   "layer": "黑水基地/Layer01_1",
+   "kind": "elevator",
+   "elevator_option": "",
+   "elevator_exit": "forward"
+  },
+  {
+   "x": 334,
+   "y": 244,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 333,
+   "y": 292,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 166,
+   "y": 292,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 171,
+   "y": 285,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "box"
+  },
+  {
+   "x": 170,
+   "y": 278,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "box"
+  },
+  {
+   "x": 166,
+   "y": 279,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 167,
+   "y": 261,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 189,
+   "y": 260,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 230,
+   "y": 277,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 195,
+   "y": 281,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 195,
+   "y": 291,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 227,
+   "y": 288,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "box"
+  },
+  {
+   "x": 227,
+   "y": 286,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "box"
+  },
+  {
+   "x": 195,
+   "y": 286,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 192,
+   "y": 280,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 227,
+   "y": 280,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 211,
+   "y": 253,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "electronic_safe"
+  },
+  {
+   "x": 228,
+   "y": 253,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 229,
+   "y": 239,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "box"
+  },
+  {
+   "x": 222,
+   "y": 242,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 194,
+   "y": 242,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "beacon"
+  },
+  {
+   "x": 193,
+   "y": 237,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "box"
+  },
+  {
+   "x": 194,
+   "y": 233,
+   "layer": "黑水基地/Layer01_3",
+   "kind": "box"
+  },
+  {
+   "x": 221,
+   "y": 232,
+   "layer": "黑水基地/Layer01_4",
+   "kind": "box"
+  },
+  {
+   "x": 225,
+   "y": 226,
+   "layer": "黑水基地/Layer01_4",
+   "kind": "data_chassis"
+  }
+ ]
+}
