@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import re
 import time
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -166,10 +167,8 @@ class BagelApp(ZApplication):
         """本次核对是否覆盖所有已选房间。缺少任一地图的读数时，下次入场前在备战重新核对。"""
         self._swipe_disabled: set[str] = set()
         """开房卡模式：本次运行刷卡处显示没卡的房间；买到卡之前不再去，读到有卡也不恢复。"""
-        self._buy_pending: dict[str, int] = {}
-        """开房卡模式：已自动买卡、还没读到新库存的房间 -> 买之前的张数；读到之前不再买。"""
-        self._buy_unconfirmed: list[str] = []
-        """开房卡模式：买卡后读到张数没有增加的房间；有值时停止任务。"""
+        self._buy_pending: dict[str, tuple[int, int]] = {}
+        """已提交、待核实到账的房间 -> (购前张数, 计划增量)。"""
         self._cards_bought: int = 0
         """开房卡模式：本次任务自动买到的总张数，不超过「本次最多买」。"""
         self._buy_limit_logged: bool = False
@@ -226,6 +225,9 @@ class BagelApp(ZApplication):
 
     def after_operation_done(self, result: OperationResult) -> None:
         """正式任务停止也保存现场，程序错误或收尾失败不能只留下旧的局内截图。"""
+        # 宿主可在任意两轮之间直接结束，绕过节点中的失败分支。
+        if self._buy_pending:
+            result.status = self._pending_message(result.status)
         try:
             if not result.success and self.last_screenshot is not None:
                 self.screenshot()
@@ -248,6 +250,8 @@ class BagelApp(ZApplication):
     def _task_conclusion(self, result: OperationResult) -> str:
         """结论放在总结首行，停止详情留在原始错误日志和运行记录里。"""
         if not result.success:
+            if self._buy_pending:
+                return f'已停止：{self._pending_message(result.status)}'
             reason = (result.status or '执行异常').split('；')[0]
             return f'已停止：{reason}'
         reason = self._time_limit_stop_note or result.status or '正常结束'
@@ -443,7 +447,6 @@ class BagelApp(ZApplication):
         self._stock_known = False
         self._swipe_disabled = set()
         self._buy_pending = {}
-        self._buy_unconfirmed = []
         self._cards_bought = 0
         self._buy_limit_logged = False
         self._round_card_swiped = False
@@ -756,7 +759,8 @@ class BagelApp(ZApplication):
 
     def _need_buy_groups(self) -> list[list[str]]:
         """入场前核对库存时用的出生点房间分组：还能自动买卡时传入，某组都没卡就先买再入场。"""
-        if not self.config.auto_buy_keycard or self._cards_bought >= self.config.buy_keycard_limit:
+        pending = sum(count for _, count in self._buy_pending.values())
+        if not self.config.auto_buy_keycard or self._cards_bought + pending >= self.config.buy_keycard_limit:
             return []
         return list(self._spawn_rooms.values())
 
@@ -771,7 +775,7 @@ class BagelApp(ZApplication):
 
         没开自动买卡、没有无房可去的出生点、额度用完或仓库没空位时为空。
         """
-        if not self._uses_keycard() or not self._stock_known or not self.config.auto_buy_keycard:
+        if not self._uses_keycard() or not self._stock_known or self._buy_pending or not self.config.auto_buy_keycard:
             return []
         rooms = self._rooms_to_buy()
         if not rooms:
@@ -791,31 +795,47 @@ class BagelApp(ZApplication):
         return self._uses_keycard() and self._stock_known and bool(self._room_names) and not self._available_rooms()
 
     def _apply_stock(self, stock: KeycardStock) -> None:
-        """记下一次卡包读数，并核对自动买过卡的房间张数是否增加；刷卡处显示没卡的房间仍停用。"""
+        """只有卡包实增与订单相符才记账并恢复轮换。未核实的订单保留，阻止继续购买。"""
         # 卡包页读完会返回该页全部房间，个别张数看不清时值为 None。缺键表示整页未读完，不能沿用旧张数。
         self._stock_known = self._room_names.keys() <= stock.counts.keys()
         self._card_stocks = {room_id: stock.counts.get(room_id) for room_id in self._room_names}
         self._warehouse_capacity = stock.capacity
-        for room_id, count in stock.counts.items():
-            if count is None or room_id not in self._buy_pending:
+        for room_id, (before, planned) in list(self._buy_pending.items()):
+            count = stock.counts.get(room_id)
+            if count is None or count - before != planned:
                 continue
-            before = self._buy_pending.pop(room_id)
-            if count <= before:
-                self._buy_unconfirmed.append(room_id)
-                log.error('贝果开房卡：自动买卡后「%s」读到 %s 张，买之前 %s 张，张数没有增加',
-                          self._room_names.get(room_id, room_id), count, before)
+            del self._buy_pending[room_id]
+            self._cards_bought += planned
+            self._stats.record_cards_bought(planned)
+            self._swipe_disabled.discard(room_id)
+            log.info('贝果开房卡：「%s」门禁卡已到账 %s 张', self._room_names[room_id], planned)
+
+    def _pending_message(self, reason: str | None = None) -> str:
+        names = '、'.join(self._room_names[room_id] for room_id in self._buy_pending)
+        message = f'自动买卡后「{names}」的到账张数未能核实，停止任务，请到仓库核对门禁卡和齿轮硬币'
+        if not reason:
+            return message
+        if reason.endswith(message):
+            return reason
+        cleaned = re.sub(
+            r'(?:；)?自动买卡后「[^」]+」的到账张数未能核实，停止任务，请到仓库核对门禁卡和齿轮硬币$',
+            '',
+            reason,
+        )
+        cleaned = cleaned.split('，请核对门禁卡和齿轮硬币')[0].split('，请到仓库核对门禁卡和齿轮硬币')[0]
+        cleaned = cleaned.rstrip('；')
+        return f'{cleaned}；{message}' if cleaned else message
 
     def _card_decision(self) -> tuple[bool, str]:
         """开房卡／拉力模式结算后或入场前决定去向：``(是否正常, 状态)``，不正常时状态就是停止原因。
 
         正常状态：有出生点无房可去且能买就 ``STATUS_BUY_CARDS``；已选房间都没有可用的卡且没有其余跑刀路线就
-        ``STATUS_CARDS_OUT``；否则 ``STATUS_CONTINUE``。买卡后张数没增加，或都没卡而仓库放不下买的卡时停止。
+        ``STATUS_CARDS_OUT``；否则 ``STATUS_CONTINUE``。买卡到账未核实，或都没卡而仓库放不下买的卡时停止。
         """
         if not self._uses_keycard() or not self._room_names:
             return True, self.STATUS_CONTINUE
-        if self._buy_unconfirmed:
-            names = '、'.join(self._room_names.get(room_id, room_id) for room_id in self._buy_unconfirmed)
-            return False, f'自动买卡后「{names}」的门禁卡张数没有增加，停止任务；请到仓库核对门禁卡和齿轮硬币'
+        if self._buy_pending:
+            return False, self._pending_message()
         if not self._stock_known:
             return True, self.STATUS_CONTINUE
         orders = self._purchase_orders()
@@ -858,7 +878,7 @@ class BagelApp(ZApplication):
     @node_from(from_name='判断成功局数', status='继续入场')
     @node_from(from_name='没有门禁卡退出', status='继续入场')
     @node_from(from_name='门禁卡用完结束', status='继续入场')
-    @node_from(from_name='自动购买房卡', status='购买房卡成功', ignore_status=False)
+    @node_from(from_name='自动购买房卡', status='待核对房卡到账', ignore_status=False)
     @operation_node(name='零携带入场', screenshot_before_round=False)
     def enter(self) -> OperationRoundResult:
         """非支持出生点可继续重开，不受尝试次数限制。"""
@@ -882,11 +902,18 @@ class BagelApp(ZApplication):
         ):
             return self.round_success(self.STATUS_CARDS_OUT)
         self._spawn_hud_misses = 0
-        retrying_failure = self.failure_retry_pending
+        checking_purchase = keycard and bool(self._buy_pending)
+        stop_after_stock = checking_purchase and (
+            self._craft_pending or self._time_limit_reason() is not None
+        )
+        retrying_failure = self.failure_retry_pending and not stop_after_stock
         if retrying_failure:
             self.failure_retry_pending = False
             log.warning('贝果失败重开：%s；%s', self.failure_reason, self._failure_progress())
-        log.info('贝果：准备第 %s 次入场', self.attempts + 1)
+        if stop_after_stock:
+            log.info('贝果开房卡：前往备战核对门禁卡到账')
+        else:
+            log.info('贝果：准备第 %s 次入场', self.attempts + 1)
         started = self._stats.clock()
         self._round_ledger = None
         self._round_survey = 0
@@ -904,34 +931,46 @@ class BagelApp(ZApplication):
             ),
             difficulty=self.config.run_difficulty,
             map_name=map_name,
-            check_card_stock=keycard and not self._stock_known,
+            check_card_stock=checking_purchase or (keycard and not self._stock_known),
+            stop_after_stock=stop_after_stock,
             card_rooms=tuple(self._room_names.items()) if keycard else (),
             card_rooms_by_map=self._card_rooms_by_map() if keycard else (),
             card_reserve=self.config.keycard_reserve if keycard else 0,
-            card_unavailable=frozenset(self._swipe_disabled) if keycard else frozenset(),
+            card_unavailable=frozenset(self._swipe_disabled.difference(self._buy_pending)) if keycard else frozenset(),
             card_need_groups=self._need_buy_groups() if keycard else (),
-            card_buy_pending=dict(self._buy_pending) if keycard else None,
+            card_buy_pending={room: before + planned for room, (before, planned) in self._buy_pending.items()} if keycard else None,
             claim_daily_auction_coin=claim_daily_auction_coin,
+            deadline_check=self._time_limit_reason,
         )
         result = operation.execute()
         if operation.auction_coin_claimed and self.run_record is not None:
             mark = getattr(self.run_record, 'mark_auction_coin_claimed', None)
             if callable(mark):
                 mark()
+        if keycard and operation.card_stock is not None:
+            self._apply_stock(operation.card_stock)
+        if keycard and self._buy_pending:
+            reason = result.status
+            if (retrying_failure or (stop_after_stock and self.failure_retry_pending)) and self.failure_reason:
+                if reason and not reason.startswith('自动买卡后'):
+                    reason = f'本局失败：{self.failure_reason}；额外入场失败：{reason}'
+                else:
+                    reason = f'本局失败：{self.failure_reason}'
+            return self.round_fail(self._pending_message(reason), data=result.data)
+        if result.success and result.status == BagelEnter.STATUS_TIME_LIMIT:
+            log.info('贝果结束条件满足：%s，不再入场。', result.data)
+            return self.round_success(self.STATUS_TIME_LIMIT, data=result.data)
+        if stop_after_stock and result.success:
+            return self.round_success('已核对房卡到账')
         if result.success:
             self.attempts += 1
             self._stats.start_round(self.attempts, started)
             if self._entry_map != map_name:
                 self._map_layers = None
                 self._entry_map = map_name
-        if keycard and operation.card_stock is not None:
-            self._apply_stock(operation.card_stock)
-        if keycard and self._buy_unconfirmed:
-            names = '、'.join(self._room_names.get(room_id, room_id) for room_id in self._buy_unconfirmed)
-            return self.round_fail(f'自动买卡后「{names}」的门禁卡张数没有增加，停止任务；请到仓库核对门禁卡和齿轮硬币')
         if keycard and not result.success and result.status in BagelCheckKeycard.STOP_STATUSES:
             return self.round_success(self.STATUS_CARDS_OUT)
-        if retrying_failure and not result.success:
+        if (retrying_failure or (stop_after_stock and self.failure_retry_pending)) and not result.success:
             return self._finish_failed_round(result, '额外入场')
         return self.round_by_op_result(result, wait=1)
 
@@ -970,10 +1009,11 @@ class BagelApp(ZApplication):
         self._apply_stock(KeycardStock(merged_counts, capacity))
 
     @node_from(from_name='零携带入场', status=STATUS_CARDS_OUT, ignore_status=False)
+    @node_from(from_name='零携带入场', status='已核对房卡到账')
     @node_from(from_name='没有门禁卡退出', status=STATUS_CARDS_OUT, ignore_status=False)
     @operation_node(name='门禁卡用完结束', screenshot_before_round=False)
     def finish_cards_out(self) -> OperationRoundResult:
-        """入场前发现没有可用的卡或有出生点无房可去：能买就去商店买；还有房间可去就照常入场；否则正常结束任务。"""
+        """入场前缺卡或仅核对到账后停在备战：能买就去商店；待合成或到期则在此处理；无卡时正常结束。"""
         ok, decision = self._card_decision()
         if not ok:
             return self.round_fail(decision)
@@ -982,6 +1022,13 @@ class BagelApp(ZApplication):
             if reason is not None:
                 log.info('贝果结束条件满足：%s，不再入场。', reason)
                 return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
+            if self._craft_pending and not self.ctx.run_context.is_context_stop:
+                craft_failure = self._run_pending_craft(failed_round=self.failure_retry_pending)
+                if craft_failure is not None:
+                    return craft_failure
+                reason = self._time_limit_reason()
+                if reason is not None:
+                    return self.round_success(self.STATUS_TIME_LIMIT, data=reason)
             return self.round_success('继续入场')
         if decision != self.STATUS_BUY_CARDS:
             return self.round_success(self.STATUS_CARDS_OUT)
@@ -1006,30 +1053,21 @@ class BagelApp(ZApplication):
         log.info('贝果开房卡：自动购买门禁卡，%s；本次已买 %s/%s 张',
                  '、'.join(f'「{self._room_names[room_id]}」{count} 张' for room_id, count in orders),
                  self._cards_bought, self.config.buy_keycard_limit)
-        op = BagelBuyKeycard(self.ctx, [(self._room_names[room_id], count) for room_id, count in orders])
+        requested = [(self._room_names[room_id], count) for room_id, count in orders]
+        op = BagelBuyKeycard(self.ctx, requested)
         result = op.execute()
-        self.screenshot()
-        bought = dict(op.bought)
-        for room_id, _count in orders:
-            count = bought.get(self._room_names[room_id])
-            if count is None:
-                continue
-            self._buy_pending[room_id] = self._held_before_buy(room_id)
-            self._cards_bought += count
-            self._stats.record_cards_bought(count)
-            self._swipe_disabled.discard(room_id)
+        for room_id, count in orders[:len(op.submitted)]:
+            self._buy_pending[room_id] = (self._held_before_buy(room_id), count)
             self._card_stocks[room_id] = None
         self._stock_known = False
+        self.screenshot()
         if not result.success:
             log.error('贝果自动购买门禁卡失败：%s (%s)', result.status, result.data)
-            return self.round_fail(f'自动购买门禁卡失败：{result.status}')
-        log.info('贝果自动购买门禁卡成功')
-        if self._time_limit_reason() is None and not self.ctx.run_context.is_context_stop:
-            craft_failure = self._run_pending_craft(failed_round=self.failure_retry_pending)
-            if craft_failure is not None:
-                return craft_failure
-        log.info('贝果自动购买门禁卡流程完成，继续入场')
-        return self.round_success('购买房卡成功')
+            reason = f'自动购买门禁卡失败：{result.status}'
+            return self.round_fail(self._pending_message(reason) if self._buy_pending else reason, data=result.data)
+        if op.submitted != requested:
+            return self.round_fail('门禁卡兑换结果不明，请核对门禁卡和齿轮硬币')
+        return self.round_success('待核对房卡到账')
 
     @node_from(from_name='零携带入场')
     @operation_node(name='识别出生点', timeout_seconds=10)
@@ -1399,6 +1437,8 @@ class BagelApp(ZApplication):
 
     def _maybe_craft_disk(self) -> OperationResult | None:
         """累计入仓数据存盘满 3 张后，从入口前往解算中心一键合成高速迷宫存盘并返回主页面。"""
+        if self._buy_pending:
+            return None
         if not self._craft_pending and self.disks_since_craft < CRAFT_DISK_TRIGGER_COUNT:
             return None
         if not self._auto_craft_disk():
@@ -1584,6 +1624,7 @@ class BagelApp(ZApplication):
             f'最后一局失败：{self.failure_reason}',
         )
 
+    @node_from(from_name='零携带入场', status=STATUS_TIME_LIMIT)
     @node_from(from_name='判断成功局数', status=STATUS_TIME_LIMIT)
     @node_from(from_name='返回入口', status=STATUS_TIME_LIMIT)
     @node_from(from_name='判断连续失败次数', status=STATUS_TIME_LIMIT)

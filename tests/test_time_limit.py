@@ -104,7 +104,7 @@ def test_config_stop_mode_validation_and_persistence(empty_work_dir: Path) -> No
 
 
 def test_app_time_limit_edges_conclusions_and_end_sale(monkeypatch: pytest.MonkeyPatch) -> None:
-    """到点路由覆盖全部 5 条入口边、终结节点无出边、总结写明到点类型，且最后一局照常结束补卖。"""
+    """到点路由覆盖全部 6 条入口边、终结节点无出边、总结写明到点类型，且最后一局照常结束补卖。"""
     from bagel import app as bagel_app
     from bagel.defs import STOP_MODE_CLOCK, STOP_MODE_DURATION
     from bagel.time_limit import TimeLimitPlan
@@ -119,7 +119,7 @@ def test_app_time_limit_edges_conclusions_and_end_sale(monkeypatch: pytest.Monke
     )
     app._init_network()
 
-    # 节点图校验：「结束时间到」无出边，且 5 个判定节点到点边均路由到它
+    # 节点图校验：「结束时间到」无出边，且 6 个判定节点到点边均路由到它
     assert '结束时间到' in app._node_map
     assert not app._node_edges_map.get('结束时间到')
     time_sources = {
@@ -129,6 +129,7 @@ def test_app_time_limit_edges_conclusions_and_end_sale(monkeypatch: pytest.Monke
         if edge.node_to.cn == '结束时间到' and edge.status == app.STATUS_TIME_LIMIT
     }
     assert time_sources == {
+        '零携带入场',
         '判断成功局数',
         '返回入口',
         '判断连续失败次数',

@@ -17,6 +17,9 @@ from one_dragon.base.operation.operation_round_result import (
 )
 from one_dragon.utils import os_utils
 
+from bagel.operation.check_keycard import KeycardStock
+from bagel.operation.enter import BagelEnter
+
 REPO_DIR = Path(__file__).resolve().parents[1]
 CRAFT_MODULE_PATH = REPO_DIR / 'bagel' / 'operation' / 'craft_disk.py'
 
@@ -369,6 +372,40 @@ def test_app_skips_craft_on_stop_conditions(empty_work_dir: Path) -> None:
         assert mock_craft.call_count == 0
 
 
+def _verify_then_craft(app, events: list[str]) -> None:
+    """使用正式入场节点分流，核账后要先退出备战，再由合成操作返回主页面。"""
+    assert events == ['buy'] and app._craft_pending
+    assert app._maybe_craft_disk() is None and app._craft_pending
+    app.initial_clear_pending = False
+    app._init_network()
+    app._current_node = app._node_map['零携带入场']
+
+    def verify(op: BagelEnter) -> OperationResult:
+        assert op.stop_after_stock and op.card_buy_pending == {'r1': 3}
+        op._init_network()
+        op._current_node = op._node_map['核对房卡库存']
+        with patch('bagel.operation.enter.BagelCheckKeycard') as checker:
+            checker.return_value.execute.return_value = OperationResult(True, '库存充足', KeycardStock({'r1': 3}, (103, 280)))
+            result = op.check_stock()
+            assert checker.call_args.kwargs['from_prepare']
+        assert result.is_success and op._get_next_node(result) is None
+        events.append('verified')
+        return OperationResult(True, result.status)
+
+    with (
+        patch.object(app, 'round_by_find_area', return_value=Mock(is_success=False)),
+        patch.object(BagelEnter, 'execute', autospec=True, side_effect=verify),
+    ):
+        result = app.enter()
+    assert events == ['buy', 'verified'] and app.attempts == 0
+    app._current_node = app._get_next_node(result)
+    assert app._current_node.cn == '门禁卡用完结束'
+    result = app.finish_cards_out()
+    assert events == ['buy', 'verified', 'craft']
+    assert app._get_next_node(result).cn == '零携带入场'
+    assert not app._craft_pending and app.disks_since_craft == 0
+
+
 def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
     """开房卡模式同时触发买房卡与合成盘子时，必须先买房卡、再合成盘子；买卡失败时不合成。"""
     from bagel.app import BagelApp
@@ -388,7 +425,7 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
             True, '已入仓', data={'sale_completed': False, 'carried_s_disks': 3},
         )
         mock_return.return_value.execute.return_value = OperationResult(True, '已返回贝果入口')
-        mock_buy.return_value.bought = [('房间甲', 3)]
+        mock_buy.return_value.submitted = [('房间甲', 3)]
         mock_buy.return_value.execute.side_effect = lambda: (events.append('buy'), OperationResult(True, 'ok'))[1]
         mock_craft.return_value.last_screenshot = None
         mock_craft.return_value.execute.side_effect = lambda: (events.append('craft'), OperationResult(True, 'ok'))[1]
@@ -398,8 +435,9 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
         decision = app.decide_success_rounds()
         assert decision.is_success and decision.status == BagelApp.STATUS_BUY_CARDS and events == []
         bought = app.auto_buy_cards()
-        assert bought.is_success and events == ['buy', 'craft']
-        assert app.disks_since_craft == 0 and not app._craft_pending
+        assert bought.is_success
+        _verify_then_craft(app, events)
+        mock_craft.return_value.execute.assert_called_once()
 
     # 2. 买卡因硬币不足失败：直接停止，不再去合成盘子
     events.clear()
@@ -411,7 +449,7 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
         patch('bagel.app.BagelBuyKeycard') as mock_buy,
         patch('bagel.app.BagelCraftDisk') as mock_craft,
     ):
-        mock_buy.return_value.bought = []
+        mock_buy.return_value.submitted = []
         mock_buy.return_value.execute.side_effect = lambda: (
             events.append('buy'),
             OperationResult(False, '门禁卡兑换未完成，可能齿轮硬币不足'),
@@ -435,11 +473,59 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
         patch('bagel.app.BagelCraftDisk') as mock_craft,
     ):
         mock_return.return_value.execute.return_value = OperationResult(True, '已返回贝果入口')
-        mock_buy.return_value.bought = [('房间甲', 3)]
+        mock_buy.return_value.submitted = [('房间甲', 3)]
         mock_buy.return_value.execute.side_effect = lambda: (events.append('buy'), OperationResult(True, 'ok'))[1]
         mock_craft.return_value.last_screenshot = None
         mock_craft.return_value.execute.side_effect = lambda: (events.append('craft'), OperationResult(True, 'ok'))[1]
 
         decision = app3.decide_defeat_rounds()
         assert decision.is_success and decision.status == BagelApp.STATUS_BUY_CARDS and events == []
-        assert app3.auto_buy_cards().is_success and events == ['buy', 'craft']
+        assert app3.auto_buy_cards().is_success
+        _verify_then_craft(app3, events)
+        mock_craft.return_value.execute.assert_called_once()
+
+
+@pytest.mark.parametrize(('actual', 'deadline'), [(None, False), (0, False), (2, False), (4, False), (3, True), (3, False)])
+def test_purchase_verification_gates_craft(empty_work_dir: Path, actual: int | None, deadline: bool) -> None:
+    """两笔都核实且没到截止时间才能合成一次。"""
+    app = _make_app(empty_work_dir)
+    app._room_names['r2'] = '房间乙'
+    app._spawn_rooms['s1'].append('r2')
+    app._buy_pending = {'r1': (0, 3), 'r2': (0, 3)}
+    app._craft_pending = True
+    app.disks_since_craft = 3
+    app.initial_clear_pending = False
+    with (
+        patch.object(app, 'round_by_find_area', return_value=Mock(is_success=False)),
+        patch('bagel.app.BagelEnter') as enter,
+        patch('bagel.app.BagelCraftDisk') as craft,
+        patch.object(app, '_time_limit_reason', return_value='已到指定时刻' if deadline else None),
+    ):
+        enter.return_value.card_stock = KeycardStock({'r1': 3, 'r2': actual}, (106, 280))
+        enter.return_value.execute.return_value = OperationResult(actual == 3, '核对库存')
+        result = app.enter()
+        craft.assert_not_called()
+        if actual == 3 and not deadline:
+            assert result.is_success and app.finish_cards_out().status == app.STATUS_CONTINUE
+            assert app._cards_bought == 6 and not app._craft_pending
+            assert app._maybe_craft_disk() is None
+            craft.return_value.execute.assert_called_once()
+            return
+        if actual == 3:
+            assert result.is_success and app.finish_cards_out().status == app.STATUS_TIME_LIMIT
+        else:
+            assert result.is_fail and '房间乙' in result.status
+            assert app._cards_bought == 3 and app._maybe_craft_disk() is None
+        assert app.attempts == 0 and app._craft_pending
+        craft.assert_not_called()
+
+
+def test_regular_stock_check_continues_to_zero_loadout() -> None:
+    """默认调用仍沿原路径入场，不交回应用执行合成。"""
+    op = BagelEnter(Mock(), check_card_stock=True, card_rooms=(('r1', '房间甲'),))
+    op.ctx.controller.screenshot.return_value = (0.0, None)
+    op._init_network()
+    op._current_node = op._node_map['核对房卡库存']
+    with patch('bagel.operation.enter.BagelCheckKeycard') as checker:
+        checker.return_value.execute.return_value = OperationResult(True, '库存充足', KeycardStock({'r1': 3}, (103, 280)))
+        assert op._get_next_node(op.check_stock()).cn == '核对零携带'

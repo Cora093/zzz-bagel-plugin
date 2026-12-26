@@ -238,12 +238,12 @@ def test_read_count_duplicate_template_cell_falls_back_to_title(monkeypatch: pyt
 
 
 def test_buy_pending_verification_before_entry(monkeypatch: pytest.MonkeyPatch) -> None:
-    """买后待核验房间未增加或读数未知均拦在入场前，全部读清且增加才放行。"""
+    """全部待核验房间均与期望库存相符才放行。"""
     # 共用出生点甲没增加、乙已到账：入场前核验直接失败
     op, _ctx, _ocr = _op(
         monkeypatch, {}, {1: '0', 2: '3'}, matched={MOTEL[0]: 1, DINER[0]: 2},
         rooms=(MOTEL, DINER), need_groups=((MOTEL[0], DINER[0]),),
-        buy_pending={MOTEL[0]: 0, DINER[0]: 0},
+        buy_pending={MOTEL[0]: 1, DINER[0]: 3},
     )
     _run(op)
     assert op.outcome is not None and op.outcome.is_fail
@@ -251,21 +251,31 @@ def test_buy_pending_verification_before_entry(monkeypatch: pytest.MonkeyPatch) 
     assert MOTEL[1] in (op.outcome.status or '')
     assert op.outcome.data == KeycardStock({MOTEL[0]: 0, DINER[0]: 3}, (263, 280))
 
-    # 待核验房间读数未知：同样拦在入场前，data 为 None
+    # 待核验房间读数未知：拦在入场前，保留其他房间实数
     op, _ctx, _ocr = _op(
         monkeypatch, {}, {2: '3'}, matched={DINER[0]: 2},
-        rooms=(MOTEL, DINER), buy_pending={MOTEL[0]: 0},
+        rooms=(MOTEL, DINER), buy_pending={MOTEL[0]: 1},
     )
     _run(op)
     assert op.outcome is not None and op.outcome.is_fail
     assert op.outcome.status not in BagelCheckKeycard.STOP_STATUSES
-    assert MOTEL[1] in (op.outcome.status or '') and op.outcome.data is None
+    assert MOTEL[1] in (op.outcome.status or '')
+    assert op.outcome.data == KeycardStock({MOTEL[0]: None, DINER[0]: 3}, (263, 280))
 
-    # 全部待核验房间均读清且张数大于买前值：放行
+    # 全部待核验房间均读清且张数与订单相符：放行
     op, _ctx, _ocr = _op(
         monkeypatch, {}, {1: '1', 2: '3'}, matched={MOTEL[0]: 1, DINER[0]: 2},
-        rooms=(MOTEL, DINER), buy_pending={MOTEL[0]: 0, DINER[0]: 0},
+        rooms=(MOTEL, DINER), buy_pending={MOTEL[0]: 1, DINER[0]: 3},
     )
     _run(op)
     assert op.outcome is not None
     assert op.outcome.is_success and op.outcome.status == BagelCheckKeycard.STATUS_OK
+
+
+@pytest.mark.parametrize('actual', ['', '0', '2', '4', '6'])
+def test_stop_when_stock_differs_from_expected(monkeypatch: pytest.MonkeyPatch, actual: str) -> None:
+    """原有 2 张，计划买 3 张，即便净增 2 或 4 张也必须停止。"""
+    op, _ctx, _ocr = _op(monkeypatch, {}, {1: actual}, matched={ROOM_ID: 1}, buy_pending={ROOM_ID: 5})
+    _run(op)
+    assert op.outcome.is_fail and ROOM in op.outcome.status
+    assert op.outcome.status not in BagelCheckKeycard.STOP_STATUSES
