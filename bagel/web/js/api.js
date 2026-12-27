@@ -5,6 +5,13 @@ import { kindColor } from './theme.js';
 
 const AUTH_TOKEN = new URLSearchParams(window.location.search).get('token') || '';
 const CMD_ENDPOINTS = {
+  impact: '/api/routes/impact',
+  extract: '/api/routes/extract-segment',
+  chain: '/api/chains/save',
+  detach: '/api/chains/detach',
+  export: '/api/packs/export',
+  preview: '/api/packs/preview',
+  import: '/api/packs/import',
   create: '/api/routes',
   save: '/api/routes/save',
   copy: '/api/routes/copy',
@@ -57,15 +64,27 @@ function renderKeyHints(hints) {
 }
 
 function syncTopBar() {
-  const busy = state.serverClosed || state.recording || state.trial;
+  document.getElementById('keyHints').hidden = !state.recording;
+  document.getElementById('btnStopRecord').hidden = !state.recording;
+  document.getElementById('btnRecord').hidden = state.recording;
+  const busy = state.serverClosed || state.saving || !!state.cut || state.recording || state.trial;
   document.getElementById('btnCreate').disabled = busy;
   document.getElementById('btnRecord').disabled = busy;
   document.getElementById('btnManage').disabled = busy;
   document.getElementById('btnStopRecord').disabled = state.serverClosed || !state.recording || state.stoppingRecord;
-  document.getElementById('btnStopTrial').hidden = state.serverClosed || !state.trial;
+  for (const id of ['pack', 'locate', 'chain', 'trialStart']) {
+    document.getElementById(id).disabled = busy;
+  }
 }
 
 // 发一条命令给本机 HTTP 接口，同步应用返回快照后再把结果交给调用方。
+export async function read(path) {
+  const response = await fetch('/api/' + path, { headers: { 'X-Bagel-Token': AUTH_TOKEN } });
+  const json = await response.json();
+  if (!json.ok) throw Error(json.message);
+  return json;
+}
+
 async function call(cmd, payload) {
   if (!AUTH_TOKEN) {
     notify('缺少访问令牌，请从设置页重新打开路线编辑器。', true);
@@ -99,7 +118,7 @@ async function call(cmd, payload) {
     }
     const ok = !!(resp.ok && result && result.ok);
     const message = (result && result.message) || '';
-    if (message) {
+    if (message && !['trial_heartbeat', 'trial_confirm'].includes(cmd)) {
       setTopStatus(message, !ok);
       // 单次定位成功后还要校验草稿和地图，由 locatePoint 合并提示。
       if (!ok || cmd !== 'locate') notify(message, !ok);
@@ -116,6 +135,10 @@ async function call(cmd, payload) {
 let toastTimer = null;
 function notify(text, error) {
   const el = document.getElementById('toast');
+  if (error && document.querySelector('dialog[open] .error')) {
+    document.querySelector('dialog[open] .error').textContent = text;
+    return;
+  }
   el.textContent = text;
   el.classList.toggle('error', !!error);
   el.hidden = false;
@@ -124,7 +147,7 @@ function notify(text, error) {
 }
 
 function activateCall(route, enabled) {
-  const ref = enabled ? { source: route.source, route_id: route.route_id } : null;
+  const ref = enabled ? route.ref : null;
   if (!route.keycard) return call('activate', { spawn_id: route.spawn_id, ref });
   return call('activate_keycard', {
     room_id: route.keycard.room, spawn_id: isRoomSegment(route) ? null : route.spawn_id, ref,

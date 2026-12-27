@@ -78,118 +78,87 @@
   button.small { padding: 2px 8px; font-size: 12px; }
   input, select { border: 1px solid var(--border); border-radius: 5px; background: var(--surface); color: var(--text); padding: 4px 6px; }
 
-  #left { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; }
-  #mapTabs { display: flex; gap: 8px; align-items: center; padding: 10px 14px; background: var(--bar); border-bottom: 1px solid var(--border); }
-  .mapTab { padding: 5px 16px; border-radius: 16px; font-size: 14px; }
-  .mapTab.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
-  .map-tools { margin-left: auto; display: flex; gap: 5px; }
-  #canvasWrap { flex: 1 1 auto; position: relative; overflow: hidden; background: var(--canvas); cursor: grab; }
-  #canvasWrap.dragging { cursor: grabbing; }
-  canvas { display: block; image-rendering: pixelated; }
-  #hud {
-    flex: 0 0 auto; padding: 6px 14px; border-top: 1px solid var(--border);
-    background: var(--bar); color: var(--secondary); font-size: 13px; line-height: 1.8;
-    pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  [hidden] { display:none !important; }
+  body, .top-status { font-size:13px; }
+  button { padding:4px 8px; }
+  button.on { color:var(--accent); border-color:var(--accent); background:var(--active); }
+  input, select { min-width:0; padding:5px; accent-color:var(--accent); }
+  #topBar { padding:6px 10px; min-height:42px; gap:6px; }
+  #undoButton, #redoButton, #theme { font-size:17px; line-height:18px; }
+  #routeSummary { max-width:32%; }
+  #routeSummary, strong, .name, code, #hud, #lastLog, small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #keyHints { justify-content:center; padding:6px; }
+  #workspace > * { display:flex; flex-direction:column; min-width:0; min-height:0; }
+  #routeSection { flex:0 0 280px; border-right:1px solid var(--border); background:var(--panel); }
+  #right { flex:0 0 340px; border-left:1px solid var(--border); background:var(--panel); }
+  #left { flex:1; position:relative; }
+  #canvasWrap { flex:1; position:relative; min-height:0; overflow:hidden; cursor:grab; }
+  #map { display:block; position:absolute; inset:0; }
+  #canvasWrap.dragging { cursor:grabbing; }
+  .strip, #mapTabs, .line, label, .point, .route { display:flex; align-items:center; gap:6px; min-width:0; }
+  .strip { padding:6px 8px; background:var(--bar); border-bottom:1px solid var(--divider); }
+  .strip strong, .strip span, .strip input:not([type=checkbox]), label select, label input:not([type=checkbox]), .line > *, #mapChoice button, #routesTab, #partsTab { flex:1; min-width:0; }
+  #tools, #mapTabs { gap:4px; }
+  #tools button, #right button:not(.point), #mapChoice button { padding:4px 6px; }
+  #mapTabs { margin-left:auto; }
+  #region { flex:1; max-width:210px; }
+  #zoom { width:56px; }
+  #routeList, #detailList { overflow:auto; flex:1; min-height:0; scrollbar-width:thin; }
+  #hud { padding:7px 10px; background:var(--bar); color:var(--secondary); }
+  #hud::after { content:'双击连线插点 · 方向键微调 · Del 删点'; float:right; font-size:12px; }
+  summary { padding:9px; background:var(--group); cursor:pointer; font-weight:600; }
+  .route, .point { padding:4px 8px; min-height:33px; gap:5px; }
+  .route button, .point, #pointMenu button { background:none; border:0; padding:4px; border-radius:0; text-align:left; }
+  .route:hover, .point:hover, #pointMenu button:hover { background:var(--hover); }
+  .route .name { flex:1; }
+  .route button:focus-visible { outline:0; }
+  .route:has(button:focus-visible), .route.selected, .point.selected { background:var(--selected); box-shadow:inset 3px 0 var(--accent); }
+  .route.selected button { color:var(--accent); }
+  .route.replaced { animation:flash 2s; }
+  @keyframes flash { from { background:var(--warning-bg); } }
+  small { color:var(--muted); font-size:11px; }
+  .route small { padding:2px 4px; background:var(--group); border-radius:4px; }
+  .segment { font-size:12px; padding:5px; }
+  .point { width:100%; padding:5px 10px; }
+  .point b { width:23px; text-align:right; }
+  .point code { color:var(--muted); font-size:12px; margin-left:auto; flex:none; }
+  .point.interval, #cutBar .strip { background:color-mix(in srgb, #00ddea 17%,var(--surface)); }
+  .separator { padding:4px 12px; font-size:12px; color:var(--accent); background:var(--active); }
+  #nodeForm { min-width:0; padding:8px; margin:0; border:0; border-top:1px solid var(--border); background:var(--bar); }
+  #nodeForm .strip { padding:0 0 5px; }
+  #nodeForm > label, #nodeForm .line { margin-top:6px; }
+  #saveStatus { color:var(--warning); font-size:12px; }
+  #trialLogs { margin:0; max-height:160px; overflow:auto; white-space:pre-wrap; padding:10px; }
+  progress { accent-color:var(--accent); }
+  #lastLog { flex:1; }
+  dialog, .popup, #toast { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:8px; box-shadow:0 8px 30px var(--shadow); }
+  dialog { width:480px; max-height:90vh; padding:20px; overflow-wrap:anywhere; }
+  dialog::backdrop { background:var(--backdrop); }
+  h2 { margin:0 0 18px; font-size:18px; }
+  p { white-space:pre-line; line-height:1.6; color:var(--secondary); margin:10px; }
+  dialog label { margin:10px 0; gap:14px; }
+  dialog select, dialog input { min-height:30px; }
+  dialog input[type=checkbox] { min-height:0; }
+  .modal-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:20px; }
+  .close { float:right; }
+  .danger, .error { color:var(--danger); }
+  .error:not(:empty) { margin-top:10px; }
+  .choices { max-height:40vh; overflow:auto; }
+  .popup { position:absolute; z-index:3; padding:6px; }
+  #markerPanel { left:8px; top:48px; width:290px; max-height:calc(100% - 90px); overflow:auto; }
+  #markerPanel label { padding:4px 10px; cursor:pointer; }
+  #markerPanel small { margin-left:auto; font-size:12px; }
+  #markerPanel .group { background:var(--group); font-weight:600; padding-block:8px; }
+  #markerCard { top:48px; right:8px; padding:12px; }
+  #markerCard > button { width:100%; }
+  #pointMenu { position:fixed; display:grid; }
+  #pointMenu button { padding:8px 12px; }
+  #toast { position:fixed; bottom:50px; left:50%; transform:translateX(-50%); padding:9px 16px; pointer-events:none; z-index:5; }
+  #toast.error { background:var(--danger-bg); color:var(--danger); }
+  body:has(#cutBar:not([hidden]),#trialBar:not([hidden]),#positionBar:not([hidden])) #toast { bottom:168px; }
+  @media (max-width:1350px) {
+    #routeSection { flex-basis:270px; }
+    #right { flex-basis:320px; }
+    #tools button, #right .strip button { font-size:12px; }
+    #hud::after { content:''; }
   }
-
-  #right { flex: 0 0 460px; display: flex; flex-direction: column; border-left: 1px solid var(--border); background: var(--panel); min-height: 0; }
-  .section { display: flex; flex-direction: column; min-height: 0; }
-  #routeSection { flex: 0 0 42%; border-bottom: 1px solid var(--border); }
-  #detailSection { flex: 1 1 auto; }
-  .sectionHead {
-    padding: 10px 14px; font-size: 15px; font-weight: 600; background: var(--bar);
-    border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 8px;
-  }
-  .hint { font-weight: 400; font-size: 13px; color: var(--muted); }
-  #routeList, #detailList { overflow-y: auto; flex: 1 1 auto; min-height: 0; }
-  .empty { padding: 18px 14px; color: var(--muted); font-size: 14px; line-height: 1.7; }
-
-  .group-head { display: flex; gap: 8px; align-items: center; padding: 9px 14px; background: var(--group); border-bottom: 1px solid var(--divider); cursor: pointer; }
-  .group-head:hover { background: var(--hover); }
-  .group-head.active { background: var(--selected); }
-  .group-head .count { margin-left: auto; color: var(--muted); font-size: 12px; }
-  .group-head .problem { color: var(--danger); font-size: 12px; }
-  .group-head .rally-tag { font-size: 11px; color: var(--info); background: var(--info-bg); padding: 1px 5px; border-radius: 3px; }
-  .spawnNumber { width: 20px; height: 20px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: 4px; font-size: 11px; color: var(--muted); background: var(--surface); flex: none; }
-  .coord-hint { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-  .group-route { display: flex; align-items: center; gap: 7px; padding: 8px 14px 8px 42px; border-bottom: 1px solid var(--divider); cursor: pointer; background: var(--surface); }
-  .group-route:hover { background: var(--hover); }
-  .group-route.active { background: var(--active); box-shadow: inset 3px 0 var(--accent); }
-  .group-route .routeName { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .group-empty { padding: 8px 14px 8px 42px; color: var(--muted); font-size: 13px; background: var(--surface); border-bottom: 1px solid var(--divider); }
-  .badge { font-size: 11px; border-radius: 4px; line-height: 18px; padding: 0 5px; border: 1px solid var(--info-border); background: var(--info-bg); color: var(--info); flex: none; }
-  .badge.custom { background: var(--custom-bg); color: var(--custom); border-color: var(--custom-border); }
-  .badge.keycard { background: var(--room-bg); color: var(--room); border-color: var(--room-border); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .spawnNumber.room { border-color: var(--room-border); color: var(--room); background: var(--room-bg); }
-  .switch { display: flex; align-items: center; cursor: pointer; flex: none; }
-  .switch input { width: 30px; height: 16px; appearance: none; padding: 0; position: relative; border-radius: 20px; background: var(--switch); cursor: pointer; border: 0; margin: 0; }
-  .switch input:before { content: ''; position: absolute; width: 12px; height: 12px; left: 2px; top: 2px; border-radius: 50%; background: var(--on-accent); transition: left .15s; }
-  .switch input:checked { background: var(--accent); }
-  .switch input:checked:before { left: 16px; }
-  .switch input:disabled { opacity: .5; cursor: default; }
-
-  .route-summary { display: flex; align-items: center; gap: 9px; padding: 9px 14px; border-bottom: 1px solid var(--divider); background: var(--surface); }
-  .route-summary strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .route-summary .sub { font-size: 12px; color: var(--muted); }
-  .row { display: flex; align-items: center; gap: 10px; padding: 7px 14px; border-bottom: 1px solid var(--divider); cursor: pointer; }
-  .row:hover { background: var(--hover); }
-  .row.selected { background: var(--selected); box-shadow: inset 3px 0 var(--accent); }
-  .row .dot { width: 12px; height: 12px; border-radius: 50%; flex: 0 0 auto; }
-  .row .order { flex: 0 0 26px; color: var(--muted); font-size: 13px; text-align: right; }
-  .row .kind-label { flex: 1 1 auto; font-size: 14px; }
-  .row select { flex: 1 1 auto; min-width: 0; font-size: 14px; padding: 2px 4px; }
-  .row .coord { flex: 0 0 auto; color: var(--secondary); font-size: 14px; font-variant-numeric: tabular-nums; }
-  .row .layer-tag { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
-  .row.dim, .row.dim .coord, .row.dim select { color: var(--muted); }
-  .row.dim select, .row.dim button { background: var(--group); }
-  .row.dim .dot { opacity: 0.55; }
-  .map-tools .located { align-self: center; font-size: 12px; color: var(--secondary); user-select: text; font-variant-numeric: tabular-nums; }
-  .map-tools button.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-  .floor-tabs { display: flex; gap: 5px; padding-left: 10px; border-left: 1px solid var(--border); }
-  .floor-tabs button.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-  #nodeForm select.layerSelect { font-size: 13px; }
-  .first-mark { font-size: 11px; color: var(--warning); margin-left: 4px; }
-  .node-form { margin: 0; min-width: 0; padding: 10px 14px; border: 0; border-top: 1px solid var(--border); background: var(--group); display: flex; flex-direction: column; gap: 8px; }
-  .node-form:empty { display: none; }
-  .node-form .line { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--secondary); }
-  .node-form input[type=number] { width: 80px; }
-  .node-form .elevOption { flex: 1 1 auto; min-width: 0; }
-  .save-bar { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 8px 14px; border-top: 1px solid var(--divider); background: var(--panel); }
-  .save-bar span { font-size: 13px; color: var(--muted); margin-right: auto; }
-  .save-bar span.dirty { color: var(--warning); }
-
-  #pointMenu {
-    position: fixed; z-index: 20; display: none; min-width: 168px; padding: 6px;
-    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
-    box-shadow: 0 8px 22px var(--shadow);
-  }
-  #pointMenu .item { padding: 8px 14px; border-radius: 6px; cursor: pointer; font-size: 14px; }
-  #pointMenu .item:hover { background: var(--hover); }
-  #pointMenu .item.danger { color: var(--danger); }
-  #pointMenu .item.danger:hover { background: var(--danger-bg); }
-  #pointMenu .item.disabled { color: var(--disabled); cursor: default; }
-  #pointMenu .item.disabled:hover { background: transparent; }
-  #pointMenu .sep { height: 1px; margin: 5px 3px; background: var(--divider); }
-
-  .modal-backdrop { position: fixed; inset: 0; z-index: 40; background: var(--backdrop); display: flex; align-items: center; justify-content: center; }
-  .modal-backdrop[hidden] { display: none; }
-  .modal { width: 480px; max-height: 86vh; overflow: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 18px 70px var(--shadow); padding: 22px 24px; }
-  .modal.wide { width: 900px; }
-  .modal h2 { font-size: 18px; font-weight: 600; margin: 0 0 8px; }
-  .modal p { font-size: 13px; color: var(--muted); line-height: 1.8; margin: 0; }
-  .modal label.field { display: block; font-size: 13px; color: var(--secondary); margin-top: 16px; }
-  .modal label.field input, .modal label.field select { display: block; width: 100%; margin-top: 6px; padding: 8px; }
-  .modal label.check { display: flex; gap: 8px; align-items: center; margin-top: 14px; font-size: 13px; color: var(--secondary); }
-  .modal .note { padding: 10px 12px; font-size: 13px; background: var(--warning-bg); border: 1px solid var(--warning-border); color: var(--warning); border-radius: 5px; margin-top: 14px; line-height: 1.7; }
-  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
-  .form-error { color: var(--danger); min-height: 18px; font-size: 13px; margin-top: 8px; }
-  .manager-head { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-bottom: 14px; }
-  .manager-tools { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; font-size: 13px; color: var(--muted); }
-  .manager-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  .manager-table th { padding: 8px; text-align: left; background: var(--group); color: var(--muted); font-weight: 500; white-space: nowrap; }
-  .manager-table td { padding: 8px; border-bottom: 1px solid var(--divider); vertical-align: middle; }
-  .manager-table td.name { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .manager-table .actions { display: flex; gap: 5px; }
-  .toast { position: fixed; left: 50%; bottom: 60px; transform: translateX(-50%); background: var(--surface); border: 1px solid var(--info-border); color: var(--info); border-radius: 7px; padding: 9px 16px; z-index: 60; box-shadow: 0 6px 22px var(--shadow); max-width: 680px; font-size: 13px; }
-  .toast.error { color: var(--danger); border-color: var(--danger-border); }
-  .toast[hidden] { display: none; }

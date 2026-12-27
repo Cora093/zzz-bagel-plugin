@@ -117,6 +117,7 @@ from ..defs import (
 )
 from ..red_valuables import RedValuable, load_red_valuables, normalize_red_name
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
+from .route_settings import RouteSettings
 from .setting_widgets import (
     WARN_TEXT_COLORS,
     AdvancedBackButton,
@@ -837,9 +838,14 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         layout.addSpacing(6)
         self.start_check: _StartCheckCard = _StartCheckCard(widget)
         layout.addWidget(self.start_check)
+        self.route_settings = RouteSettings(widget)
+        self.route_settings.applied.connect(self._on_preset_applied)
+        self.route_settings.routes_changed.connect(self._on_settings_routes_changed)
+        layout.addWidget(self.route_settings)
         layout.addWidget(_group_title('调查入口', None, widget))
         for card in self._make_target_cards(widget):
             layout.addWidget(card)
+        layout.addWidget(self.route_settings.summary)
         self.keycard_title: QWidget = _group_title('开房卡', None, widget)
         layout.addWidget(self.keycard_title)
         for card in self._make_keycard_cards(widget):
@@ -942,6 +948,9 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         title.addWidget(feedback_button)
         self.editor_button: PushButton = PushButton('打开路线编辑器', card)
         self.editor_button.clicked.connect(self._open_route_editor)
+        self.pack_button = TransparentPushButton('导入 / 导出路线包', card)
+        self.pack_button.clicked.connect(lambda: self.route_settings.open_pack())
+        title.addWidget(self.pack_button)
         title.addWidget(self.editor_button)
         return card
 
@@ -1374,6 +1383,8 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
     def _on_buy_keycard_changed(self) -> None:
         """切换「可用卡用完后」选项时同步购买上限、冲突提示与启动检查。"""
         self._refresh_buy_keycard_options()
+        if self._config_loaded:
+            self.route_settings.refresh()
         if self._init and hasattr(self, 'craft_disk_card'):
             self._refresh_craft_disk_notices()
             self._refresh_status()
@@ -1472,6 +1483,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         for card in self.keycard_cards:
             card.setVisible(uses_keycard)
         self._refresh_buy_keycard_options()
+        self.route_settings.refresh()
         # 出售阶梯随模式变：用到开房卡时不卖门禁卡。这里会顺带刷新启动检查。
         self._refresh_clean_options()
 
@@ -1757,6 +1769,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         if not self._config_loaded or self.config is None or not room_ids:
             return
         self.config.keycard_rooms = room_ids
+        self.route_settings.refresh()
         self._refresh_status()
 
     def _on_difficulty_changed(self, difficulty: str) -> None:
@@ -1776,6 +1789,8 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.skip_low_yield: SettingSwitch = SettingSwitch('低出货跳过', parent)
         self.blueprint_priority.state_changed.connect(self._refresh_low_priority)
         self.skip_low_yield.state_changed.connect(self._refresh_summaries)
+        self.skip_low_yield.state_changed.connect(self.route_settings.refresh)
+        self.blueprint_priority.state_changed.connect(self.route_settings.refresh)
         blueprint_card = _row_card(
             FluentIcon.DOCUMENT, '蓝图优先', '安全箱优先放蓝图', parent, [self.blueprint_priority],
         )
@@ -1857,6 +1872,8 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
 
     def _on_low_priority_mode_changed(self, user_changed: bool) -> None:
         """只有用户主动切到自定义且从未保存名单时才填入默认方案。"""
+        if user_changed:
+            self.route_settings.refresh()
         if (
             user_changed
             and self._config_loaded
@@ -2401,6 +2418,18 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             parent=self.window(),
         )
 
+    def _on_preset_applied(self) -> None:
+        self.init_config()
+        self._publish_route_changes()
+
+    def _on_settings_routes_changed(self) -> None:
+        self._on_route_editor_data_changed()
+        self._publish_route_changes()
+
+    def _publish_route_changes(self) -> None:
+        if self._route_editor is not None and self._route_editor.is_running:
+            self._route_editor._push_data()
+
     def _on_route_editor_data_changed(self) -> None:
         """浏览器路线编辑器变更路线或开启选择后，实时刷新设置页状态。"""
         if not self._config_loaded or self.config is None:
@@ -2476,6 +2505,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.sell_mode_selector.set_value(self.config.sell_mode)
         for control, field in bindings:
             control.init_with_adapter(get_prop_adapter(self.config, field))
+        self.route_settings.bind(config, BagelRouteStore(self.ctx))
         self._refresh_target()
         self._refresh_low_priority()
         self._config_loaded = True

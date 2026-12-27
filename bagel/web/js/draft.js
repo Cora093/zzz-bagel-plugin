@@ -1,11 +1,10 @@
-import { HISTORY_LIMIT, canEdit, clone, escapeHtml, getSpawn, groupIdOf, hasUnsavedEdits, resetDraft, savedRoute, state } from './state.js';
+import { HISTORY_LIMIT, canEdit, clone, escapeHtml, routeKey, isCustom, hasUnsavedEdits, resetDraft, savedRoute, state } from './state.js';
 import { call, notify } from './api.js';
-import { panIntoView, renderMapTabs, showFloorOf } from './maps.js';
+import { showModal, closeModal, confirmAction } from './dialogs.js';
 
-let afterEdit, renderAll, closeModal, showModal;
-
+let selectRoute, afterEdit, renderAll;
 export function bindDraftCallbacks(callbacks) {
-  ({ afterEdit, renderAll, closeModal, showModal } = callbacks);
+  ({selectRoute, afterEdit, renderAll} = callbacks);
 }
 
 // ---------- 撤销与重做 ----------
@@ -50,11 +49,15 @@ function redoEdit() {
 }
 
 function nextName(base) {
+  base = Array.from(base).slice(0,40).join('');
   const names = new Set(state.routes.map(r => r.name));
   if (!names.has(base)) return base;
   let index = 2;
-  while (names.has(base + index)) index += 1;
-  return base + index;
+  while (true) {
+    const name = Array.from(base).slice(0,40-String(index).length).join('') + index;
+    if (!names.has(name)) return name;
+    index++;
+  }
 }
 
 // ---------- 未保存修改的保护 ----------
@@ -73,14 +76,18 @@ function guardUnsaved(next) {
   document.getElementById('draftCancel').onclick = closeModal;
   document.getElementById('draftDiscard').onclick = () => {
     closeModal();
+    state.creating = null;
+    state.drawing = false;
+    state.insertAfter = -1;
+    state.activeSpawnId = savedRoute()?.spawn_id;
     resetDraft();
     state.selectedPoint = -1;
     renderAll();
-    next();
+    next(false);
   };
   document.getElementById('draftSave').onclick = async () => {
     closeModal();
-    if (await saveDraft()) next();
+    if (await saveDraft()) next(true);
   };
 }
 
@@ -94,13 +101,22 @@ async function saveDraft() {
   const form = document.getElementById('nodeForm');
   form.disabled = true;
   try {
-    const payload = { route_id: savedRoute().route_id, points: draft.points };
-    let result = await call('save', payload);
-    if (result.data?.needs_confirmation) {
-      const names = result.data.affected.map(item => item.name).join('、');
+    const route = savedRoute();
+    if (state.creating || !isCustom(route)) {
+      const args = route.args || { name:nextName(route.name + ' 副本'), map_id:route.map_id, role:route.role,
+        mode:route.mode, spawn_id:route.spawn_id, room_id:route.keycard?.room };
+      const result = await call('create',{...args,points:draft.points});
+      if (!result.ok || !result.data.ref) return false;
+      selectRoute(routeKey(result.data.ref),state.backKey);
+      return true;
+    }
+    const payload = {route_id:route.route_id,points:draft.points};
+    let result = await call('save',payload);
+    if (result.ok && result.data?.needs_confirmation) {
+      const names = result.data.affected.map(item => item.name).join('\n');
+      if (!await confirmAction('确认同步修改关联路线？',names,'确认保存')) return false;
       if (state.draft !== draft || draft.revision !== revision) return false;
-      if (!window.confirm('本次保存会更新关联路线：' + names + '。继续保存？')) return false;
-      result = await call('save', { ...payload, confirm_impact: true });
+      result = await call('save',{...payload,confirm_impact:true});
     }
     if (!result.ok || state.draft !== draft) return false;
     if (draft.revision !== revision) {
@@ -113,52 +129,8 @@ async function saveDraft() {
   } finally {
     state.saving = false;
     form.disabled = false;
+    renderAll();
   }
 }
 
-async function locatePoint(index) {
-  const draft = state.draft;
-  if (!canEdit() || !draft || !draft.points[index]) return;
-  const revision = draft.revision;
-  const result = await call('locate', {ref: savedRoute().ref});
-  if (!result.ok) return;
-  if (state.draft !== draft || draft.revision !== revision || !canEdit()) {
-    notify('定位期间路线或节点已改变，请重新定位');
-    return;
-  }
-  const anchor = getSpawn(groupIdOf(savedRoute()));
-  const routeMap = anchor ? anchor.map_id : state.activeMap;
-  const { x, y, layer } = result.data || {};
-  const hit = typeof layer === 'string' && state.byName[layer];
-  const hasCoords = Number.isFinite(x) && Number.isFinite(y);
-  // 服务端消息包含完整分层、坐标和匹配分数。缺少分层时用返回的数据补齐。
-  let detail = result.message || '';
-  if (typeof layer === 'string' && layer && !detail.includes(layer)) {
-    const position = hasCoords ? layer + ' · 坐标 (' + x + ', ' + y + ')' : layer;
-    detail = detail ? position + ' · ' + detail : position;
-  }
-  const valid = hit && hit.map_id && hasCoords;
-  if (!valid || hit.map_id !== routeMap) {
-    const reason = valid ? '地图不符' : '分层或坐标无效';
-    notify('路线地图为' + routeMap + '，定位结果为' + (detail || '未知')
-      + '，' + reason + '，未修改节点', true);
-    return;
-  }
-  recordHistory();
-  const point = draft.points[index];
-  point.x = x;
-  point.y = y;
-  point.layer = layer;
-  state.selectedPoint = index;
-  // 持续定位可能已切到别的楼层，即使选中点和分层没变也要切回来。
-  const mapChanged = state.activeMap !== routeMap;
-  const before = state.activeFloor;
-  state.activeMap = routeMap;
-  showFloorOf(layer);
-  if (mapChanged || state.activeFloor !== before) renderMapTabs();
-  panIntoView(x, y);
-  afterEdit();
-  notify('第 ' + (index + 1) + ' 点已定位到 ' + detail + '，保存后生效');
-}
-
-export { recordHistory, canUndo, canRedo, undoEdit, redoEdit, nextName, guardUnsaved, saveDraft, locatePoint };
+export { recordHistory, canUndo, canRedo, undoEdit, redoEdit, nextName, guardUnsaved, saveDraft };

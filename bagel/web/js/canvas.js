@@ -1,8 +1,9 @@
-import { LINE_HIT_RADIUS, POINT_HIT_RADIUS, SPAWN_HIT_RADIUS, busyReason, canEdit, ctx, getSpawn, hud, isCustom, shownRoute, spawnsOnMap, state, wrap } from './state.js';
+import { LINE_HIT_RADIUS, POINT_HIT_RADIUS, SPAWN_HIT_RADIUS, $, ctx, hud, viewPoints, shownRoute, spawnsOnMap, state, wrap } from './state.js';
 import { focusedLayer, onFocusedLayer, onShownFloor, shortLayer, syncFloor } from './maps.js';
 import { notify } from './api.js';
 import { colors, kindColor } from './theme.js';
-import { emit } from './extensions.js';
+import { drawMarkers } from './markers.js';
+import { cutLabel, inCut } from './segments.js';
 
 // ---------- 地图坐标与编辑 ----------
 
@@ -45,7 +46,7 @@ function visibleRoutePoints() {
   const route = shownRoute();
   const out = [];
   if (!route) return out;
-  route.points.forEach((p, index) => {
+  viewPoints(route).forEach((p, index) => {
     if (!onShownFloor(p.layer)) return;
     const s = globalToScreen(p.x, p.y);
     if (s) out.push({ index: index, p: p, s: s });
@@ -112,9 +113,10 @@ function hitSegment(mx, my) {
   if (!route) return null;
   let best = null;
   let bestDist = LINE_HIT_RADIUS;
-  for (let i = 1; i < route.points.length; i++) {
-    const a = route.points[i - 1];
-    const b = route.points[i];
+  const points = viewPoints(route);
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1];
+    const b = points[i];
     if (!onShownFloor(a.layer) || !onShownFloor(b.layer)) continue;
     if (!onFocusedLayer(a.layer) && !onFocusedLayer(b.layer)) continue;
     const sa = globalToScreen(a.x, a.y);
@@ -152,7 +154,7 @@ function drawPointNumber(order, x, y) {
 }
 
 function drawSpawns() {
-  emit('layers', {ctx, state});
+  drawMarkers();
   const rect = wrap.getBoundingClientRect();
   spawnsOnMap(state.activeMap).filter(s => onShownFloor(s.layer)).forEach(s => {
     const xy = globalToScreen(s.x, s.y);
@@ -182,7 +184,8 @@ function drawSpawns() {
     ctx.font = '12px "Microsoft YaHei UI", sans-serif';
     const w = ctx.measureText(s.name).width + 16;
     const lx = Math.min(rect.width - w - 6, Math.max(6, x - w / 2));
-    const ly = y + 14;
+    if (x < 0 || x > rect.width || y < 0 || y > rect.height) { ctx.restore(); return; }
+    const ly = y + 70 < rect.height ? y + 46 : y - 64;
     ctx.fillStyle = active ? colors['warning-bg'] : colors.surface;
     ctx.strokeStyle = active ? colors['warning-border'] : colors.border;
     ctx.lineWidth = 1;
@@ -229,7 +232,7 @@ function draw() {
 
   const route = state.recording ? null : shownRoute();
   if (route) {
-    const pts = route.points
+    const pts = viewPoints(route)
       .map((p, i) => ({ p, order: i + 1 }))
       .filter(it => onShownFloor(it.p.layer));
     // 相邻点连成折线。跨层的一段（上下楼）画虚线；只看一层时，两端都不在这层的连线变淡。
@@ -237,12 +240,13 @@ function draw() {
       const a = pts[i - 1], b = pts[i];
       const sa = globalToScreen(a.p.x, a.p.y);
       const sb = globalToScreen(b.p.x, b.p.y);
-      if (!sa || !sb) continue;
+      if (!sa || !sb || b.order !== a.order + 1) continue;
       ctx.save();
       if (a.p.layer !== b.p.layer) ctx.setLineDash([6, 5]);
       ctx.globalAlpha = onFocusedLayer(a.p.layer) || onFocusedLayer(b.p.layer) ? 1 : 0.25;
-      ctx.strokeStyle = colors.path;
-      ctx.lineWidth = 1.5;
+      const highlight = inCut(a.order - 1) && inCut(b.order - 1);
+      ctx.strokeStyle = highlight ? '#00ddea' : colors.path;
+      ctx.lineWidth = highlight ? 5 : 2.4;
       ctx.beginPath();
       ctx.moveTo(sa[0], sa[1]);
       ctx.lineTo(sb[0], sb[1]);
@@ -252,29 +256,52 @@ function draw() {
     // 选中点最后画，几个点叠在一起时它在最上面。
     const ordered = pts.filter(it => it.order - 1 !== state.selectedPoint)
       .concat(pts.filter(it => it.order - 1 === state.selectedPoint));
+    const labels = [];
     ordered.forEach(it => {
       const s = globalToScreen(it.p.x, it.p.y);
       if (!s) return;
       ctx.globalAlpha = onFocusedLayer(it.p.layer) ? 1 : 0.3;
-      if (it.order - 1 === state.selectedPoint) {
+      const i = it.order - 1;
+      const selected = i === state.selectedPoint;
+      if (selected || inCut(i)) {
         ctx.beginPath();
         ctx.arc(s[0], s[1], 12, 0, Math.PI * 2);
-        ctx.strokeStyle = colors.marker;
+        ctx.strokeStyle = inCut(i) ? '#00ddea' : colors.marker;
         ctx.lineWidth = 2.5;
         ctx.stroke();
       }
       ctx.beginPath();
-      ctx.arc(s[0], s[1], 7, 0, Math.PI * 2);
+      ctx.arc(s[0], s[1], selected ? 7 : 5, 0, Math.PI * 2);
       ctx.fillStyle = colors[kindColor(it.p.kind)];
       ctx.fill();
-      drawPointNumber(it.order, s[0] + 10, s[1] - 8);
+      const first = i === 0 && !route.spawn_id && route.role !== 'room';
+      const tag = state.dragMoved && selected ? '('+it.p.x+', '+it.p.y+')' : cutLabel(i) || (first ? '自定义起点' : '');
+      const gap = Math.max(14,44 - 8 * state.scale);
+      if (selected || tag || !i || state.scale > 3 || labels.every(([x,y]) => Math.hypot(x-s[0],y-s[1]) > gap)) {
+        labels.push(s);
+        drawPointNumber(it.order, s[0] + 8, s[1] - 6);
+      }
+      if (tag) {
+        ctx.save();
+        ctx.font = 'bold 12px Microsoft YaHei UI';
+        const width = ctx.measureText(tag).width + 14;
+        const x = s[0] + width + 28 < rect.width ? s[0] + 23 : s[0] - width - 23;
+        const y = Math.max(2, Math.min(rect.height - 23, s[1] - 10));
+        ctx.fillStyle = cutLabel(i) ? '#43f2fc' : colors.spawn;
+        ctx.beginPath();
+        ctx.roundRect(x,y,width,21,6);
+        ctx.fill();
+        ctx.fillStyle = '#152334';
+        ctx.fillText(tag,x+7,y+15);
+        ctx.restore();
+      }
       ctx.globalAlpha = 1;
     });
   }
 
   // 插入模式：从锚点拉一条跟着鼠标走的虚线，提示下一个点会落在哪
-  if (state.insertAfter >= 0 && route && state.mouseMap) {
-    const anchor = route.points[state.insertAfter];
+  if ((state.drawing || state.insertAfter >= 0) && route && state.mouseMap) {
+    const anchor = state.drawing ? route.points.at(-1) : route.points[state.insertAfter];
     if (anchor && onShownFloor(anchor.layer)) {
       const sa = globalToScreen(anchor.x, anchor.y);
       const mp = globalToScreen(state.mouseMap[0], state.mouseMap[1]);
@@ -372,27 +399,11 @@ function draw() {
 // 地图左上角的状态行；鼠标移动时只刷新这一行，不重画地图。
 function renderHud() {
   const route = state.recording ? null : shownRoute();
-  const spawn = getSpawn(state.activeSpawnId);
-  const focus = focusedLayer();
-  const cursor = state.hoverMap ? ' · 光标 (' + state.hoverMap[0] + ', ' + state.hoverMap[1] + ')' : '';
-  if (state.recording) {
-    hud.textContent = '录制中 · 1 途径点 2 电子保险箱 3 机械保险箱 4 普通箱子 5 门 6 电梯 7 房卡门 · 退格 删上一个点';
-  } else if (state.dragPoint >= 0 && state.dragMoved && route && route.points[state.dragPoint]) {
-    const p = route.points[state.dragPoint];
-    hud.textContent = '拖动第 ' + (state.dragPoint + 1) + ' 点 → (' + p.x + ', ' + p.y + ')';
-  } else if (state.insertAfter >= 0) {
-    hud.textContent = '插入模式 · 点击地图落下第 ' + (state.insertAfter + 2) + ' 点（途径点） · Esc 取消' + cursor;
-  } else {
-    const mode = !route ? '未选择路线'
-      : canEdit() ? '拖点移动 · 点连线插点 · 方向键微调 · Del 删点 · Ctrl+Z 撤销'
-        : isCustom(route) ? busyReason() : '默认路线只读';
-    const only = !state.followLayer ? '' : focus ? ' · 只看 ' + shortLayer(focus) : ' · 只看当前层：先选一个节点';
-    const floor = state.activeFloor ? ' · ' + state.activeFloor : '';
-    hud.textContent = state.activeMap + floor + cursor + only
-      // 房间入口锚点的名称已带「入口」，不再加「出生点」前缀。
-      + (spawn && spawn.map_id === state.activeMap ? ' · ' + (spawn.isRoom ? '' : '出生点 ') + spawn.name : '')
-      + ' · ' + mode;
-  }
+  if ($('zoom')) $('zoom').textContent = Math.round(state.scale*100)+'%';
+  const p = route && viewPoints(route)[state.selectedPoint];
+  const cursor = state.hoverMap ? ' · ('+state.hoverMap.join(', ')+')' : '';
+  const mode = state.drawing ? '连续画点 · Esc 结束' : state.insertAfter >= 0 ? '插入途经点 · Esc 取消' : state.activeMap;
+  hud.textContent = mode + cursor + (p ? ' · 点位 '+(state.selectedPoint+1)+' · '+shortLayer(p.layer)+' · ('+p.x+', '+p.y+')' : '');
 }
 
 export { toMapCanvas, toGlobal, globalToScreen, localMouse, hitPoint, pressPoint, cycleOverlap, clampToMap, hitSpawn, hitSegment, draw, renderHud };

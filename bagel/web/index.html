@@ -14,37 +14,52 @@
 </head>
 <body>
 <header id="topBar">
-  <button id="btnCreate" class="primary">新增路线</button>
-  <button id="btnRecord">录制路线</button>
+  <button id="foldLeft" title="折叠或展开路线树">◧</button>
+  <strong id="routeSummary">贝果路线编辑器</strong>
+  <span id="topStatus" class="top-status" role="status">载入中…</span>
+  <button id="btnRecord">录制路线</button><button id="btnStopRecord" hidden>停止录制</button>
   <button id="btnManage">路线管理</button>
-  <button id="btnStopRecord" disabled>停止录制</button>
-  <button id="btnStopTrial" class="danger" hidden>停止试跑</button>
-  <span id="topStatus" class="top-status" title="载入中…">载入中…</span>
-  <div id="keyHints" class="key-hints"></div>
+  <button id="trialStart">▷ 试跑</button><button id="locate">⊕ 单次定位</button>
+  <button id="pack">导入 / 导出路线包</button>
+  <button id="undoButton" title="撤销（Ctrl+Z）" disabled>↶</button><button id="redoButton" title="重做（Ctrl+Y）" disabled>↷</button>
+  <button id="saveButton" title="保存（Ctrl+S）" disabled>保存</button>
+  <button id="theme" title="切换亮暗主题">◐</button><button id="foldRight" title="折叠或展开点位清单">◨</button>
 </header>
+<div id="keyHints" class="key-hints" hidden></div>
 <div id="workspace">
-<div id="left">
-  <div id="mapTabs"></div>
-  <div id="canvasWrap"><canvas id="map"></canvas></div>
-  <div id="hud">载入中…</div>
-</div>
-<div id="right">
-  <div class="section" id="routeSection">
-    <div class="sectionHead"><span>出生点与路线</span><span class="hint" id="routeCount"></span></div>
+  <aside id="routeSection">
+    <div class="strip" id="mapChoice"></div>
+    <div class="strip"><button id="routesTab">完整路线</button><button id="partsTab">共用 / 室内路段</button></div>
+    <div class="strip"><input type="search" id="search" placeholder="搜索出生点或路线"><button id="btnCreate" class="primary">＋ 新建</button></div>
     <div id="routeList"></div>
-  </div>
-  <div class="section" id="detailSection">
-    <div class="sectionHead"><span>路线内容</span><span class="hint" id="detailHint"></span></div>
-    <div id="routeSummary"></div>
+  </aside>
+  <main id="left">
+    <div class="strip" id="tools">
+      <button id="markerEye" title="显示或隐藏参考标记">◉</button><button id="filters">参考标记</button>
+      <select id="region" title="所在区域"></select><button id="drawMode">✎ 画点</button>
+      <div id="mapTabs"></div>
+    </div>
+    <div id="canvasWrap"><canvas id="map"></canvas></div>
+    <section id="markerPanel" class="popup" hidden></section>
+    <section id="markerCard" class="popup" hidden></section>
+    <section id="cutBar" hidden>
+      <div class="strip"><strong id="cutRange"></strong><button id="resetStart">重选起点</button><button id="resetEnd">重选终点</button><button id="cancelCut">取消</button></div>
+      <div class="strip"><input id="cutName" maxlength="40" placeholder="共用路段名称"><label><input type="checkbox" id="linkCut">关联当前路线</label><button id="finishCut" class="primary">确认截取</button></div>
+    </section>
+    <div id="positionBar" class="strip" hidden></div>
+    <pre id="trialLogs" hidden></pre>
+    <div class="strip" id="trialBar" hidden><strong id="phase"></strong><progress></progress><span id="lastLog"></span><button id="showLogs">日志</button><button id="btnStopTrial" class="danger">停止试跑</button></div>
+    <div id="hud"></div>
+  </main>
+  <aside id="right">
+    <div class="strip"><strong id="detailHint"></strong><button id="chain">共用路段</button><button id="back" hidden>返回原路线</button><span id="saveStatus"></span></div>
     <div id="detailList"></div>
-    <fieldset id="nodeForm" class="node-form"></fieldset>
-    <div class="save-bar"><span id="saveStatus"></span><button id="undoButton" class="small" title="撤销（Ctrl+Z）" disabled>撤销</button><button id="redoButton" class="small" title="重做（Ctrl+Y 或 Ctrl+Shift+Z）" disabled>重做</button><button id="saveButton" class="primary" disabled>保存</button></div>
-  </div>
+    <fieldset id="nodeForm"></fieldset>
+  </aside>
 </div>
-</div>
-<div id="pointMenu"></div>
-<div id="modalBackdrop" class="modal-backdrop" hidden><div class="modal" id="modal" role="dialog" aria-modal="true"></div></div>
-<div id="toast" class="toast" role="status" hidden></div>
+<div id="pointMenu" class="popup" hidden></div>
+<dialog id="modal"></dialog>
+<div id="toast" role="status" hidden></div>
 <script type="module" src="/web/js/main.js"></script>
 </body>
 </html>

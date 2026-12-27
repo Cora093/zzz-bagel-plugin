@@ -1,0 +1,299 @@
+"""设置页的快捷配置、路线启停和路线包。"""
+from __future__ import annotations
+
+from pathlib import Path
+from uuid import uuid4
+
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    CheckBox,
+    ComboBox,
+    MessageBox,
+    MessageBoxBase,
+    PushButton,
+    ScrollArea,
+    SimpleCardWidget,
+    StrongBodyLabel,
+    TransparentPushButton,
+)
+
+from ..route.route_model import BagelRouteRef
+from ..route.route_pack import export_pack, import_pack, preview_pack
+from ..route.route_presets import BagelPresetManager
+from ..route.route_store import BagelRouteConfigError, BagelRouteStore
+
+_ERRORS = (BagelRouteConfigError, OSError, ValueError)
+
+
+class BuyConfirmation(MessageBoxBase):
+    def __init__(self, message: str, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.keep_off = False
+        self.viewLayout.addWidget(StrongBodyLabel('确认自动买卡', self))
+        detail = BodyLabel(message, self)
+        detail.setWordWrap(True)
+        self.viewLayout.addWidget(detail)
+        self.yesButton.setText('开启买卡并应用')
+        self.off_button = PushButton('仅应用预设但保持关闭买卡', self)
+        self.off_button.clicked.connect(self._apply_without_buying)
+        self.buttonLayout.insertWidget(1, self.off_button)
+        self.cancelButton.setText('取消')
+        self.widget.setMinimumWidth(620)
+        self.cancelButton.setFocus()
+
+    def _apply_without_buying(self) -> None:
+        self.keep_off = True
+        self.accept()
+
+
+class RouteSettings(SimpleCardWidget):
+    applied = Signal()
+    routes_changed = Signal()
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.manager: BagelPresetManager | None = None
+        self._ids: list[str | None] = []
+        self._rows: list[dict] = []
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 10, 18, 10)
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        row.addWidget(StrongBodyLabel('快捷配置', self))
+        self.description = CaptionLabel(self)
+        self.description.setWordWrap(True)
+        row.addWidget(self.description, 1)
+        self.modified = BodyLabel('已修改', self)
+        row.addWidget(self.modified)
+        self.reset = PushButton('重置为预设默认', self)
+        self.reset.clicked.connect(lambda: self._apply(reset=True))
+        row.addWidget(self.reset)
+        self.combo = ComboBox(self)
+        self.combo.setMinimumWidth(240)
+        self.combo.currentIndexChanged.connect(self._select)
+        row.addWidget(self.combo)
+        layout.addLayout(row)
+        self.notice = QWidget(self)
+        banner = QHBoxLayout(self.notice)
+        banner.setContentsMargins(0, 0, 0, 0)
+        banner.addWidget(CaptionLabel('正在使用官方预设，原自定义配置已自动保留。', self.notice))
+        banner.addStretch()
+        self.restore = TransparentPushButton('切回自由配置', self.notice)
+        self.restore.clicked.connect(lambda: self._apply())
+        banner.addWidget(self.restore)
+        layout.addWidget(self.notice)
+
+        self.summary = SimpleCardWidget(parent)
+        contents = QVBoxLayout(self.summary)
+        contents.setContentsMargins(18, 8, 18, 8)
+        header = QHBoxLayout()
+        header.setSpacing(14)
+        header.addWidget(StrongBodyLabel('启用路线摘要', self.summary))
+        self.count = CaptionLabel(self.summary)
+        header.addWidget(self.count, 1)
+        self.expand = TransparentPushButton('展开', self.summary)
+        self.expand.setCheckable(True)
+        self.expand.toggled.connect(self._show_rows)
+        header.addWidget(self.expand)
+        contents.addLayout(header)
+        self.body = QWidget(self.summary)
+        self.list_layout = QVBoxLayout(self.body)
+        self.list_layout.setContentsMargins(0, 0, 0, 0)
+        contents.addWidget(self.body)
+        self.body.hide()
+
+    def bind(self, config, store: BagelRouteStore) -> None:
+        self.manager = BagelPresetManager(config, store)
+        self.expand.setChecked(False)
+        self._ids.clear()
+
+    def refresh(self) -> None:
+        if self.manager is None:
+            return
+        config = self.manager.config
+        self.summary.setVisible(not config.is_rally)
+        try:
+            choices = self.manager.choices()
+            self._rows = self.manager.route_summary() if not config.is_rally else []
+        except _ERRORS as exc:
+            self.description.setText(str(exc))
+            self.combo.setEnabled(False)
+            self.summary.hide()
+            self.notice.hide()
+            self.modified.hide()
+            self.reset.hide()
+            return
+        self.combo.setEnabled(True)
+        presets = choices['presets']
+        active = choices['active_preset_id']
+        with QSignalBlocker(self.combo):
+            if not self._ids:
+                self.combo.clear()
+                for item in presets:
+                    self.combo.addItem(item['name'])
+                    self._ids.append(item['id'])
+            index = self._ids.index(active) if active in self._ids else 0
+            self.combo.setCurrentIndex(index)
+        meta = presets[index].get('meta', {})
+        self.description.setText(' · '.join([meta.get('summary', '使用当前自定义设置'), *meta.get('tags', [])]))
+        self.notice.setVisible(active is not None)
+        self.modified.setVisible(choices['modified'])
+        self.reset.setVisible(choices['modified'])
+        count = sum(row['active'] for row in self._rows)
+        mode = '开房卡' if config.is_keycard else '跑刀'
+        self.count.setText(f'{config.map_name} · {mode}    已启用 {count} / {len(self._rows)} 条路线')
+        self._show_rows(self.expand.isChecked())
+
+    def _show_rows(self, expanded: bool) -> None:
+        self.expand.setText('收起' if expanded else '展开')
+        self.body.setVisible(expanded)
+        if not expanded:
+            return
+        while self.list_layout.count():
+            widget = self.list_layout.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
+        for row in self._rows:
+            check = CheckBox(f'{row["name"]} · {row["points"]} 点', self.body)
+            check.setChecked(row['active'])
+            ref = BagelRouteRef.from_dict(row['ref'])
+            check.clicked.connect(lambda checked, ref=ref: self._toggle(ref, checked))
+            self.list_layout.addWidget(check)
+
+    def _toggle(self, ref: BagelRouteRef, enabled: bool) -> None:
+        try:
+            self.manager.set_enabled(ref, enabled)
+        except _ERRORS as exc:
+            MessageBox('无法更改启用路线', str(exc), self.window()).exec()
+            self.refresh()
+            return
+        self.routes_changed.emit()
+
+    def _select(self, index: int) -> None:
+        if 0 <= index < len(self._ids):
+            self._apply(self._ids[index])
+
+    def _apply(self, preset_id: str | None = None, *, reset: bool = False) -> None:
+        manager = self.manager
+        if manager is None:
+            return
+
+        def apply(**options):
+            return manager.reset(**options) if reset else manager.apply(preset_id, **options)
+
+        try:
+            result = apply()
+            if result.needs_confirmation:
+                box = BuyConfirmation(result.message, self.window())
+                if not box.exec() or self.manager is not manager:
+                    self.refresh()
+                    return
+                apply(confirm_auto_buy=not box.keep_off, keep_auto_buy_off=box.keep_off)
+        except _ERRORS as exc:
+            MessageBox('无法应用快捷配置', str(exc), self.window()).exec()
+            self.refresh()
+            return
+        self.applied.emit()
+
+    def open_pack(self) -> None:
+        if not self.manager:
+            return
+        try:
+            dialog = PackDialog(self.manager.store, self.window())
+            dialog.exec()
+            if dialog.imported:
+                self.routes_changed.emit()
+        except _ERRORS as exc:
+            MessageBox('无法打开路线包', str(exc), self.window()).exec()
+
+
+class PackDialog(MessageBoxBase):
+    def __init__(self, store: BagelRouteStore, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.store = store
+        self.imported = False
+        self.entries = []
+        self.viewLayout.addWidget(StrongBodyLabel('导入 / 导出路线包', self))
+        self.viewLayout.addWidget(CaptionLabel('选择要导出的路线，已启用路线默认勾选。', self))
+        scroll = ScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFixedHeight(min(390, max(180, parent.height() - 270)))
+        contents = QWidget()
+        column = QVBoxLayout(contents)
+        catalog = store.load_catalog(read_only=True)
+        for route in catalog.all_routes():
+            check = CheckBox(f'{route.map_id} · {route.name}', contents)
+            check.setChecked(catalog.is_active(route))
+            column.addWidget(check)
+            self.entries.append((check, route.ref))
+        scroll.setWidget(contents)
+        self.viewLayout.addWidget(scroll)
+        self.open_button = PushButton('导入文件', self)
+        self.open_button.clicked.connect(self._import)
+        self.buttonLayout.insertWidget(0, self.open_button)
+        self.yesButton.setText('导出所选')
+        self.cancelButton.setText('关闭')
+        self.widget.setMinimumWidth(520)
+
+    def validate(self) -> bool:
+        refs = [ref for check, ref in self.entries if check.isChecked()]
+        if not refs:
+            MessageBox('请选择路线', '至少勾选一条路线。', self).exec()
+            return False
+        path, _ = QFileDialog.getSaveFileName(self, '导出路线包', '我的路线.bagelpack.json', '路线包 (*.bagelpack.json)')
+        if not path:
+            return False
+        if not path.lower().endswith('.bagelpack.json'):
+            path += '.bagelpack.json'
+        try:
+            raw = export_pack(self.store, refs, pack_id='bagel_' + uuid4().hex, name='我的路线')
+            Path(path).write_text(raw, encoding='utf-8')
+        except _ERRORS as exc:
+            MessageBox('无法导出路线包', str(exc), self).exec()
+            return False
+        return True
+
+    def _import(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, '导入路线包', '', '路线包 (*.bagelpack.json)')
+        if not path:
+            return
+        try:
+            with Path(path).open('rb') as stream:
+                raw = stream.read(4 * 1024 * 1024 + 1)
+            pack = preview_pack(self.store, raw)
+            preview = MessageBoxBase(self)
+            preview.widget.setMinimumWidth(460)
+            preview.viewLayout.addWidget(StrongBodyLabel('路线包预览', preview))
+            details = BodyLabel(preview)
+            details.setTextFormat(Qt.TextFormat.PlainText)
+            details.setWordWrap(True)
+            details.setText(f'{pack["name"]} · {pack["version"]}\n{"、".join(pack["map_ids"])}\n{pack["meta"].get("summary", "")}')
+            scroll = ScrollArea(preview)
+            scroll.setWidgetResizable(True)
+            scroll.setFixedHeight(220 if pack['conflicts'] else 100)
+            scroll.setWidget(details)
+            preview.viewLayout.addWidget(scroll)
+            strategy = ComboBox(preview)
+            if pack['conflicts']:
+                conflicts = pack['conflicts']
+                preview.viewLayout.addWidget(BodyLabel(f'发现 {len(conflicts)} 项冲突', preview))
+                names = '\n'.join(f'{item["name"]} → {item["existing_name"]}' for item in conflicts)
+                details.setText(f'{details.text()}\n{names}')
+                strategy.addItems(['另存副本', '覆盖自定义', '跳过'])
+                strategy.setCurrentIndex(-1)
+                strategy.setPlaceholderText('请选择冲突处理方式')
+                preview.yesButton.setEnabled(False)
+                strategy.currentIndexChanged.connect(lambda index: preview.yesButton.setEnabled(index >= 0))
+                preview.viewLayout.addWidget(strategy)
+            preview.yesButton.setText('确认导入')
+            if not preview.exec():
+                return
+            conflict = ('rename', 'overwrite', 'skip')[max(0, strategy.currentIndex())]
+            import_pack(self.store, raw, conflict=conflict)
+            self.imported = True
+            self.accept()
+        except _ERRORS as exc:
+            MessageBox('无法导入路线包', str(exc), self).exec()

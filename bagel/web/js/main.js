@@ -1,14 +1,18 @@
-import { DRAG_THRESHOLD, MAX_SCALE, canEdit, hasUnsavedEdits, hud, state, wrap } from './state.js';
+import { $, DRAG_THRESHOLD, MAX_SCALE, canEdit, savedRoute, hud, state, wrap } from './state.js';
 import { clampToMap, cycleOverlap, draw, globalToScreen, hitPoint, hitSegment, hitSpawn, localMouse, pressPoint, renderHud, toGlobal } from './canvas.js';
-import { afterEdit, cancelInsert, deletePoint, hidePointMenu, insertPointAfter, isTypingTarget, nudgePoint, pointMenu, renderAll, renderDetail, showPointMenu } from './point_editor.js';
-import { bindMapCallbacks, boot, buildMapComposites, focusedLayer, mapsReady, onFocusedLayer, resizeCanvas } from './maps.js';
+import { afterEdit, choosePoint, cancelInsert, deletePoint, hidePointMenu, insertPointAfter, isTypingTarget, nudgePoint, pointMenu, renderAll, renderDetail, showPointMenu } from './point_editor.js';
+import { bindMapCallbacks, boot, buildMapComposites, centerPoint, layerKey, layersOfMap, mapsReady, onShownFloor, resizeCanvas, shortLayer } from './maps.js';
 import { bindDraftCallbacks, guardUnsaved, recordHistory, redoEdit, saveDraft, undoEdit } from './draft.js';
-import { bindListRender, requestToggle, selectMap, selectRoute, selectSpawn, spawnOptions } from './route_list.js';
-import { bindModalActions, closeModal, modalOpen, openCreateRoute, openManage, openRecordDialog, showModal } from './modal.js';
-import { bindThemeRedraw } from './theme.js';
-import { AUTH_TOKEN, DEFAULT_KEY_HINTS, call, renderKeyHints, setTopStatus, syncTopBar } from './api.js';
-import { emit } from './extensions.js';
-import { connectEvents } from './events.js';
+import { bindListCallbacks, renderRouteList, selectMap, selectRoute, selectSpawn } from './route_list.js';
+import { openCreateRoute, openManage, openRecordDialog } from './modal.js';
+import { applyTheme, bindThemeRedraw } from './theme.js';
+import { AUTH_TOKEN, DEFAULT_KEY_HINTS, call, notify, renderKeyHints, setTopStatus, syncTopBar } from './api.js';
+import { modalOpen } from './dialogs.js';
+import { startTrial } from './trial.js';
+import { bindSegmentCallbacks, manageChain, pickCut } from './segments.js';
+import { bindMarkers, hitMarker, markerCard } from './markers.js';
+import { packs } from './packs.js';
+import { connectEvents, initialState } from './events.js';
 
 // 先装配跨模块操作，再监听输入和建立 SSE 连接。
 bindThemeRedraw(() => {
@@ -16,70 +20,64 @@ bindThemeRedraw(() => {
   draw();
 });
 bindMapCallbacks({ draw, globalToScreen, hidePointMenu, renderAll, selectMap });
-bindDraftCallbacks({ afterEdit, renderAll, closeModal, showModal });
-bindModalActions({ requestToggle, selectRoute, spawnOptions });
-bindListRender(renderAll);
+bindMarkers({ insertPointAfter, draw, globalToScreen });
+bindListCallbacks({ openManage, renderAll });
+bindDraftCallbacks({ selectRoute, afterEdit, renderAll });
+bindSegmentCallbacks({ cancelInsert, renderAll });
 
-wrap.addEventListener('mousedown', (e) => {
-  if (e.button !== 0) return;
-  const [mx, my] = localMouse(e);
+function layerAt(x,y,previous) {
+  if (state.region && onShownFloor(state.region)) return state.region;
+  const layers = layersOfMap(state.activeMap).map(layerKey).filter(onShownFloor);
+  const hits = layers.filter(key => {
+    const [ox,oy] = state.byName[key].origin;
+    return state.layerCanvases[key].getContext('2d').getImageData(x-ox,y-oy,1,1).data[3];
+  });
+  return hits.includes(previous) ? previous : hits[0] || (layers.includes(previous) ? previous : layers[0]);
+}
+
+wrap.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  const hit = hitPoint(...localMouse(e));
+  if (hit >= 0) showPointMenu(hit,e.clientX,e.clientY);
+  else cancelInsert();
+});
+wrap.addEventListener('dblclick',e => {
+  if (!canEdit() || state.drawing || hitPoint(...localMouse(e)) >= 0) return;
+  const seg = hitSegment(...localMouse(e));
+  if (seg && seg.index < state.draft.points.length-1) insertPointAfter(seg.index,seg.x,seg.y,seg.layer);
+});
+wrap.addEventListener('mousedown', e => {
+  if (e.button !== 0 && e.button !== 1) return;
+  const [mx,my] = localMouse(e);
   hidePointMenu();
-
-  if (canEdit()) {
-    // 插入模式：点地图落点，不进入拖动
-    if (state.insertAfter >= 0) {
-      const g = toGlobal(mx, my);
-      if (g) {
-        const at = insertPointAfter(state.insertAfter, g[0], g[1], focusedLayer());
-        state.insertAfter = -1;
-        state.selectedPoint = at;
-        afterEdit();
-      }
+  $('markerCard').hidden = true;
+  if (e.button === 0 && !state.recording) {
+    if (canEdit() && (state.drawing || state.insertAfter >= 0)) {
+      const [x,y] = toGlobal(mx,my);
+      const index = state.drawing ? state.draft.points.length-1 : state.insertAfter;
+      const previous = state.draft.points[index]?.layer;
+      const layer = layerAt(x,y,previous);
+      if (previous && layer !== previous) notify('切换至 ' + shortLayer(layer));
+      insertPointAfter(index,x,y,layer);
       return;
     }
-    const hit = pressPoint(mx, my);
-    if (hit >= 0 && !onFocusedLayer(state.draft.points[hit].layer)) {
-      state.selectedPoint = hit;
-      renderDetail();
-      draw();
-      return;
-    }
+    const hit = pressPoint(mx,my);
     if (hit >= 0) {
-      const p = state.draft.points[hit];
+      if (state.cut) return pickCut(hit);
+      const p = state.draft?.points[hit];
+      if (!canEdit() || !p) return choosePoint(cycleOverlap(hit));
       state.dragPoint = hit;
       state.dragMoved = false;
-      state.dragOrigin = { mx, my, x: p.x, y: p.y };
-      state.selectedPoint = hit;
-      draw();
+      state.dragOrigin = {mx,my,x:p.x,y:p.y};
+      choosePoint(hit);
       return;
     }
-    // 点在线上就插一个途径点，不然就是平移底图
-    const seg = hitSegment(mx, my);
-    if (seg) {
-      const at = insertPointAfter(seg.index, seg.x, seg.y, seg.layer);
-      state.selectedPoint = at;
-      afterEdit();
-      return;
-    }
-  } else if (!state.recording) {
-    let hit = pressPoint(mx, my);
-    if (hit >= 0) {
-      hit = cycleOverlap(hit);
-      state.selectedPoint = hit;
-      renderDetail();
-      draw();
-      return;
-    }
+    const marker = hitMarker(mx,my);
+    if (!state.cut && marker) return markerCard(marker);
+    const spawn = hitSpawn(mx,my);
+    if (spawn && !state.cut) return guardUnsaved(() => selectSpawn(spawn.spawn_id));
   }
-
-  if (!state.recording) {
-    const spawn = hitSpawn(mx, my);
-    if (spawn && spawn.spawn_id !== state.activeSpawnId) {
-      guardUnsaved(() => selectSpawn(spawn.spawn_id));
-      return;
-    }
-  }
-
+  state.autoFit = false;
   state.dragging = true;
   state.dragStart = [e.clientX - state.offsetX, e.clientY - state.offsetY];
   wrap.classList.add('dragging');
@@ -102,13 +100,15 @@ wrap.addEventListener('mousemove', (e) => {
       o.x + Math.round((mx - o.mx) / state.scale),
       o.y + Math.round((my - o.my) / state.scale)
     );
+    $('pointX').value = p.x;
+    $('pointY').value = p.y;
     state.draft.revision++;
     draw();
     return;
   }
 
   state.hoverMap = toGlobal(mx, my);
-  if (state.insertAfter >= 0) {
+  if (state.drawing || state.insertAfter >= 0) {
     state.mouseMap = state.hoverMap;
     draw();
     return;
@@ -139,7 +139,7 @@ window.addEventListener('mouseup', (e) => {
       state.selectedPoint = index;
       renderDetail();
       draw();
-      showPointMenu(index, e.clientX, e.clientY);
+
     }
     return;
   }
@@ -162,7 +162,9 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Escape') {
-    if (modalOpen()) { closeModal(); return; }
+    if (modalOpen()) return;
+    if (state.cut) return $('cancelCut').click();
+    $('markerCard').hidden = $('markerPanel').hidden = $('positionBar').hidden = true;
     cancelInsert();
     hidePointMenu();
     return;
@@ -199,7 +201,7 @@ window.addEventListener('keydown', (e) => {
 wrap.addEventListener('mouseleave', () => {
   state.hoverMap = null;
   renderHud();
-  if (state.insertAfter >= 0) {
+  if (state.drawing || state.insertAfter >= 0) {
     state.mouseMap = null;
     draw();
   }
@@ -226,19 +228,67 @@ wrap.addEventListener('wheel', (e) => {
   draw();
 }, { passive: false });
 
-window.addEventListener('resize', resizeCanvas);
-window.addEventListener('beforeunload', (e) => {
-  if (hasUnsavedEdits()) {
-    e.preventDefault();
-    e.returnValue = '';
-  }
+new ResizeObserver(resizeCanvas).observe(wrap);
+let lastClick;
+$('detailList').addEventListener('click', e => {
+  const point = e.target.closest('.point');
+  if (!point || state.cut || state.recording) return;
+  const i = Number(point.dataset.index);
+  if (lastClick?.i === i && e.timeStamp - lastClick.time < 400) choosePoint(i,true);
+  lastClick = {i,time:e.timeStamp};
 });
-document.getElementById('saveButton').onclick = () => saveDraft();
+$('theme').onclick = () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+$('foldLeft').onclick = () => { $('routeSection').hidden = !$('routeSection').hidden; };
+$('foldRight').onclick = () => { $('right').hidden = !$('right').hidden; };
+$('search').oninput = renderRouteList;
+$('routesTab').onclick = () => { state.partsTab = false; renderRouteList(); };
+$('partsTab').onclick = () => { state.partsTab = true; renderRouteList(); };
+$('drawMode').onclick = () => {
+  state.drawing = !state.drawing;
+  state.insertAfter = -1;
+  renderDetail();
+  draw();
+};
+$('pack').onclick = () => guardUnsaved(packs);
+$('chain').onclick = () => guardUnsaved(() => manageChain(savedRoute()));
+$('back').onclick = () => guardUnsaved(() => selectRoute(state.backKey));
+$('trialStart').onclick = () => startTrial();
+$('locate').onclick = async () => {
+  const route = savedRoute();
+  const draft = state.draft;
+  const result = await call('locate',route?.ref ? {ref:route.ref} : {map_id:state.activeMap});
+  if (!result.ok || savedRoute() !== route || state.draft !== draft) return;
+  const p = result.data;
+  if (state.byName[p.layer]?.map_id !== state.activeMap) return notify('定位地图不一致',true);
+  state.located = p;
+  const bar = $('positionBar');
+  bar.hidden = false;
+  bar.innerHTML = '<strong></strong><button id="place">插入新点</button><button id="move">移动选中点</button><button>取消</button>';
+  bar.firstChild.textContent = shortLayer(p.layer) + ' · ' + p.x + ', ' + p.y;
+  $('place').disabled = !canEdit();
+  if (!draft?.points.length) $('place').textContent = '落第 1 起点';
+  $('place').onclick = () => {
+    const index = draft.points[state.selectedPoint] ? state.selectedPoint : draft.points.length-1;
+    insertPointAfter(index,p.x,p.y,p.layer);
+    bar.hidden = true;
+  };
+  $('move').disabled = !canEdit() || !draft?.points[state.selectedPoint];
+  $('move').onclick = () => {
+    if (!canEdit() || !draft.points[state.selectedPoint]) return;
+    recordHistory();
+    Object.assign(draft.points[state.selectedPoint],p);
+    bar.hidden = true;
+    afterEdit();
+  };
+  bar.lastChild.onclick = () => { state.located = null; bar.hidden = true; renderAll(); };
+  centerPoint(p);
+};
+$('saveButton').onclick = () => saveDraft();
 document.getElementById('undoButton').onclick = () => undoEdit();
 document.getElementById('redoButton').onclick = () => redoEdit();
 document.getElementById('btnCreate').onclick = () => openCreateRoute();
 document.getElementById('btnRecord').onclick = () => openRecordDialog();
-document.getElementById('btnManage').onclick = () => openManage();
+document.getElementById('btnManage').onclick = () => guardUnsaved(() => openManage());
 document.getElementById('btnStopRecord').onclick = async () => {
   if (!state.recording || state.stoppingRecord) return;
   state.stoppingRecord = true;
@@ -249,7 +299,6 @@ document.getElementById('btnStopRecord').onclick = async () => {
     syncTopBar();
   }
 };
-document.getElementById('btnStopTrial').onclick = () => call('test_stop', {});
 
 async function startEditor() {
   renderKeyHints(DEFAULT_KEY_HINTS);
@@ -270,7 +319,7 @@ async function startEditor() {
     hud.textContent = '地图底图载入失败';
     return;
   }
-  emit('pack', {state});
+  try { await initialState(); } catch (error) { notify(error.message,true); }
   connectEvents();
 }
 

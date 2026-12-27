@@ -1,4 +1,4 @@
-import { MAX_SCALE, canvas, ctx, getSpawn, shownRoute, state, wrap } from './state.js';
+import { MAX_SCALE, viewPoints, canvas, ctx, getSpawn, shownRoute, state, wrap } from './state.js';
 import { call } from './api.js';
 import { colors } from './theme.js';
 
@@ -181,7 +181,7 @@ function syncFloor() {
   const floors = floorsOfMap(state.activeMap);
   const before = state.activeFloor;
   const route = shownRoute();
-  const p = route && state.selectedPoint >= 0 ? route.points[state.selectedPoint] : null;
+  const p = route && state.selectedPoint >= 0 ? viewPoints(route)[state.selectedPoint] : null;
   const key = p ? state.selectedKey + '#' + state.selectedPoint + '#' + p.layer : '';
   if (key !== state.floorSyncKey) {
     state.floorSyncKey = key;
@@ -196,7 +196,7 @@ function selectFloor(floor) {
   if (floor === state.activeFloor) return;
   state.activeFloor = floor;
   const route = shownRoute();
-  const p = route && state.selectedPoint >= 0 ? route.points[state.selectedPoint] : null;
+  const p = route && state.selectedPoint >= 0 ? viewPoints(route)[state.selectedPoint] : null;
   if (p && !onShownFloor(p.layer)) {
     state.selectedPoint = -1;
     hidePointMenu();
@@ -215,21 +215,48 @@ function selectFloor(floor) {
 function focusedLayer() {
   if (!state.followLayer) return null;
   const route = shownRoute();
-  const p = route && state.selectedPoint >= 0 ? route.points[state.selectedPoint] : null;
+  const p = route && state.selectedPoint >= 0 ? viewPoints(route)[state.selectedPoint] : null;
   if (p && onShownFloor(p.layer)) state.currentLayer = p.layer;
   return state.currentLayer && onShownFloor(state.currentLayer) ? state.currentLayer : null;
 }
 
 // 完整分层名去掉地图前缀，用于界面显示。
-function shortLayer(name) {
-  const layer = state.byName[name];
-  return layer ? layer.name : name;
-}
+const LAYER_NAMES = {
+  '雅努斯幻境/Custom': '街区与广场（一层主图）',
+  '雅努斯幻境/Custom1_1': '白鸽工地东楼 · 二层',
+  '雅努斯幻境/Custom1_2': '白鸽工地东楼 · 三层',
+  '雅努斯幻境/Custom2_1': '六昏街东侧 · 二层',
+  '雅努斯幻境/Custom2_2': '录像店入口上方 · 二层',
+  '雅努斯幻境/Custom3_1': '工地西楼 · 二层',
+  '雅努斯幻境/Custom3_2': '工地西楼 · 三层',
+  '雅努斯幻境/Custom4_1': '中央广场西/南楼 · 二层',
+  '雅努斯幻境/Custom4_2': '中央广场南楼 · 三层',
+  '雅努斯幻境/Custom4_3': '中央广场南楼 · 顶层',
+  '城郊幻境/Custom4': '无力野人镇 · 一层',
+  '城郊幻境/Custom4_1': '仓储中心 · 二层板房',
+  '城郊幻境/05_1_0': '巴哈姆特仓库 · 外围',
+  '城郊幻境/Custom1_1': '巴哈姆特仓库主楼 · 二层（东）',
+  '城郊幻境/Custom1_2': '巴哈姆特仓库主楼 · 二层（中）',
+  '城郊幻境/03_1_0': '仓库电梯通道',
+  '城郊幻境/Custom3': '风蚀公路 · 一层',
+  '城郊幻境/Custom3_1': '风蚀公路汽车旅馆 · 二层',
+  '城郊幻境/04_1': '公路东侧通道 · 下层',
+  '城郊幻境/04_1_0': '公路东侧通道 · 上层',
+  '城郊幻境/05_1_1': '绮梦沙滩 · 主区',
+  '城郊幻境/Custom2': '绮梦沙滩北部 · 一层',
+  '城郊幻境/Custom2_2': '绮梦沙滩北部 · 二层',
+  '黑水基地/Layer01_1': '能源层 · 主层',
+  '黑水基地/Layer01_2': '能源层 · 检修站 TOPS',
+  '黑水基地/Layer01_3': '能源层 · 夹层（下）',
+  '黑水基地/Layer01_4': '能源层 · 夹层（上）',
+  '黑水基地/Layer02_1': '实验层 · 西区',
+  '黑水基地/Layer02_2': '实验层 · 中东区',
+  '黑水基地/Layer02_3': '实验层 · 北区',
+  '黑水基地/Layer03_1': '阿塔庄园 · 入口区',
+  '黑水基地/Layer03_2': '阿塔庄园 · 主厅',
+};
+function shortLayer(name) { return LAYER_NAMES[name] || name; }
 
-function toggleFollowLayer() {
-  state.followLayer = !state.followLayer;
-  renderAll();
-}
 
 // 只看当前层时，别的层的节点和连线变淡。
 function onFocusedLayer(layerName) {
@@ -283,81 +310,54 @@ async function boot() {
   focusRoute();
 }
 
+export function centerPoint(p, scale = state.scale) {
+  showFloorOf(p.layer);
+  state.autoFit = false;
+  state.scale = scale;
+  const m = state.maps[state.activeMap];
+  state.offsetX = wrap.clientWidth / 2 - (p.x - m.x0) * scale;
+  state.offsetY = wrap.clientHeight / 2 - (p.y - m.y0) * scale;
+  renderMapTabs();
+  draw();
+}
+
 function renderMapTabs() {
-  const box = document.getElementById('mapTabs');
-  box.innerHTML = '';
-  Object.keys(state.maps).forEach(mid => {
-    const el = document.createElement('button');
-    el.className = 'mapTab' + (mid === state.activeMap ? ' active' : '');
-    el.textContent = mid;
-    el.onclick = () => selectMap(mid);
-    box.appendChild(el);
-  });
-  // 有多个楼层的地图一次只显示一个楼层：不同楼层在平面上重叠，叠在一起分不清。
+  const maps = document.getElementById('mapChoice');
+  const tools = document.getElementById('mapTabs');
+  function button(parent, label, handler, on = false) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.classList.toggle('on', on);
+    b.onclick = handler;
+    parent.append(b);
+    return b;
+  }
+  maps.replaceChildren();
+  tools.replaceChildren();
+  for (const id of Object.keys(state.maps)) button(maps, id, () => selectMap(id), id === state.activeMap);
+  const region = document.getElementById('region');
   const floors = floorsOfMap(state.activeMap);
-  if (floors.length > 1) {
-    const group = document.createElement('div');
-    group.className = 'floor-tabs';
-    floors.forEach(floor => {
-      const b = document.createElement('button');
-      b.className = 'small' + (floor === state.activeFloor ? ' on' : '');
-      b.textContent = floor;
-      b.title = '只显示' + floor + '的底图、节点和出生点';
-      b.onclick = () => selectFloor(floor);
-      group.appendChild(b);
-    });
-    box.appendChild(group);
-  }
-  const tools = document.createElement('div');
-  tools.className = 'map-tools';
-  const layers = layersOfMap(state.activeMap).filter(l => (l.floor || '') === state.activeFloor);
-  const locate = document.createElement('button');
-  locate.className = 'small' + (state.tracking ? ' on' : '');
-  locate.textContent = state.tracking ? '停止定位' : '定位';
-  locate.title = state.tracking ? '停止持续定位'
-    : '切到游戏持续定位，实时显示角色的全局坐标与分层；回到编辑器时暂停，再点一下停止';
-  locate.disabled = !state.tracking && (state.recording || state.trial);
-  locate.onclick = toggleTracking;
-  tools.appendChild(locate);
-  if (state.located) {
-    const span = document.createElement('span');
-    span.className = 'located';
-    span.id = 'locatedText';
-    span.textContent = locatedText();
-    span.title = '可以选中复制，也可以点「复制」';
-    tools.appendChild(span);
-    const copy = document.createElement('button');
-    copy.className = 'small';
-    copy.textContent = '复制';
-    copy.title = '把坐标与分层复制到剪贴板';
-    copy.onclick = () => {
-      const text = locatedText();
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).catch(() => {});
-      }
-      call('copy_text', { text });
-    };
-    tools.appendChild(copy);
-  }
-  if (layers.length > 1) {
-    const b = document.createElement('button');
-    b.className = 'small' + (state.followLayer ? ' on' : '');
-    b.textContent = '只看当前层';
-    b.title = '只看选中节点所在的层：同楼层别的层的底图、节点和连线变淡；选到别的层的节点时跟着切过去';
-    b.onclick = toggleFollowLayer;
-    tools.appendChild(b);
-  }
-  [['−', '缩小', () => zoomMap(1 / 1.25)], ['＋', '放大', () => zoomMap(1.25)],
-    ['适应', '显示当前楼层的整张地图', () => { state.autoFit = true; fitMap(); draw(); }],
-    ['看路线', '缩放到当前路线', () => focusRoute()]].forEach(([text, title, fn]) => {
-    const b = document.createElement('button');
-    b.className = 'small';
-    b.textContent = text;
-    b.title = title;
-    b.onclick = fn;
-    tools.appendChild(b);
-  });
-  box.appendChild(tools);
+  const options = floors.map(f => new Option(f || '全部区域', f));
+  for (const l of layersOfMap(state.activeMap)) options.push(new Option(shortLayer(layerKey(l)), layerKey(l)));
+  region.replaceChildren(...options);
+  if (!onShownFloor(state.region)) state.region = '';
+  region.value = state.region || state.activeFloor;
+  region.onchange = () => {
+    const key = region.value;
+    state.region = state.byName[key] ? key : '';
+    selectFloor(state.region ? floorOf(key) : key);
+    state.currentLayer = state.region;
+    state.followLayer = !!state.region;
+    if (state.region) state.selectedPoint = -1;
+    renderAll();
+  };
+  button(tools, state.tracking ? '停止定位' : '跟踪', toggleTracking, state.tracking);
+  if (state.located) button(tools, '复制', () => call('copy_text', {text: locatedText()})).title = locatedText();
+  button(tools, '−', () => zoomMap(0.8));
+  button(tools, '100%', () => zoomMap(1 / state.scale)).id = 'zoom';
+  button(tools, '＋', () => zoomMap(1.25));
+  button(tools, '聚焦', focusRoute);
+  button(tools, '全图', () => { state.autoFit = true; fitMap(); draw(); });
 }
 
 // 把当前楼层的底图范围缩放到视野中间。
@@ -390,7 +390,7 @@ function frameBounds(x0, y0, x1, y1, pad) {
 
 function focusRoute() {
   const route = shownRoute();
-  const pts = route ? route.points.filter(p => onShownFloor(p.layer)) : [];
+  const pts = route ? viewPoints(route).filter(p => onShownFloor(p.layer)) : [];
   if (pts.length) {
     frameBounds(
       Math.min(...pts.map(p => p.x)) - 25, Math.min(...pts.map(p => p.y)) - 25,

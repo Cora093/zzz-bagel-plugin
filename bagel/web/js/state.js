@@ -1,5 +1,5 @@
 const KIND_LABELS = {
-  beacon: '途径点',
+  beacon: '途经点',
   electronic_safe: '电子保险箱',
   electronic_safe_optional: '电子保险箱（概率出现）',
   mechanical_safe: '机械保险箱',
@@ -69,7 +69,8 @@ const state = {
   insertAfter: -1,
   mouseMap: null,
   selectedPoint: -1,
-  manageFilter: 'all',
+  chains: [], anchors: {}, creating: null, drawing: false, cut: null, partsTab: false,
+  backKey: null, region: '',
   // 撤销与重做：只记当前草稿的点位快照，换路线或放弃修改时清空。
   history: null,
   // 拖点：按下时的鼠标位置与点原坐标；移动超过阈值才算拖动。
@@ -132,7 +133,34 @@ const clone = (value) => JSON.parse(JSON.stringify(value));
 
 // ---------- 数据查询 ----------
 
-function routeKey(route) { return route.source + ':' + route.route_id; }
+export const $ = id => document.getElementById(id);
+function routeKey(route) {
+  const ref = route.ref || route;
+  return [ref.kind || 'route', ref.source, ref.id || ref.route_id].join(':');
+}
+export function chainOf(route) {
+  return route?.ref?.kind === 'chain' && state.chains.find(c => c.id === route.ref.id);
+}
+export function partsOf(route) {
+  const chain = chainOf(route);
+  const parts = chain ? chain.segments.map(ref => routeByKey(routeKey(ref))) : [route];
+  if (route.role === 'entry') {
+    const room = state.routes.find(r => isRoomSegment(r) && r.active && r.keycard.room === route.keycard?.room);
+    if (room) parts.push(room);
+  }
+  let start = 0;
+  return parts.map(part => {
+    const end = start + part.points.length - 1;
+    const range = { part, start, end };
+    start = end;
+    return range;
+  });
+}
+export function viewPoints(route) {
+  if (route.role !== 'entry') return route.points;
+  const last = partsOf(route).at(-1).part;
+  return isRoomSegment(last) ? route.points.concat(last.points.slice(1)) : route.points;
+}
 function routeByKey(key) { return state.routes.find(r => routeKey(r) === key) || null; }
 const ROOM_PREFIX = 'keycard_room:';
 // 房间入口锚点的标识前缀，与 Python 侧 room_anchor_id 一致。
@@ -149,7 +177,7 @@ function realSpawnsOnMap(mid) { return state.spawns.filter(s => s.map_id === mid
 function isRoomSegment(r) { return !!r.keycard && r.keycard.segment === 'room'; }
 // 路线在列表里归哪一组：房间段归房间入口，其余归绑定的出生点（入口段也在出生点下）。
 function groupIdOf(r) { return isRoomSegment(r) ? ROOM_PREFIX + r.keycard.room : r.spawn_id; }
-function routesForSpawn(id) { return state.routes.filter(r => groupIdOf(r) === id); }
+function routesForSpawn(id) { return state.routes.filter(r => r.role !== 'segment' && groupIdOf(r) === id); }
 function activeRouteOf(id) { return routesForSpawn(id).find(r => r.active) || null; }
 // 与 route 争同一个开启位置的路线：跑刀看出生点；房间段看房间；入口段看房间加出生点。
 function slotPeers(route) {
@@ -171,7 +199,7 @@ function segmentBadge(r) {
   const room = getRoom(r.keycard.room);
   return isRoomSegment(r) ? '房间段' : '入口段 · ' + (room ? room.name : r.keycard.room);
 }
-function savedRoute() { return state.selectedKey ? routeByKey(state.selectedKey) : null; }
+function savedRoute() { return state.creating || (state.selectedKey ? routeByKey(state.selectedKey) : null); }
 
 // 当前显示的路线：自定义路线显示草稿，默认路线显示已保存数据。
 function shownRoute() {
@@ -192,19 +220,20 @@ function busyReason() {
 }
 
 function canEdit() {
-  return isCustom(savedRoute()) && !busyReason();
+  return !!state.draft && !state.cut && !state.saving && !state.serverClosed && !busyReason();
 }
 
 function hasUnsavedEdits() {
   const saved = savedRoute();
-  if (!isCustom(saved) || !state.draft || state.draft.key !== routeKey(saved)) return false;
+  if (state.creating) return true;
+  if (!saved || !state.draft || state.draft.key !== routeKey(saved)) return false;
   return JSON.stringify(state.draft.points) !== JSON.stringify(saved.points);
 }
 
 // keepHistory：保存成功后重建草稿时保留撤销记录，撤销会让草稿重新变成未保存。
 function resetDraft(keepHistory) {
   const saved = savedRoute();
-  state.draft = isCustom(saved) ? { key: routeKey(saved), points: clone(saved.points), revision: 0 } : null;
+  state.draft = saved && !chainOf(saved) ? { key: routeKey(saved), points: clone(saved.points), revision: 0 } : null;
   if (!keepHistory || !state.draft || !state.history || state.history.key !== state.draft.key) state.history = null;
   state.lastNudge = null;
 }

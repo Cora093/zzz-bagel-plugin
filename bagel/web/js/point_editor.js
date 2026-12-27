@@ -1,210 +1,173 @@
-import { layerKey, layersOfMap, mapsReady, onFocusedLayer, onOtherFloor, renderMapTabs, shortLayer, syncFloor } from './maps.js';
-import { KIND_GROUPS, KIND_LABELS, NUDGE_MERGE_MS, UNGROUPED_KINDS, canEdit, escapeHtml, getSpawn, groupIdOf, hasUnsavedEdits, isCustom, savedRoute, segmentBadge, shownRoute, spawnsOnMap, state } from './state.js';
-import { clampToMap, draw } from './canvas.js';
-import { kindColor } from './theme.js';
-import { canRedo, canUndo, locatePoint, recordHistory } from './draft.js';
+import { $, KIND_LABELS, NUDGE_MERGE_MS, canEdit, escapeHtml as esc, hasUnsavedEdits, state,
+  routeKey, savedRoute, shownRoute, partsOf, viewPoints, isCustom } from './state.js';
 import { notify, syncTopBar } from './api.js';
-import { renderRouteList } from './route_list.js';
+import { draw, clampToMap } from './canvas.js';
+import { canRedo, canUndo, guardUnsaved, recordHistory } from './draft.js';
+import { centerPoint, layerKey, layersOfMap, mapsReady, panIntoView, renderMapTabs, shortLayer, syncFloor } from './maps.js';
+import { renderRouteList, selectRoute } from './route_list.js';
+import { cutLabel, inCut, pickCut, renderCut, startCut } from './segments.js';
+import { options } from './dialogs.js';
+import { kindColor } from './theme.js';
+import { startTrial } from './trial.js';
+import { refreshMarkers } from './markers.js';
 
-// ---------- 右下：路线内容 ----------
+export function choosePoint(index, zoom = false) {
+  if (state.cut) return pickCut(index);
+  const p = viewPoints(shownRoute())[index];
+  if (!p) return;
+  state.selectedPoint = index;
+  if (zoom) centerPoint(p,Math.max(2.6,state.scale));
+  else panIntoView(p.x,p.y);
+  renderDetail();
+  draw();
+}
 
-function renderDetail() {
-  syncFloor();
+function section(range, count) {
+  const {part} = range;
+  const room = part.role === 'room';
+  const label = room ? '室内路段' : part.role === 'segment' ? '共用路段' : part.role === 'entry' ? '入口路段' : '完整路线';
+  const header = document.createElement('div');
+  header.className = 'strip segment';
+  header.innerHTML = `<strong>${label} · ${esc(part.name)}</strong>`;
+  header.title = part.name;
+  function action(text,fn) {
+    const button = document.createElement('button');
+    button.textContent = text;
+    button.disabled = state.recording || state.trial || !!state.cut || state.saving;
+    button.onclick = fn;
+    header.append(button);
+  }
+  if (!room && part.points.length > 1) action('截取共用段',() => startCut(range));
+  if (routeKey(part) !== routeKey(savedRoute())) action('去编辑',() => guardUnsaved(() => selectRoute(routeKey(part),state.selectedKey)));
+  if (count > 1 && !state.creating) action('试跑此段',() => startTrial(part));
+  $('detailList').append(header);
+}
+
+export function renderDetail() {
   const route = shownRoute();
-  const summary = document.getElementById('routeSummary');
-  const box = document.getElementById('detailList');
-  const hint = document.getElementById('detailHint');
-  const form = document.getElementById('nodeForm');
-  form.innerHTML = '';
-  if (state.recording) {
-    summary.innerHTML = '';
-    hint.textContent = state.livePoints.length + ' 点';
-    box.innerHTML = '<div class="empty">正在录制路线，停止后保存。</div>';
-    renderSaveBar();
-    return;
-  }
-  if (!route) {
-    summary.innerHTML = '';
-    hint.textContent = '';
-    const spawn = getSpawn(state.activeSpawnId);
-    box.innerHTML = '<div class="empty">' + (spawn && spawn.map_id === state.activeMap
-      ? escapeHtml(spawn.name) + '暂无路线。可以新增、录制或复制路线。'
-      : spawnsOnMap(state.activeMap).length ? '选择一个出生点查看路线。' : '这张地图暂无已登记出生点。') + '</div>';
-    renderSaveBar();
-    return;
-  }
-  const editable = canEdit();
-  const spawn = getSpawn(groupIdOf(route));
-  hint.textContent = route.points.length + ' 个节点';
-  summary.innerHTML = '<div class="route-summary"><strong title="' + escapeHtml(route.name) + '">' + escapeHtml(route.name)
-    + '</strong><span class="sub">' + escapeHtml(spawn ? spawn.name : route.spawn_id)
-    + (route.keycard ? ' · ' + escapeHtml(segmentBadge(route)) : '') + '</span>'
-    + '<span class="badge' + (isCustom(route) ? ' custom' : '') + '">' + (isCustom(route) ? '自定义' : '默认 · 只读') + '</span>'
-    + (editable ? '<button class="small" id="addNode">＋ 添加节点</button>' : '') + '</div>';
-  if (editable) document.getElementById('addNode').onclick = () => {
-    startInsert(state.selectedPoint >= 0 ? state.selectedPoint : route.points.length - 1);
-  };
-  box.innerHTML = '';
-  let selectedRow = null;
-  const multiLayer = new Set(route.points.map(pt => pt.layer)).size > 1;
-  route.points.forEach((d, index) => {
-    const row = document.createElement('div');
-    row.className = 'row' + (index === state.selectedPoint ? ' selected' : '') + (onFocusedLayer(d.layer) && !onOtherFloor(d.layer) ? '' : ' dim');
-    row.onclick = () => {
-      state.selectedPoint = index;
-      renderDetail();
-      draw();
-    };
-    const order = document.createElement('span');
-    order.className = 'order';
-    order.textContent = index + 1;
-    row.appendChild(order);
-    const dot = document.createElement('span');
-    dot.className = 'dot';
-    dot.style.background = 'var(--' + kindColor(d.kind) + ')';
-    row.appendChild(dot);
-    // 首点必须是出生点附近的途径点，类型不可改。
-    if (editable && index > 0) {
-      const sel = document.createElement('select');
-      const addKind = (parent, kind) => {
-        const opt = document.createElement('option');
-        opt.value = kind;
-        opt.textContent = KIND_LABELS[kind] || kind;
-        if (kind === d.kind) opt.selected = true;
-        parent.appendChild(opt);
-      };
-      KIND_GROUPS.forEach(group => {
-        if (!group.label) {
-          group.kinds.forEach(kind => addKind(sel, kind));
-          return;
-        }
-        const holder = document.createElement('optgroup');
-        holder.label = group.label;
-        group.kinds.forEach(kind => addKind(holder, kind));
-        sel.appendChild(holder);
-      });
-      UNGROUPED_KINDS.forEach(kind => addKind(sel, kind));
-      sel.onclick = (ev) => ev.stopPropagation();
-      sel.onchange = () => {
-        recordHistory();
-        const p = state.draft.points[index];
-        p.kind = sel.value;
-        if (p.kind === 'elevator') {
-          if (p.elevator_option === undefined) p.elevator_option = '';
-          if (!p.elevator_exit) p.elevator_exit = 'forward';
-        } else {
-          delete p.transfer;
-          delete p.elevator_option;
-          delete p.elevator_exit;
-        }
-        state.selectedPoint = index;
-        afterEdit();
-      };
-      row.appendChild(sel);
-    } else {
-      const label = document.createElement('span');
-      label.className = 'kind-label';
-      label.innerHTML = escapeHtml(KIND_LABELS[d.kind] || d.kind) + (index === 0 ? '<span class="first-mark">起点</span>' : '');
-      row.appendChild(label);
-    }
-    if (multiLayer) {
-      const tag = document.createElement('span');
-      tag.className = 'layer-tag';
-      tag.textContent = shortLayer(d.layer);
-      tag.title = d.layer;
-      row.appendChild(tag);
-    }
-    const coord = document.createElement('span');
-    coord.className = 'coord';
-    coord.textContent = '(' + d.x.toFixed(0) + ', ' + d.y.toFixed(0) + ')';
-    row.appendChild(coord);
-    if (editable) {
-      const locate = document.createElement('button');
-      locate.className = 'small';
-      locate.textContent = '定位';
-      locate.title = '切到游戏定位一次，把这一点的坐标换成角色当前位置';
-      locate.onclick = (ev) => { ev.stopPropagation(); locatePoint(index); };
-      row.appendChild(locate);
-    }
-    box.appendChild(row);
-    if (index === state.selectedPoint) selectedRow = row;
-  });
-  if (selectedRow) selectedRow.scrollIntoView({ block: 'nearest' });
-  if (editable && state.selectedPoint >= 0 && route.points[state.selectedPoint]) renderNodeForm(route);
+  const list = $('detailList');
+  const scroll = list.scrollTop;
+  const points = state.recording ? state.livePoints : route ? viewPoints(route) : [];
+  $('routeSummary').textContent = state.recording ? '录制中' : route?.name || '贝果路线编辑器';
+  $('routeSummary').title = $('routeSummary').textContent;
+  $('detailHint').textContent = '连续点位 ' + points.length;
+  $('back').hidden = !state.backKey;
+  $('drawMode').disabled = !canEdit();
+  $('drawMode').classList.toggle('on',state.drawing);
+  $('drawMode').textContent = state.drawing ? '结束画点' : '✎ 画点';
+  $('nodeForm').hidden = true;
+  list.replaceChildren();
   renderSaveBar();
+  if (!route && !state.recording) return;
+  const ranges = state.recording ? [] : partsOf(route);
+  let selected;
+  points.forEach((p,i) => {
+    ranges.filter(range => range.start === i).forEach(range => section(range,ranges.length));
+    if (i && p.layer !== points[i-1].layer) {
+      const separator = document.createElement('div');
+      separator.className = 'separator';
+      separator.textContent = '↳ 切换至 ' + shortLayer(p.layer);
+      list.append(separator);
+    }
+    const row = document.createElement('button');
+    row.className = 'point' + (inCut(i) ? ' interval' : '');
+    row.dataset.index = i;
+    if (i === state.selectedPoint) {
+      row.classList.add('selected');
+      selected = row;
+    }
+    row.innerHTML = `<b>${i+1}</b><i class="kind-dot" style="background:var(--${kindColor(p.kind)})"></i>
+      ${esc(KIND_LABELS[p.kind] || p.kind)} <small>${esc(cutLabel(i) || p.note || '')}</small><code>${p.x}, ${p.y}</code>`;
+    row.title = shortLayer(p.layer) + ' ' + (p.note || '');
+    row.disabled = state.recording;
+    row.onclick = () => choosePoint(i);
+    row.oncontextmenu = e => { e.preventDefault(); showPointMenu(i,e.clientX,e.clientY); };
+    list.append(row);
+  });
+  if (!points.length) list.innerHTML = '<p>等待第一个落点</p>';
+  if (canEdit() && route.points[state.selectedPoint]) renderNodeForm(route);
+  list.scrollTop = scroll;
+  selected?.scrollIntoView({block:'nearest'});
+}
+
+function movable(index) {
+  const route = shownRoute();
+  return index > 0 && index < route.points.length - (route.anchors.end ? 1 : 0);
 }
 
 function renderNodeForm(route) {
-  const index = state.selectedPoint;
-  const p = route.points[index];
-  const form = document.getElementById('nodeForm');
-  form.innerHTML = '<div class="line"><span>节点 ' + (index + 1) + '</span>'
-    + '<label>X <input id="pointX" type="number" value="' + p.x + '"></label>'
-    + '<label>Y <input id="pointY" type="number" value="' + p.y + '"></label>'
-    + '<button class="small" id="pointApply">应用坐标</button>'
-    + (index > 0 ? '<button class="small danger" id="pointDelete">删除节点</button>' : '') + '</div>'
-    + (index > 0 ? '<div class="line"><label>分层 <select class="layerSelect" id="pointLayer">'
-      + layerOptions(p.layer) + '</select></label></div>' : '')
-    + (p.kind === 'elevator' ? '<div class="line"><input class="elevOption" id="elevOption" placeholder="楼层文字，留空表示不选" value="'
-      + escapeHtml(p.elevator_option || '') + '"><select id="elevExit"><option value="forward"'
-      + (p.elevator_exit !== 'backward' ? ' selected' : '') + '>出梯向前</option><option value="backward"'
-      + (p.elevator_exit === 'backward' ? ' selected' : '') + '>出梯向后</option></select></div>' : '');
-  document.getElementById('pointApply').onclick = () => {
-    const x = Number(document.getElementById('pointX').value);
-    const y = Number(document.getElementById('pointY').value);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) { notify('请填写有效的节点坐标', true); return; }
-    recordHistory();
-    state.draft.points[index].x = Math.round(x);
-    state.draft.points[index].y = Math.round(y);
-    afterEdit();
-  };
-  const del = document.getElementById('pointDelete');
-  if (del) del.onclick = () => deletePoint(index);
-  const layerSel = document.getElementById('pointLayer');
-  if (layerSel) layerSel.onchange = () => {
-    recordHistory();
-    state.draft.points[index].layer = layerSel.value;
-    afterEdit();
-  };
-  if (p.kind === 'elevator') {
-    document.getElementById('elevOption').onchange = (ev) => {
+  const i = state.selectedPoint;
+  const p = route.points[i];
+  const form = $('nodeForm');
+  form.hidden = false;
+  const kinds = Object.entries(KIND_LABELS).filter(([k]) => k !== 'keycard_door' || route.role === 'room');
+  const layers = layersOfMap(route.map_id).map(l => [layerKey(l),shortLayer(layerKey(l))]);
+  form.innerHTML = `<div class="strip"><strong>点位 ${i+1}</strong><button id="up">↑</button><button id="down">↓</button>
+    <button id="before">前插</button><button id="after">后插</button><button id="pointDelete" class="danger">删除</button></div>
+    <div class="line"><label>X<input id="pointX" type="number" value="${p.x}"></label><label>Y<input id="pointY" type="number" value="${p.y}"></label></div>
+    <label>所在区域<select id="pointLayer">${options(layers,p.layer)}</select></label>
+    <label>点位动作<select id="kind">${options(kinds,p.kind)}</select></label>
+    ${p.kind === 'elevator' ? `<div class="line"><input id="elevOption" placeholder="目标楼层" value="${esc(p.elevator_option || '')}">
+      <select id="elevExit">${options([['forward','出梯向前'],['backward','出梯向后']],p.elevator_exit)}</select></div>` : ''}
+    <label>备注<input id="note" value="${esc(p.note || '')}"></label>`;
+  function change(id,key,number=false) {
+    $(id).oninput = event => {
+      const value = event.target.value;
+      if (number && !value) return;
       recordHistory();
-      state.draft.points[index].elevator_option = ev.target.value.trim();
-      afterEdit();
+      p[key] = number ? Math.round(Number(value)) : value;
+      if (key === 'kind' && value !== 'elevator') {
+        delete p.elevator_exit;
+        delete p.elevator_option;
+      }
+      if (event.target.tagName === 'SELECT') afterEdit();
+      else {
+        state.draft.revision++;
+        renderSaveBar();
+        draw();
+        const item = $('detailList').querySelector('.selected');
+        item.querySelector('code').textContent = p.x + ', ' + p.y;
+        item.querySelector('small').textContent = p.note || '';
+      }
     };
-    document.getElementById('elevExit').onchange = (ev) => {
+  }
+  change('pointX','x',true);
+  change('pointY','y',true);
+  change('pointLayer','layer');
+  change('kind','kind');
+  change('note','note');
+  if (p.kind === 'elevator') {
+    change('elevOption','elevator_option');
+    change('elevExit','elevator_exit');
+  }
+  $('kind').disabled = !i && !!(route.spawn_id || route.role === 'room');
+  for (const [id,target] of [['up',i-1],['down',i+1]]) {
+    $(id).disabled = !movable(i) || !movable(target);
+    $(id).onclick = () => {
       recordHistory();
-      state.draft.points[index].elevator_exit = ev.target.value;
+      route.points.splice(i,1);
+      route.points.splice(target,0,p);
+      state.selectedPoint = target;
       afterEdit();
     };
   }
-}
-
-// 节点所在地图的全部分层，做成下拉选项。
-function layerOptions(current) {
-  const layer = state.byName[current];
-  const mid = layer ? layer.map_id : state.activeMap;
-  return layersOfMap(mid).map(l => {
-    const key = layerKey(l);
-    return '<option value="' + escapeHtml(key) + '"' + (key === current ? ' selected' : '') + '>' + escapeHtml(l.name) + '</option>';
-  }).join('');
+  $('pointDelete').disabled = !movable(i);
+  $('pointDelete').onclick = () => deletePoint(i);
+  $('before').disabled = !i;
+  $('before').onclick = () => startInsert(i-1);
+  $('after').onclick = () => startInsert(i);
 }
 
 function renderSaveBar() {
-  const status = document.getElementById('saveStatus');
-  const button = document.getElementById('saveButton');
-  const route = savedRoute();
   const dirty = hasUnsavedEdits();
-  button.disabled = !canEdit() || !dirty;
-  document.getElementById('undoButton').disabled = !canUndo();
-  document.getElementById('redoButton').disabled = !canRedo();
-  status.classList.toggle('dirty', dirty);
-  if (!route) status.textContent = '';
-  else if (!isCustom(route)) status.textContent = '默认路线只读，复制后再修改';
-  else status.textContent = dirty ? '未保存（Ctrl+S 保存）' : '已保存';
+  $('saveButton').disabled = !canEdit() || !dirty;
+  $('saveButton').classList.toggle('primary',dirty);
+  $('saveButton').textContent = !dirty ? '已保存' : isCustom(savedRoute()) ? '保存' : '另存副本';
+  $('undoButton').disabled = !canUndo();
+  $('redoButton').disabled = !canRedo();
+  $('saveStatus').textContent = dirty ? '未保存' : '';
 }
 
-// 草稿变更后的统一刷新；不写盘。
 function afterEdit() {
   state.draft.revision++;
   renderRouteList();
@@ -214,6 +177,8 @@ function afterEdit() {
 
 function renderAll() {
   syncFloor();
+  renderCut();
+  refreshMarkers();
   syncTopBar();
   if (mapsReady) renderMapTabs();
   renderRouteList();
@@ -240,60 +205,58 @@ function isTypingTarget(el) {
   return tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || el.isContentEditable;
 }
 
-// 在第 index 点后面插一个途径点；layer 不给时沿用第 index 点的分层。只改草稿。
-function insertPointAfter(index, gx, gy, layer) {
-  if (!canEdit()) return -1;
-  const ref = state.draft.points[index];
-  if (!ref) return -1;
+export function insertPointAfter(index, x, y, layer, kind = 'beacon') {
+  if (!canEdit() || state.byName[layer]?.map_id !== savedRoute().map_id) return;
   recordHistory();
-  state.draft.points.splice(index + 1, 0, { x: gx, y: gy, layer: layer || ref.layer, kind: 'beacon' });
-  return index + 1;
+  state.draft.points.splice(index+1,0,{x,y,layer,kind});
+  state.selectedPoint = index+1;
+  state.insertAfter = -1;
+  afterEdit();
 }
 
-// 起点不能删：路线必须从出生点附近的途径点开始。
 function deletePoint(index) {
-  if (!canEdit() || index <= 0 || index >= state.draft.points.length) return;
+  if (!canEdit() || !movable(index)) return;
   recordHistory();
-  state.draft.points.splice(index, 1);
+  state.draft.points.splice(index,1);
   state.selectedPoint = -1;
   afterEdit();
 }
 
-function startInsert(index) {
-  if (!canEdit()) return;
-  state.insertAfter = index;
+function startInsert(i) {
+  state.drawing = false;
+  state.insertAfter = i;
+  renderDetail();
   draw();
 }
-
 function cancelInsert() {
-  if (state.insertAfter < 0) return;
   state.insertAfter = -1;
+  state.drawing = false;
+  renderDetail();
   draw();
 }
-
 const pointMenu = document.getElementById('pointMenu');
-
-function hidePointMenu() { pointMenu.style.display = 'none'; }
-
-function showPointMenu(index, clientX, clientY) {
-  if (!canEdit()) return;
-  pointMenu.innerHTML = '';
-  const del = document.createElement('div');
-  del.className = 'item danger' + (index === 0 ? ' disabled' : '');
-  del.textContent = index === 0 ? '起点不能删除' : '删除这个点';
-  del.onclick = () => { if (index === 0) return; hidePointMenu(); deletePoint(index); };
-  pointMenu.appendChild(del);
-  const sep = document.createElement('div');
-  sep.className = 'sep';
-  pointMenu.appendChild(sep);
-  const add = document.createElement('div');
-  add.className = 'item';
-  add.textContent = '在这后面加一个点';
-  add.onclick = () => { hidePointMenu(); startInsert(index); };
-  pointMenu.appendChild(add);
-  pointMenu.style.display = 'block';
-  pointMenu.style.left = Math.min(clientX, window.innerWidth - 180) + 'px';
-  pointMenu.style.top = Math.min(clientY, window.innerHeight - 90) + 'px';
+function hidePointMenu() { pointMenu.hidden = true; }
+function showPointMenu(index,x,y) {
+  if (state.recording || state.trial || state.cut || !shownRoute()) return;
+  choosePoint(index);
+  const ranges = partsOf(shownRoute());
+  const range = ranges.find(r => index >= r.start && index < r.end && r.part.role !== 'room');
+  pointMenu.replaceChildren();
+  function item(label,handler) {
+    const button = document.createElement('button');
+    button.textContent = label;
+    button.onclick = () => { hidePointMenu(); handler(); };
+    pointMenu.append(button);
+  }
+  item('聚焦点位',() => choosePoint(index,true));
+  if (canEdit() && state.draft.points[index]) {
+    if (index) item('在此前插入途经点',() => startInsert(index-1));
+    item('在此后插入途经点',() => startInsert(index));
+    if (movable(index)) item('删除节点',() => deletePoint(index));
+  }
+  if (range) item('从此处截取共用段',() => startCut(range,index));
+  pointMenu.hidden = false;
+  pointMenu.style.left = Math.min(x,innerWidth-pointMenu.offsetWidth-6)+'px';
+  pointMenu.style.top = Math.min(y,innerHeight-pointMenu.offsetHeight-6)+'px';
 }
-
-export { renderDetail, afterEdit, renderAll, nudgePoint, isTypingTarget, insertPointAfter, deletePoint, cancelInsert, pointMenu, hidePointMenu, showPointMenu };
+export {afterEdit,renderAll,nudgePoint,isTypingTarget,deletePoint,cancelInsert,pointMenu,hidePointMenu,showPointMenu};

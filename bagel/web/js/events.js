@@ -1,8 +1,9 @@
+import { trialLog, trialStatus, leave } from './trial.js';
 import { ROOM_PREFIX, activeRouteOf, getSpawn, hasUnsavedEdits, resetDraft, routeByKey, routeKey, routesForSpawn, state, wrap } from './state.js';
 import { defaultFloor, fitMap, floorOf, focusRoute, followFloor, locatedText, renderMapTabs } from './maps.js';
 import { cancelInsert, hidePointMenu, renderAll, renderDetail } from './point_editor.js';
 import { openCreateRoute, openManage, openRecordDialog } from './modal.js';
-import { AUTH_TOKEN, notify, renderKeyHints, setTopStatus, syncTopBar } from './api.js';
+import { AUTH_TOKEN, read, notify, renderKeyHints, setTopStatus, syncTopBar } from './api.js';
 import { draw, toMapCanvas } from './canvas.js';
 import { selectRoute } from './route_list.js';
 import { applyTheme } from './theme.js';
@@ -19,9 +20,18 @@ window.bagelEditor = {
       spawn_id: ROOM_PREFIX + r.room_id, room_id: r.room_id, name: r.name, layer: r.layer, map_id: r.map_id,
       x: r.x, y: r.y, radius: r.radius, problem: r.problem, isRoom: true,
     }));
+    const dirty = hasUnsavedEdits();
     state.routes = data.routes || [];
+    state.anchors = data.anchors || {};
+    state.chains = data.chains || [];
+    for (const chain of state.chains) {
+      const r = routeByKey(routeKey({kind:'chain',source:'custom',id:chain.id}));
+      const room = routeByKey(routeKey(chain.segments.at(-1)));
+      if (r && room?.role === 'room') r.keycard = {room:room.keycard.room,segment:'entry'};
+    }
+    if (state.creating) { renderAll(); return; }
     const keptDraft = state.draft;
-    if (!state.activeSpawnId || !getSpawn(state.activeSpawnId)) {
+    if (!routeByKey(state.selectedKey) && (!state.activeSpawnId || !getSpawn(state.activeSpawnId))) {
       const first = state.spawns.find(s => s.map_id === state.activeMap) || state.spawns[0];
       state.activeSpawnId = first ? first.spawn_id : null;
       if (first && !state.activeMap) state.activeMap = first.map_id;
@@ -30,20 +40,23 @@ window.bagelEditor = {
       const route = state.activeSpawnId
         ? (activeRouteOf(state.activeSpawnId) || routesForSpawn(state.activeSpawnId)[0]) : null;
       state.selectedKey = route ? routeKey(route) : null;
+      state.cut = null;
+      state.drawing = false;
+      state.partsTab = !!route && route.role === 'room';
       state.selectedPoint = -1;
       resetDraft();
       state.activeFloor = defaultFloor();
-    } else if (keptDraft && keptDraft.key === state.selectedKey) {
+    } else if ((dirty || state.saving) && keptDraft && keptDraft.key === state.selectedKey) {
       state.draft = keptDraft;
     } else {
-      resetDraft();
+      resetDraft(true);
     }
     renderAll();
   },
   setBusy(busy) {
     state.trial = !!busy.trial;
     if (busy.recording !== undefined) state.recording = !!busy.recording;
-    cancelInsert();
+    if (state.trial || state.recording) cancelInsert();
     renderAll();
   },
   isDirty() { return hasUnsavedEdits(); },
@@ -135,6 +148,7 @@ function applyFullState(snapshot) {
   setTopStatus(snapshot.status || '就绪', !!snapshot.status_error);
   state.recording = !!snapshot.recording;
   state.trial = !!snapshot.trial;
+  trialStatus(snapshot.trial_status);
   state.tracking = !!snapshot.tracking;
   const pos = state.recording ? snapshot.live_position : null;
   let recLayerName = '';
@@ -181,6 +195,7 @@ function applyFullState(snapshot) {
   }
 }
 
+export async function initialState() { applyFullState(await read('state')); }
 function connectEvents() {
   if (eventSource) {
     eventSource.close();
@@ -189,11 +204,21 @@ function connectEvents() {
   const client = crypto.randomUUID();
   const query = new URLSearchParams({token: AUTH_TOKEN, client});
   const url = '/api/events?' + query;
-  window.addEventListener('pagehide', () => {
+  let left = false;
+  function disconnect() {
+    if (left) return;
+    left = true;
     eventSource?.close();
-    navigator.sendBeacon('/api/client/disconnect?' + query);
-  }, {once: true});
+    leave(client);
+  }
+  window.onbeforeunload = e => {
+    if (hasUnsavedEdits()) { e.preventDefault(); e.returnValue = ''; }
+    else disconnect();
+  };
+  window.onpagehide = disconnect;
   eventSource = new EventSource(url);
+  eventSource.addEventListener('trial_status', e => trialStatus(JSON.parse(e.data)));
+  eventSource.addEventListener('trial_log', e => trialLog(JSON.parse(e.data)));
   eventSource.addEventListener('state', (ev) => {
     applyFullState(JSON.parse(ev.data));
   });
