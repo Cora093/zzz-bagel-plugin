@@ -1,9 +1,9 @@
 import { ROOM_PREFIX, busyReason, escapeHtml, getRoom, getSpawn, groupIdOf, isCustom, isRoomAnchor, isRoomSegment, realSpawnsOnMap, routeByKey, routeKey, segmentBadge, state } from './state.js';
-import { call, notify } from './api.js';
+import { AUTH_TOKEN, call, notify } from './api.js';
 import { guardUnsaved, nextName } from './draft.js';
 import { emit } from './extensions.js';
 
-let requestToggle, selectRoute, spawnOptions;
+let requestToggle, selectRoute, spawnOptions, cancelResource;
 
 export function bindModalActions(actions) {
   ({ requestToggle, selectRoute, spawnOptions } = actions);
@@ -227,9 +227,57 @@ function openTrial(key) {
     document.getElementById('trialCancel').onclick = closeModal;
     document.getElementById('trialConfirm').onclick = () => {
       closeModal();
-      call('test', { ref: { source: route.source, route_id: route.route_id } });
+      startTrial(route.ref);
     };
   });
+}
+
+async function startTrial(ref) {
+  const result = await call('test', { ref });
+  if (!result.ok) return;
+  const run_id = result.data.run_id;
+  let shown = null;
+  let left = false;
+  function leave() {
+    left = true;
+    clearTimeout(timer);
+    fetch('/api/trial/stop', {
+      method: 'POST', keepalive: true,
+      headers: { 'Content-Type': 'application/json', 'X-Bagel-Token': AUTH_TOKEN },
+      body: JSON.stringify({ run_id })
+    }).catch(() => {});
+  }
+  async function heartbeat() {
+    const reply = await call('trial_heartbeat', { run_id });
+    if (left) return;
+    if (!reply.ok) {
+      window.removeEventListener('pagehide', leave);
+      if (shown && document.getElementById('allowResource')?.dataset.request === shown) {
+        cancelResource = null;
+        closeModal();
+      }
+      return;
+    }
+    const pending = reply.data.pending;
+    if (pending && pending.request_id !== shown) {
+      shown = pending.request_id;
+      showModal('<h2>' + escapeHtml(pending.message) + '</h2>'
+        + '<div class="modal-actions"><button id="denyResource">取消试跑</button>'
+        + '<button id="allowResource" class="primary">仅允许这一次</button></div>');
+      function answer(confirmed) {
+        cancelResource = null;
+        closeModal();
+        call('trial_confirm', { run_id, request_id: pending.request_id, confirmed });
+      }
+      cancelResource = () => answer(false);
+      document.getElementById('denyResource').onclick = cancelResource;
+      document.getElementById('allowResource').dataset.request = shown;
+      document.getElementById('allowResource').onclick = () => answer(true);
+    }
+    timer = setTimeout(heartbeat, 1200);
+  }
+  let timer = setTimeout(heartbeat, 1200);
+  window.addEventListener('pagehide', leave, { once: true });
 }
 
 function openManage() {
@@ -297,6 +345,7 @@ function showModal(html, wide) {
 }
 
 function closeModal() {
+  if (cancelResource) return cancelResource();
   document.getElementById('modalBackdrop').hidden = true;
   document.getElementById('modal').innerHTML = '';
 }

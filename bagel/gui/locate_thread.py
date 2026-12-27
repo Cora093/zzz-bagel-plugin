@@ -72,6 +72,7 @@ class BagelLocateThread(QThread):
         """
         super().__init__(parent)
         self.ctx: ZContext = ctx
+        self.map_id: str | None = None
 
     def run(self) -> None:
         """切到游戏定位一次并立刻返回结论。"""
@@ -105,10 +106,14 @@ class BagelLocateThread(QThread):
             self.done.emit(False, '小地图裁剪为空，未定位', '', None)
             return
 
-        locators = load_map_locators()
-        result = MultiMapLocator(locators).locate(crop)
+        if not self.map_id:
+            self.done.emit(False, '请先选择路线地图', '', None)
+            return
+        locator_set = MultiMapLocator(load_map_locators(map_id=self.map_id))
+        locator_set.lock_map(self.map_id)
+        result = locator_set.locate(crop)
         if result is None:
-            self.done.emit(False, '这一帧没定位到，可能不在贝果局内', '', None)
+            self.done.emit(False, f'未在{self.map_id}定位到角色，请核对当前地图', '', None)
             return
         locator, score, center = result
         # 路线里的点存的是全局坐标（打点时写的就是 center），所以这里也回全局坐标。

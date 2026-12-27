@@ -823,6 +823,101 @@ def test_editor_http_route_crud_and_sse(qt_app: QApplication, isolated_ctx: Any)
         editor.close()
 
 
+def test_editor_asset_services(qt_app, isolated_ctx):
+    from urllib.parse import quote
+
+    from bagel.gui.local_web_server import TOKEN_HEADER
+    from bagel.gui.route_web_editor import BagelRouteEditor
+
+    editor = BagelRouteEditor(isolated_ctx)
+    editor.start()
+    server = editor._web_server
+    headers = {TOKEN_HEADER: server.token, 'Content-Type': 'application/json'}
+
+    def request(path, payload=None):
+        body = json.dumps(payload).encode() if payload is not None else None
+        method = 'GET' if body is None else 'POST'
+        status, _, raw = _run_http_with_qt(
+            qt_app, lambda: _request(server.port, method, '/api/' + path, body=body, headers=headers),
+        )
+        assert status == 200
+        return json.loads(raw)
+
+    def post(path, payload):
+        response = request(path, payload)
+        assert response['ok'], response['message']
+        return response['data']
+
+    try:
+        assert request('trial/status')['data']['phase'] == 'idle'
+        points = request('map-markers?map=' + quote('雅努斯幻境'))['data']
+        assert len(points['markers']) == 264 and len(points['spawns']) == 18
+        assert not request('map-markers?map=unknown')['ok']
+        state = request('state')
+        source = next(r for r in state['routes'] if r['route_id'] == '录像店-默认')
+        create = {'name': '自定起点', 'map_id': source['map_id'], 'role': 'segment'}
+        assert post('routes', create)['points'] == []
+        saved = post('routes', dict(create, points=source['points'][:3]))
+        assert saved['ref']['source'] == 'custom'
+        result = post('routes/extract-segment', {
+            'ref': source['ref'], 'start_idx': 1, 'end_idx': 3, 'name': '截取', 'link': True,
+        })
+        chain = request('state')['chains'][0]
+        assert post('routes/impact', {'ref': result['ref']})[0]['ref'] == result['chain']
+        segment = next(r for r in request('state')['routes'] if r['ref'] == result['ref'])
+        segment['points'][1]['note'] = '联动测试'
+        save = {'route_id': segment['route_id'], 'points': segment['points']}
+        assert post('routes/save', save)['needs_confirmation']
+        before = next(r for r in request('state')['routes'] if r['ref'] == result['ref'])
+        assert before['points'][1].get('note') != '联动测试'
+        post('routes/save', dict(save, confirm_impact=True))
+        after = next(r for r in request('state')['routes'] if r['ref'] == result['chain'])
+        assert after['points'][2]['note'] == '联动测试'
+        edit = {'name': '分段路线', 'ref': result['chain'], 'segments': chain['segments']}
+        assert post('chains/save', edit) == result['chain']
+        assert not request('chains/save', dict(edit, segments=chain['segments'][1:]))['ok']
+        pack = post('packs/export', {'refs': [result['chain']], 'pack_id': 'demo', 'name': '示例'})
+        assert pack['filename'] == 'demo.bagelpack.json'
+        raw = {'raw': pack['raw']}
+        assert post('packs/preview', raw)['conflicts']
+        assert post('packs/import', raw)['needs_choice']
+        assert len(request('state')['chains']) == 1
+        assert len(post('packs/import', dict(raw, conflict='rename'))['imported']) == 4
+        delete = {'route_id': result['ref']['id']}
+        assert not request('routes/delete', delete)['ok']
+        post('chains/detach', {'ref': result['chain'], 'segment': result['ref']})
+        post('routes/delete', delete)
+    finally:
+        editor.close()
+
+
+def test_janus_locate_excludes_blackwater(qt_app, isolated_ctx, monkeypatch):
+    from bagel.gui import locate_thread
+
+    janus = Mock(map_id='雅努斯幻境')
+    janus.name = '雅努斯幻境/Custom'
+    blackwater = Mock(map_id='黑水基地')
+    isolated_ctx.controller = Mock()
+    monkeypatch.setattr(locate_thread, '_game_target', lambda ctx: (1, None))
+    monkeypatch.setattr(locate_thread, 'wait_foreground', lambda *args: True)
+    load = Mock(side_effect=lambda map_id=None: [janus] if map_id == janus.map_id else [blackwater, janus])
+    monkeypatch.setattr(locate_thread, 'load_map_locators', load)
+    search = Mock()
+    search.locate.return_value = (janus, 0.95, (34, 56))
+    factory = Mock(return_value=search)
+    monkeypatch.setattr(locate_thread, 'MultiMapLocator', factory)
+    worker = locate_thread.BagelLocateThread(isolated_ctx)
+    worker.map_id = janus.map_id
+    worker._crop = Mock(return_value=object())
+    done = Mock()
+    worker.done.connect(done)
+    worker._locate_once()
+    load.assert_called_once_with(map_id=janus.map_id)
+    factory.assert_called_once_with([janus])
+    search.lock_map.assert_called_once_with(janus.map_id)
+    assert done.call_args.args[2] == janus.name
+
+
 def test_late_locate_result_cannot_publish_success(qt_app: QApplication, isolated_ctx: Any) -> None:
     """超时已结束请求，迟到的定位回调不能再广播成功。"""
     from bagel.gui.route_web_editor import BagelRouteEditor, _PendingCall
@@ -1062,7 +1157,8 @@ def test_editor_locate_track_record_and_trial_flows(
             return json.loads(data)
 
         # 1. 单次定位
-        loc = _post('/api/locate')
+        assert not _post('/api/locate')['ok']
+        loc = _post('/api/locate', {'map_id': '雅努斯幻境'})
         assert loc['ok'] is True
         assert loc['data'] == {'layer': '雅努斯幻境/Layer01', 'x': 123, 'y': 457}
 
@@ -1095,8 +1191,17 @@ def test_editor_locate_track_record_and_trial_flows(
             'ref': {'source': sample_route['source'], 'route_id': sample_route['route_id']},
         })
         assert trial['ok'] is True
+        run = {'run_id': trial['data']['run_id']}
+        assert _post('/api/trial/heartbeat', run)['data']['phase'] == 'running'
+        assert not _post('/api/trial/confirm', dict(run, request_id='old', confirmed=True))['ok']
         assert _post('/api/routes', {'name': '冲突', 'spawn_id': spawn['spawn_id']})['ok'] is False
         assert _post('/api/trial/stop')['ok'] is True
+        assert not _post('/api/trial/heartbeat', run)['ok']
+        assert _post('/api/trial/start', {'ref': sample_route['ref']})['ok']
+        editor._trial._deadline = 0
+        editor._check_trial()
+        assert editor._trial.snapshot()['phase'] == 'disconnected'
+        assert editor.test_thread is None
 
         # 关闭服务并确认 SSE 后台消费线程收到全部预期事件
         editor.close()

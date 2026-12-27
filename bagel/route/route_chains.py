@@ -133,9 +133,14 @@ def chain_routes(
     rooms = [part for part in parts if part.is_room_segment]
     if len(rooms) > 1:
         raise ValueError('开房卡流程链只能包含一个房间段')
+    if rooms and parts[-1] is not rooms[0]:
+        raise ValueError('房卡室内路段必须放在最后')
     for left, right in zip(parts, parts[1:], strict=False):
         if not left.anchors['end'] or left.anchors['end'] != right.anchors['start']:
             raise ValueError('流程链接缝不连续')
+        last, first = left.points[-1], right.points[0]
+        if not right.is_room_segment and (last.layer, last.x, last.y) != (first.layer, first.x, first.y):
+            raise ValueError('相邻路段端点坐标不一致')
     return parts
 
 

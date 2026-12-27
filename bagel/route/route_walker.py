@@ -92,6 +92,7 @@ from .route_model import (
     BagelRoutePoint,
     BagelRouteRef,
     BagelSpawnPoint,
+    check_route_map,
     check_route_start,
     interaction_kind,
     map_id_of,
@@ -665,6 +666,8 @@ class BagelRouteWalker(BagelOperation):
             if self.trial_route is not None and self.trial_route.is_room_segment:
                 # 房间段没有出生点：把房间入口当作唯一的出生点来锚定起点。
                 self.spawns = [self._room_anchor(self.trial_route)]
+            elif self.trial_route is not None and not self.trial_route.spawn_id:
+                self.spawns = [self.store._start_anchor(self.trial_route)]
         except BagelRouteConfigError as error:
             raise ValueError(str(error)) from error
         if self.trial_route is not None and not self.trial_route.is_room_segment and not any(
@@ -797,6 +800,7 @@ class BagelRouteWalker(BagelOperation):
         self._container_low_yield: bool = False
         """当前容器按低出货跳过；关闭面板记下明细后清掉。"""
         self._target_row: PromptRow | None = None
+        self._approved_input: tuple[int, str, str] | None = None
         """最近一次按 F 前选中的目标行，用于记下按低出货跳过的是哪一行。"""
         self._skipped_tail_row: PromptRow | None = None
         """路线最后一个容器按低出货跳过时的提示行；路线末尾的现场交互不再打开它。"""
@@ -1238,6 +1242,8 @@ class BagelRouteWalker(BagelOperation):
                 log.info('贝果出生点识别：%s 没有开启的路线', spawn.name)
                 return self.round_fail(self.STATUS_ANCHOR_MISS)
         problem = check_route_start(route, spawn)
+        if self.trial_route is not None and route.role == 'segment' and not route.spawn_id:
+            problem = check_route_map(route, spawn.map_id)
         if problem is not None:
             return self.round_fail(self.STATUS_CONFIG_INVALID, data=f'路线「{route.name}」{problem}')
         self.routes = [route]
@@ -1796,6 +1802,9 @@ class BagelRouteWalker(BagelOperation):
         if now - self.card_stable_since < CARD_STABLE_SECONDS:
             return self.round_wait('刷卡提示已对准，等角色停稳', wait=0.1)
         self.card_stable_since = None
+        confirmation = self._confirm_trial_input('card_reader')
+        if confirmation is not None:
+            return confirmation
         self.card_hold_started = self._route_time()
         self.card_hold_title = self._card_title(text)
         self.card_held = True
@@ -2124,6 +2133,21 @@ class BagelRouteWalker(BagelOperation):
         self.selection.reset(self.last_input_frame or self.last_screenshot_time)
         return self.round_wait('已滚动一格，复核高亮条目', wait=0.2)
 
+    def _confirm_trial_input(self, kind: str) -> OperationRoundResult | None:
+        if getattr(self, 'trial_route', None) is None:
+            return None
+        # 每次实际按键前重新取一帧。答复只对当前点的同一个目标生效。
+        target = (self.cursor, kind, self._target_row.text)
+        approved = getattr(self, '_approved_input', None)
+        self._approved_input = None
+        if approved == target:
+            return None
+        confirm = getattr(self, 'confirm_action', None)
+        if not confirm or not confirm(kind):
+            return self.round_fail('已取消试跑操作')
+        self._approved_input = target
+        return self.round_wait('已确认，正在核对目标', wait=0.1)
+
     def _prepare_interaction(self, kind: str) -> OperationRoundResult | None:
         """只有返回 None 才能按 F。超时后禁止继续滚动或补按。"""
         self._release_forward()
@@ -2147,6 +2171,8 @@ class BagelRouteWalker(BagelOperation):
             self.pickup_pending = False
             self.select_since = None
             self._target_row = frame.selected
+            if kind in ('door', 'box', 'mechanical_safe', 'electronic_safe'):
+                return self._confirm_trial_input(kind)
             return None
         if step is None:
             return self.round_wait('等待目标条目', wait=0.1)
@@ -3606,6 +3632,7 @@ class BagelRouteWalker(BagelOperation):
         转向比例不重置：它是整局共享的校准结果，换点后继续沿用。
         只清掉待学习样本，避免拿跨点的旧样本反推。
         """
+        self._approved_input = None
         self.selection.reset(self.last_screenshot_time)
         self.select_since = None
         self.cleanup_since = None

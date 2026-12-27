@@ -16,6 +16,8 @@ const CMD_ENDPOINTS = {
   record_stop: '/api/record/stop',
   test: '/api/trial/start',
   test_stop: '/api/trial/stop',
+  trial_heartbeat: '/api/trial/heartbeat',
+  trial_confirm: '/api/trial/confirm',
   locate: '/api/locate',
   track_start: '/api/track/start',
   track_stop: '/api/track/stop',

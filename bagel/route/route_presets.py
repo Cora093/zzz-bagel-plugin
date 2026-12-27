@@ -17,6 +17,7 @@ from ..defs import (
     KEYCARD_DIFFICULTY,
     MAPS,
     MODES,
+    PLUGIN_DIR,
     map_difficulties,
 )
 from .route_model import BagelRouteRef
@@ -24,6 +25,7 @@ from .route_schema import canonical, check_id, digest, envelope, fields, strings
 from .route_store import (
     BagelKeycardSelection,
     BagelRouteCatalog,
+    BagelRouteConfigError,
     BagelRouteStore,
     _store_lock,
     file_transaction,
@@ -205,13 +207,17 @@ class PresetStore:
     @serialized
     def load(self, *, restoring: bool = False) -> dict:
         if not self.path.exists():
-            return {
+            presets = yaml.safe_load((PLUGIN_DIR / 'data/presets.yml').read_bytes())
+            for preset in presets:
+                preset['base_preset_hash'] = preset_hash(preset)
+            data = {
                 'schema_version': 1,
                 'active_preset_id': None,
                 'free_mode_snapshot': None,
-                'presets': [],
+                'presets': presets,
             }
-        data = yaml.safe_load(self.path.read_text(encoding='utf-8'))
+        else:
+            data = yaml.safe_load(self.path.read_text(encoding='utf-8'))
         self._validate(data, restoring=restoring)
         return data
 
@@ -326,6 +332,8 @@ class PresetStore:
             if active is None:
                 data['free_mode_snapshot'] = before
         _check_settings(target, free=True)
+        if confirm_buy is False and target['strategy_defaults'].get('auto_buy_keycard'):
+            target['strategy_defaults']['auto_buy_keycard'] = False
         if target['difficulty'] not in map_difficulties(target['map_id']):
             raise ValueError(f'{target["map_id"]}不支持该难度：{target["difficulty"]}')
         if target['strategy_defaults'].get('auto_buy_keycard') and not before[
@@ -375,7 +383,11 @@ class BagelPresetManager:
         # 自由底稿覆盖全部地图。比较预设时只取该地图和模式实际控制的槽位。
         refs = []
         for spawn in catalog.spawns:
-            if scope and (scope['mode'] != 'run' or scope['map_id'] != spawn.map_id):
+            if scope and (
+                scope['mode'] != 'run'
+                or scope['map_id'] != spawn.map_id
+                or spawn.rally_only
+            ):
                 continue
             ref = catalog.active_ref(spawn.spawn_id)
             if ref:
@@ -430,7 +442,9 @@ class BagelPresetManager:
     def _select(catalog: BagelRouteCatalog, target: dict, *, restoring: bool) -> None:
         map_id, mode = target['map_id'], target['mode']
         for spawn in catalog.spawns:
-            if restoring or (mode == 'run' and spawn.map_id == map_id):
+            if restoring or (
+                mode == 'run' and spawn.map_id == map_id and not spawn.rally_only
+            ):
                 catalog.active[spawn.spawn_id] = None
         for room in catalog.rooms:
             if restoring or (mode == 'keycard' and room.map_id == map_id):
@@ -533,3 +547,60 @@ class BagelPresetManager:
     @serialized
     def reset(self, **options) -> PresetResult:
         return self.apply(self.presets.load()['active_preset_id'], **options)
+
+    @serialized
+    def choices(self) -> dict:
+        data = self.presets.load(restoring=True)
+        return {
+            'active_preset_id': data['active_preset_id'],
+            'modified': self.is_preset_modified(),
+            'presets': [
+                {'id': None, 'name': '自由配置（我的自定义）'},
+                *data['presets'],
+            ],
+        }
+
+    @serialized
+    def route_summary(
+        self, map_id: str | None = None, mode: str | None = None
+    ) -> list[dict]:
+        catalog = self.store.load_catalog(read_only=True)
+        rows = []
+        for route in catalog.all_routes():
+            if (route.map_id, route.mode) != (
+                map_id or self.config.map_name,
+                mode or self.config.mode,
+            ):
+                continue
+            spawn = catalog.spawn(route.spawn_id)
+            if route.role == 'segment' or (spawn and spawn.rally_only):
+                continue
+            try:
+                room_id, spawn_id = catalog.binding(route.ref)
+            except BagelRouteConfigError:
+                continue
+            rows.append(
+                {
+                    'ref': route.ref.to_dict(),
+                    'name': route.name,
+                    'active': catalog.is_active(route),
+                    'room_id': room_id,
+                    'spawn_id': spawn_id,
+                    'points': len(route.points),
+                }
+            )
+        return rows
+
+    @serialized
+    def set_enabled(self, ref: BagelRouteRef, enabled: bool) -> None:
+        if type(enabled) is not bool:
+            raise ValueError('开启状态必须为布尔值')
+        catalog = self.store.load_catalog(read_only=True)
+        room_id, spawn_id = catalog.binding(ref)
+        if not enabled and not catalog.is_active(catalog.resolve(ref)):
+            return
+        target = ref if enabled else None
+        if room_id:
+            self.store.set_keycard_route(room_id, spawn_id, target)
+        else:
+            self.store.set_active_route(spawn_id, target)

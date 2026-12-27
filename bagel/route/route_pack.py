@@ -132,11 +132,11 @@ def _validate(data: dict, catalog: BagelRouteCatalog) -> BagelRouteCatalog:
         raise ValueError('包含无关锚点')
     validate_graph(assets, include_all=True)
     for route in assets.routes:
-        if route.mode == 'keycard' and not route.keycard:
+        if route.mode == 'keycard' and not route.keycard and route.role != 'segment':
             linked = any(
                 route.ref.to_dict() in chain['segments']
                 and any(
-                    assets.route(BagelRouteRef.from_dict(ref)).keycard
+                    assets.route(BagelRouteRef.from_dict(ref)).is_room_segment
                     for ref in chain['segments']
                 )
                 for chain in assets.chains
@@ -185,6 +185,8 @@ def export_pack(
     pack_id: str,
     name: str,
     version: str = '1.0.0',
+    author: str = '',
+    summary: str = '',
 ) -> str:
     catalog = store.load_assets()
     selected = set(refs)
@@ -212,7 +214,7 @@ def export_pack(
         'id': pack_id,
         'name': name,
         'requires': [],
-        'meta': {},
+        'meta': {'author': author, 'summary': summary, 'cloud': {}},
         'extensions': {},
         'format': 'bagel-route-pack',
         'route_schema_version': 3,
@@ -236,6 +238,45 @@ def _new_name(name: str, used: set[str], limit: int = 128) -> str:
         if candidate not in used:
             return candidate
         index += 1
+
+
+@serialized
+def preview_pack(store: BagelRouteStore, raw: bytes | str) -> dict:
+    incoming = validate_pack(store, raw)
+    catalog = store.load_assets()
+    conflicts = []
+    for kind, new, old in (
+        (
+            'route',
+            [r.to_dict() for r in incoming.routes],
+            [r.to_dict() for r in catalog.routes],
+        ),
+        ('chain', incoming.chains, catalog.chains),
+        (
+            'anchor',
+            [dict(v, id=k) for k, v in incoming.anchors.items()],
+            [dict(v, id=k) for k, v in catalog.anchors.items()],
+        ),
+    ):
+        for item in new:
+            for existing in old:
+                keys = [key for key in ('id', 'name') if item[key] == existing[key]]
+                if keys:
+                    conflicts.append(
+                        {
+                            'kind': kind,
+                            'id': item['id'],
+                            'name': item['name'],
+                            'existing_id': existing['id'],
+                            'existing_name': existing['name'],
+                            'keys': keys,
+                        }
+                    )
+    data = json.loads(raw)
+    return {
+        **{key: value for key, value in data.items() if key != 'payload'},
+        'conflicts': conflicts,
+    }
 
 
 class ImportResult(list[BagelRouteRef]):
@@ -325,12 +366,31 @@ def import_pack(
     for chain in incoming.chains:
         key = chain['id']
         original = BagelRouteRef('custom', key, 'chain')
+        names_used = {c['name']: c['id'] for c in chains.values()}
+        name_match = names_used.get(chain['name'])
+        if name_match:
+            if conflict == 'rename':
+                chain['name'] = _new_name(
+                    chain['name'], set(names_used), ROUTE_NAME_LIMIT
+                )
+            elif key in chains and key != name_match:
+                raise ValueError('流程链名称与另一条路线冲突')
+            else:
+                key = name_match
         if key in chains:
             if conflict == 'skip':
-                result.record(original, original, skip=True)
+                result.record(
+                    original, BagelRouteRef('custom', key, 'chain'), skip=True
+                )
                 continue
             if conflict == 'rename':
                 key = _new_name(key, set(chains))
+            elif (chain['map_id'], chain['mode'], chain['anchors']['start']) != (
+                chains[key]['map_id'],
+                chains[key]['mode'],
+                chains[key]['anchors']['start'],
+            ):
+                raise ValueError('覆盖流程链不能改变地图、模式或起点')
         chain['id'] = key
         chain.setdefault('meta', {})['source'] = source.copy()
         chain['anchors'] = {

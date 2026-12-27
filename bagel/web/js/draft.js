@@ -94,7 +94,14 @@ async function saveDraft() {
   const form = document.getElementById('nodeForm');
   form.disabled = true;
   try {
-    const result = await call('save', { route_id: savedRoute().route_id, points: draft.points });
+    const payload = { route_id: savedRoute().route_id, points: draft.points };
+    let result = await call('save', payload);
+    if (result.data?.needs_confirmation) {
+      const names = result.data.affected.map(item => item.name).join('、');
+      if (state.draft !== draft || draft.revision !== revision) return false;
+      if (!window.confirm('本次保存会更新关联路线：' + names + '。继续保存？')) return false;
+      result = await call('save', { ...payload, confirm_impact: true });
+    }
     if (!result.ok || state.draft !== draft) return false;
     if (draft.revision !== revision) {
       notify('已保存提交时的节点，当前草稿仍可继续编辑');
@@ -113,7 +120,7 @@ async function locatePoint(index) {
   const draft = state.draft;
   if (!canEdit() || !draft || !draft.points[index]) return;
   const revision = draft.revision;
-  const result = await call('locate', {});
+  const result = await call('locate', {ref: savedRoute().ref});
   if (!result.ok) return;
   if (state.draft !== draft || draft.revision !== revision || !canEdit()) {
     notify('定位期间路线或节点已改变，请重新定位');

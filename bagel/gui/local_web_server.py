@@ -52,6 +52,15 @@ API_EVENTS_PATH: str = '/api/events'
 
 API_COMMANDS: dict[str, str] = {
     '/api/routes': 'create',
+    '/api/routes/extract-segment': 'extract_segment',
+    '/api/routes/impact': 'impact',
+    '/api/chains/save': 'save_chain',
+    '/api/chains/detach': 'detach_segment',
+    '/api/packs/export': 'export_pack',
+    '/api/packs/preview': 'preview_pack',
+    '/api/packs/import': 'import_pack',
+    '/api/trial/confirm': 'trial_confirm',
+    '/api/trial/heartbeat': 'trial_heartbeat',
     '/api/routes/save': 'save',
     '/api/routes/copy': 'copy',
     '/api/routes/rename': 'rename',
@@ -262,6 +271,12 @@ class LocalWebServer:
                     if clean_path == API_EVENTS_PATH:
                         self._handle_events()
                         return
+                    reads = {'/api/map-markers': 'map_markers', '/api/trial/status': 'trial_status'}
+                    if clean_path in reads and owner._command_handler:
+                        query = parse_qs(urlsplit(self.path).query)
+                        args = {key: values[0] for key, values in query.items() if key != TOKEN_QUERY_KEY}
+                        self._send_json(HTTPStatus.OK, owner._command_handler(reads[clean_path], args))
+                        return
                     self._send_json(
                         HTTPStatus.NOT_FOUND,
                         {'ok': False, 'message': f'未知接口：{clean_path}', 'data': None},
@@ -387,7 +402,8 @@ class LocalWebServer:
                         close=True,
                     )
                     return
-                if length > MAX_BODY_BYTES:
+                limit = 2 * MAX_BODY_BYTES + 1024 if cmd in ('import_pack', 'preview_pack') else MAX_BODY_BYTES
+                if length > limit:
                     self._send_json(
                         HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                         {'ok': False, 'message': '请求体过大', 'data': None},

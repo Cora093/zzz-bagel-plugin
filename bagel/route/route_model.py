@@ -714,6 +714,11 @@ class BagelRoute:
         return {
             'source': self.source,
             'route_id': self.route_id,
+            'ref': self.ref.to_dict(),
+            'map_id': self.map_id,
+            'mode': self.mode,
+            'role': self.role,
+            'anchors': self.anchors,
             'name': self.name,
             'spawn_id': self.spawn_id,
             'keycard': None if self.keycard is None else self.keycard.to_json(),
@@ -758,7 +763,9 @@ class BagelRoute:
             requires=data.get('requires'),
             extensions=data.get('extensions'),
         )
-        if role in ('entry', 'standalone') and not route.spawn_id:
+        if role in ('entry', 'standalone') and not route.spawn_id and not (
+            (route.anchors['start'] or '').startswith('anchor:')
+        ):
             raise ValueError('路线缺少出生点')
         if role == 'room' and not route.keycard:
             raise ValueError('房间段必须绑定开房卡房间')

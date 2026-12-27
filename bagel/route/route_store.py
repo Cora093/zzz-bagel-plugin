@@ -177,6 +177,9 @@ class BagelRouteCatalog:
             else None
         )
 
+    def all_routes(self) -> list[BagelRoute]:
+        return [*self.routes, *(join_chain(chain, self.routes) for chain in self.chains)]
+
     def spawn(self, spawn_id: str) -> BagelSpawnPoint | None:
         """按标识找出生点。"""
         return next((item for item in self.spawns if item.spawn_id == spawn_id), None)
@@ -608,6 +611,7 @@ class BagelRouteStore:
             check_route(route, system, anchors, layers)
         data = {'schema_version': 1, 'anchors': anchors, 'chains': chains}
         paths = [self._route_path(ref) for ref in pending] + [self.chains_path]
+        paths.extend(self.custom_dir / '.v2_backup' / self._route_path(ref).name for ref in pending)
         with file_transaction(paths):
             for route in pending.values():
                 self._write_route(route)
@@ -905,6 +909,8 @@ class BagelRouteStore:
         route.ended_at = now_iso()
         if not points:
             raise ValueError('路线没有点')
+        if route.role == 'segment' and len(points) < 2:
+            raise ValueError('共用路段至少需要两个点')
         if (
             route.role == 'segment'
             or any(key in assets.anchors for key in route.anchors.values())
@@ -945,7 +951,7 @@ class BagelRouteStore:
         """删除一条自定义路线。
 
         路线正在开启时先把对应出生点置为关闭，再删除文件；不自动开启其他路线。
-        删除失败时开启选择保持关闭，避免留下指向已删除文件的引用。
+        删除失败时恢复原来的开启选择。
 
         Raises:
             BagelRouteConfigError: 不是自定义路线、路线不存在或删除失败。
@@ -970,10 +976,11 @@ class BagelRouteStore:
                 if active == ref:
                     selection.entries[spawn_id] = None
                     changed = True
-        if changed:
-            self._write_settings(catalog.active, catalog.keycard)
         try:
-            path.unlink()
+            with file_transaction([path, self.settings_path]):
+                if changed:
+                    self._write_settings(catalog.active, catalog.keycard)
+                path.unlink()
         except OSError as error:
             raise BagelRouteConfigError(f'删除路线文件失败：{error}') from error
 
@@ -1069,6 +1076,9 @@ class BagelRouteStore:
         Raises:
             BagelRouteConfigError: 出生点或房间未登记。
         """
+        if not route.spawn_id and not route.is_room_segment and route.points:
+            first = route.points[0]
+            return BagelSpawnPoint('', route.name, first.layer, first.x, first.y, 16)
         if route.is_room_segment and route.keycard is not None:
             room = next((item for item in self.load_rooms() if item.room_id == route.keycard.room_id), None)
             if room is None:
@@ -1202,7 +1212,7 @@ class BagelRouteStore:
     ) -> str:
         """校验名称合法且不与其他路线重名。"""
         name = validate_route_name(name)
-        if any(route.name == name and route.ref != ignore for route in catalog.routes):
+        if any(route.name == name and route.ref != ignore for route in catalog.all_routes()):
             raise ValueError(f'已经有同名路线：{name}')
         return name
 

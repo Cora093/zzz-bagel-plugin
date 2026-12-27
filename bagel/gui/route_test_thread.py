@@ -134,6 +134,7 @@ class BagelRouteTestThread(QThread):
         self.ctx: ZContext = ctx
         self.route_ref: BagelRouteRef = route_ref
         self._stop_requested: Event = Event()
+        self.session = None
         self._run_lock: Lock = Lock()
         self._owns_run: bool = False
         """本线程是否已取得共享运行状态；只有取得后，停止试跑才能结束运行状态。"""
@@ -168,6 +169,7 @@ class BagelRouteTestThread(QThread):
             trial_ctx.run_context = self._state
             trial_ctx.controller = _TrialController(self.ctx.controller, self._state)
             walker = BagelRouteWalker(trial_ctx, route_ref=self.route_ref, map_layers=layers)
+            walker.confirm_action = self._confirm_action
             result = self._run_with_state(walker, {item.name: item.image_path for item in layers})
         except ValueError as error:
             self.done.emit(False, str(error))
@@ -207,6 +209,15 @@ class BagelRouteTestThread(QThread):
         finally:
             reporter.request_stop()
             reporter.wait()
+
+    def _confirm_action(self, kind: str) -> bool:
+        def stopped() -> bool:
+            return self._stop_requested.is_set() or self._state.is_context_stop
+
+        if not self.session or not self.session.request(kind, stopped):
+            self._stop_requested.set()
+            return False
+        return self._activate_game() and not stopped() and not self.session.expired()
 
     def stop(self) -> None:
         """请求停止试跑；未取得运行状态时只设停止标记，不影响其他功能的运行。"""
