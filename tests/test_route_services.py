@@ -21,6 +21,9 @@ from bagel.route.route_schema import digest
 from bagel.route.route_store import BagelRouteConfigError, BagelRouteStore
 from bagel.route.route_walker import BagelRouteWalker
 
+from .test_route_runtime import card_chain
+from .test_route_v3 import make_chain
+
 
 @pytest.fixture
 def store(empty_work_dir, route_yaml):
@@ -34,22 +37,27 @@ def test_reference_points(store):
         assert len(data['spawns']) == 18
         assert (
             len(data['markers'])
-            == {'雅努斯幻境': 264, '黑水基地': 327, '城郊幻境': 212}[name]
+            == {'雅努斯幻境': 264, '黑水基地': 327, '城郊幻境': 204}[name]
         )
         high, other = data['groups']
         assert len(other['kinds']) == 5
         assert data['default_kinds'] == [item['id'] for item in high['kinds']]
         assert len(data['default_kinds']) == 7
+        assert sum(row['kind'] in data['default_kinds'] for row in data['markers']) == {
+            '雅努斯幻境': 141, '黑水基地': 214, '城郊幻境': 101,
+        }[name]
+        allowed = set(data['default_kinds']) | {item['id'] for item in other['kinds']}
+        assert all(row['kind'] in allowed for row in data['markers'])
         assert [item['id'] for item in high['kinds'] if item['blackwater_only']] == [
             'data_chassis',
             'server_rack',
             'workstation',
         ]
         rows.extend(data['markers'])
-    assert len(rows) == 803
+    assert len(rows) == 795
     assert all(row.keys() == {'layer', 'kind', 'status', 'x', 'y'} for row in rows)
-    assert sum(row['kind'] in data['default_kinds'] for row in rows) == 464
-    assert Counter(row['status'] for row in rows) == {'normal': 601, 'rotating': 202}
+    assert sum(row['kind'] in data['default_kinds'] for row in rows) == 456
+    assert Counter(row['status'] for row in rows) == {'normal': 593, 'rotating': 202}
     assert Counter(
         row['layer'].split('_')[0]
         for row in rows
@@ -57,6 +65,16 @@ def test_reference_points(store):
     ) == {'黑水基地/Layer01': 144, '黑水基地/Layer02': 152, '黑水基地/Layer03': 31}
     with pytest.raises(ValueError):
         map_markers(store, '../')
+
+
+@pytest.mark.parametrize('marker', [{}, {'status': 'unknown'}, {'status': None}])
+def test_invalid_marker_status(store, tmp_path, monkeypatch, marker):
+    monkeypatch.setattr('bagel.route.map_markers.PLUGIN_DIR', tmp_path)
+    path = tmp_path / 'data/map_markers/城郊幻境.json'
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps([marker]), encoding='utf-8')
+    with pytest.raises(ValueError, match='status'):
+        map_markers(store, '城郊幻境')
 
 
 def test_official_presets(store):
@@ -93,6 +111,77 @@ def test_official_presets(store):
     assert not config.auto_buy_keycard
     manager.apply(None)
     assert manager.snapshot() == before
+
+
+@pytest.mark.parametrize('instance,group', [(1, 'alpha'), (0, 'beta')])
+def test_profile_isolation_and_first_claim(store, instance, group):
+    config = BagelConfig(0, 'alpha')
+    config.mode = 'rally'
+    a = BagelPresetManager(config, store)
+    before = a.snapshot()
+    a.apply('official_janus_run')
+    saved = a.presets.load()
+    selected = a.snapshot()
+    # 模拟升级前只有两份全局状态文件的目录。
+    (store.data_dir / 'route_owner.txt').unlink()
+    a = BagelPresetManager(config, store)
+    assert a.presets.load() == saved
+    other = BagelConfig(instance, group)
+    other.mode = 'run'
+    b = BagelPresetManager(other, store)
+    assert b.presets.path != a.presets.path
+    assert b.choices()['active_preset_id'] is None
+    assert b.presets.load()['free_mode_snapshot'] is None
+    b.apply(None)
+    assert other.mode == 'run'
+    b.store.set_active_route('janus_video_store', None)
+    b.apply(b.choices()['presets'][2]['id'])
+    a = BagelPresetManager(BagelConfig(0, 'alpha'), b.store)
+    assert a.snapshot() == selected and a.presets.load() == saved
+    a.apply(None)
+    assert a.snapshot() == before
+    b.apply(None)
+    assert b.store.load_catalog().active_ref('janus_video_store') is None
+
+
+def test_snapshot_blocks_delete_and_recovers_missing_route(store, monkeypatch):
+    route = store.copy_route(BagelRouteRef('default', '录像店-默认'), '保留副本')
+    a, b = [BagelPresetManager(BagelConfig(i, group), store) for i, group in enumerate(['alpha', 'beta'])]
+    for manager in (a, b):
+        manager.config.mode = 'rally'
+        manager.config.difficulty = '困难'
+        manager.set_enabled(route.ref, True)
+        before = manager.snapshot()
+        manager.apply('official_janus_run')
+    with pytest.raises(BagelRouteConfigError, match='alpha.*自由配置.*beta'):
+        b.store.delete_custom_route(route.route_id)
+    original = b.presets.path.read_bytes()
+    store._route_path(route.ref).unlink()
+    prompt = b.apply(None)
+    assert prompt.requires_confirmation and prompt.invalid_refs == (route.ref,)
+    with monkeypatch.context() as patch:
+        patch.setattr(b.store, '_write_settings', Mock(side_effect=OSError('写入失败')))
+        with pytest.raises(OSError, match='写入失败'):
+            b.apply(None, ignore_invalid=True)
+    assert b.presets.path.read_bytes() == original
+    b.apply(None, ignore_invalid=True)
+    before['enabled_refs'].remove(route.ref.to_dict())
+    assert b.snapshot() == before
+    assert b.store.load_catalog().active_ref(route.spawn_id) is None
+    assert b.presets.load()['free_mode_snapshot'] is None
+    assert a.presets.load()['free_mode_snapshot'] is not None
+
+
+@pytest.mark.parametrize('theme', ['LIGHT', 'DARK'])
+def test_settings_profile_buy_and_corrupt_presets(tmp_path, theme):
+    import subprocess
+    import sys
+
+    # 独立事件循环，避免主题切换触发其他页面遗留的 Qt 回调。
+    subprocess.run(
+        [sys.executable, '-B', '-m', 'tests.tools.check_route_settings', str(tmp_path), theme],
+        check=True, timeout=60,
+    )
 
 
 def test_draft_and_room(store):
@@ -205,6 +294,106 @@ def test_extract_to_room_boundary(store):
     assert store.trial_route(ref).points == store.trial_route(entry.ref).points
     raw = route_pack.export_pack(store, [ref], pack_id='entry', name='到门前')
     assert route_pack.validate_pack(store, raw).resolve(ref).is_entry_segment
+
+
+def test_detached_segment_has_independent_endpoints(store):
+    _, _, first, last = make_chain(store)
+    chain = BagelRouteRef('custom', 'chain', 'chain')
+    ref = BagelRouteRef.from_dict(route_edit.detach_segment(store, chain, last.ref))
+    clone = store.load_route(ref)
+    assert set(clone.anchors.values()).isdisjoint(last.anchors.values())
+    last.points = [replace(point, x=point.x + 4) for point in last.points]
+    store.save_custom_route(last.route_id, last.points)
+    assert store.load_route(ref).points == clone.points
+    assert store.load_route(chain).points == [first.points[0], *clone.points]
+    assert all(item['ref'] != chain.to_dict() for item in route_edit.affected_routes(store, last.ref))
+
+
+def test_export_only_selected_dependencies(store):
+    anchors, chain, first, last = make_chain(store)
+    alternate = first.copy()
+    alternate.route_id, alternate.name = 'custom_other', '另一起点'
+    other = dict(chain, id='other', name='另一链', segments=[alternate.ref.to_dict(), last.ref.to_dict()])
+    store.save_chains(anchors, [chain, other], [alternate])
+    a, b = [BagelRouteRef('custom', name, 'chain') for name in ('chain', 'other')]
+    for selected, routes, chains in [
+        ([last.ref], [last], []),
+        ([a], [first, last], [a]),
+        ([b, last.ref], [alternate, last], [b]),
+        ([a, b], [first, alternate, last], [a, b]),
+        ([first.ref], [first], []),
+    ]:
+        raw = route_pack.export_pack(store, selected, name='分享', pack_id='pack')
+        payload = json.loads(raw)['payload']
+        assert sorted(r['id'] for r in payload['routes']) == sorted(r.route_id for r in routes)
+        assert [c['id'] for c in payload['chains']] == [c.route_id for c in chains]
+        assert {item['id'] for item in payload['anchors']} == {
+            key for route in routes for key in route.anchors.values() if key in anchors
+        }
+
+
+def test_entry_pack_uses_selected_room_or_default(store):
+    room = store.load_rooms()[0]
+    entry = BagelRouteRef('default', next(iter(room.initial_entry_routes.values())))
+    default = BagelRouteRef('default', room.initial_room_route)
+    custom = store.copy_route(default, '室内副本')
+    for selected in [custom.ref, None]:
+        store.set_keycard_route(room.room_id, None, selected)
+        original = store.settings_path.read_bytes()
+        raw = route_pack.export_pack(store, [entry], name='进门', pack_id='card')
+        payload = json.loads(raw)['payload']
+        assert set(payload) == {'routes', 'chains', 'anchors'}
+        assert sorted((r['role'], r['id']) for r in payload['routes']) == [
+            ('entry', entry.route_id), ('room', (selected or default).route_id),
+        ]
+        assert store.settings_path.read_bytes() == original
+
+
+def test_complete_card_chain_keeps_its_own_room(store):
+    room, _, chain = card_chain(store)
+    default = BagelRouteRef('default', room.initial_room_route)
+    custom = store.copy_route(default, '另一室内段')
+    store.set_keycard_route(room.room_id, None, custom.ref)
+    raw = route_pack.export_pack(store, [chain], name='房卡链', pack_id='card')
+    payload = json.loads(raw)['payload']
+    assert len(payload['chains']) == 1 and len(payload['routes']) == 2
+    assert [r['id'] for r in payload['routes'] if r['role'] == 'room'] == [default.route_id]
+
+
+def test_late_heartbeat_and_queued_input(monkeypatch):
+    from bagel.gui.route_test_thread import _TrialController
+
+    now = 10.0
+    monkeypatch.setattr('bagel.gui.trial_session.monotonic', lambda: now)
+    trial = TrialSession(Mock(), {})
+    controller = Mock()
+    queued = _TrialController(controller, Mock(is_context_stop=False), trial).interact
+    trial.heartbeat(trial.run_id)
+    assert trial._deadline == 11.5
+    queued()
+    now = 11.5
+    with pytest.raises(ValueError, match='失效'):
+        trial.heartbeat(trial.run_id)
+    queued()
+    controller.interact.assert_called_once_with()
+    queued(release=True)
+    assert controller.interact.call_count == 2
+
+
+def test_expired_pending_confirmation(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr('bagel.gui.trial_session.monotonic', lambda: now)
+    pending = Event()
+    trial = TrialSession(lambda event, data: pending.set() if data.get('pending') else None, {})
+    with ThreadPoolExecutor() as pool:
+        waiting = pool.submit(trial.request, 'door', lambda: False)
+        assert pending.wait(1)
+        token = trial.snapshot()['pending']['request_id']
+        now = 1.5
+        with pytest.raises(ValueError, match='失效'):
+            trial.confirm(trial.run_id, token, True)
+        assert not waiting.result(1)
+        assert not trial.can_input()
 
 
 def test_trial_confirmation_is_single_use():

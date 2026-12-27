@@ -117,16 +117,32 @@ class RouteSettings(SimpleCardWidget):
         self.summary.setVisible(not config.is_rally)
         try:
             choices = self.manager.choices()
-            self._rows = self.manager.route_summary() if not config.is_rally else []
         except _ERRORS as exc:
             self.description.setText(str(exc))
-            self.combo.setEnabled(False)
-            self.summary.hide()
+            self.setEnabled(False)
+            self._ids.clear()
+            with QSignalBlocker(self.combo):
+                self.combo.clear()
             self.notice.hide()
             self.modified.hide()
             self.reset.hide()
+        else:
+            self.setEnabled(True)
+            self._show_presets(choices)
+        try:
+            self._rows = self.manager.route_summary() if not config.is_rally else []
+        except _ERRORS as exc:
+            self.count.setText(str(exc))
+            self.expand.hide()
+            self.body.hide()
             return
-        self.combo.setEnabled(True)
+        self.expand.show()
+        count = sum(row['active'] for row in self._rows)
+        mode = '开房卡' if config.is_keycard else '跑刀'
+        self.count.setText(f'{config.map_name} · {mode}    已启用 {count} / {len(self._rows)} 条路线')
+        self._show_rows(self.expand.isChecked())
+
+    def _show_presets(self, choices: dict) -> None:
         presets = choices['presets']
         active = choices['active_preset_id']
         with QSignalBlocker(self.combo):
@@ -142,10 +158,6 @@ class RouteSettings(SimpleCardWidget):
         self.notice.setVisible(active is not None)
         self.modified.setVisible(choices['modified'])
         self.reset.setVisible(choices['modified'])
-        count = sum(row['active'] for row in self._rows)
-        mode = '开房卡' if config.is_keycard else '跑刀'
-        self.count.setText(f'{config.map_name} · {mode}    已启用 {count} / {len(self._rows)} 条路线')
-        self._show_rows(self.expand.isChecked())
 
     def _show_rows(self, expanded: bool) -> None:
         self.expand.setText('收起' if expanded else '展开')
@@ -185,13 +197,21 @@ class RouteSettings(SimpleCardWidget):
             return manager.reset(**options) if reset else manager.apply(preset_id, **options)
 
         try:
-            result = apply()
-            if result.needs_confirmation:
-                box = BuyConfirmation(result.message, self.window())
+            options = {}
+            while (result := apply(**options)).needs_confirmation:
+                if result.invalid_refs:
+                    box = MessageBox('恢复自由配置', result.message, self.window())
+                    box.yesButton.setText('关闭失效路线并恢复')
+                    box.cancelButton.setText('取消')
+                else:
+                    box = BuyConfirmation(result.message, self.window())
                 if not box.exec() or self.manager is not manager:
                     self.refresh()
                     return
-                apply(confirm_auto_buy=not box.keep_off, keep_auto_buy_off=box.keep_off)
+                if result.invalid_refs:
+                    options['ignore_invalid'] = result.invalid_refs
+                else:
+                    options.update(confirm_auto_buy=not box.keep_off, keep_auto_buy_off=box.keep_off)
         except _ERRORS as exc:
             MessageBox('无法应用快捷配置', str(exc), self.window()).exec()
             self.refresh()

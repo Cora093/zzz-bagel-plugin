@@ -188,7 +188,7 @@ def export_pack(
     author: str = '',
     summary: str = '',
 ) -> str:
-    catalog = store.load_assets()
+    catalog = store.load_catalog(read_only=True)
     selected = set(refs)
     routes = {r.ref: r for r in catalog.routes}
     chains = {BagelRouteRef('custom', c['id'], 'chain'): c for c in catalog.chains}
@@ -196,10 +196,23 @@ def export_pack(
         raise ValueError('未选择有效路线')
     included = []
     for ref, chain in sorted(chains.items(), key=lambda pair: pair[0].route_id):
-        segments = {BagelRouteRef.from_dict(item) for item in chain['segments']}
-        if ref in selected or segments.intersection(refs):
+        if ref in selected:
             included.append(chain)
-            selected.update(segments)
+            selected.update(BagelRouteRef.from_dict(item) for item in chain['segments'])
+    # 完整房卡链已自带室内段，单独选择入口或只到门前的链才需要补齐。
+    for ref in refs:
+        route = catalog.resolve(ref)
+        if not route.is_entry_segment:
+            continue
+        room_id = route.keycard.room_id
+        indoor = catalog.keycard_selection(room_id).room
+        room = catalog.room(room_id)
+        if not indoor and room and room.initial_room_route:
+            indoor = BagelRouteRef('default', room.initial_room_route)
+        part = routes.get(indoor)
+        if not part or not part.is_room_segment or part.keycard.room_id != room_id or catalog.segment_problem(part):
+            raise ValueError(f'房间 {room_id} 缺少有效室内段')
+        selected.add(indoor)
     parts = sorted(
         (routes[r] for r in selected if r in routes), key=lambda r: r.route_id
     )

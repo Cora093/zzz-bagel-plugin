@@ -18,6 +18,7 @@ import json
 import os
 import uuid
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
@@ -65,6 +66,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from zzz_od.context.zzz_context import ZContext
+
+    from ..config import BagelConfig
 
 SPAWN_FILE: tuple[str, ...] = ('assets', 'game_data', 'bagel', 'spawn_points.yml')
 """出生点清单相对插件目录的路径。"""
@@ -456,6 +459,58 @@ class BagelRouteStore:
         self.settings_path: Path = self.data_dir / 'route_settings.yml'
         self.spawn_path: Path = PLUGIN_DIR.joinpath(*SPAWN_FILE)
         self.room_path: Path = PLUGIN_DIR.joinpath(*ROOM_FILE)
+
+    @serialized
+    def for_config(self, config: BagelConfig) -> BagelRouteStore:
+        """资产共享。原目录的预设和启用选择只归首次绑定的配置。"""
+        instance = getattr(config, 'instance_idx', None)
+        group = getattr(config, 'group_id', None)
+        if type(instance) is not int or not isinstance(group, str):
+            return self
+        key = f'{instance}_{group.encode().hex()}'
+        owner = self.data_dir / 'route_owner.txt'
+        if not owner.exists():
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                with owner.open('x', encoding='ascii') as stream:
+                    stream.write(key)
+            except FileExistsError:
+                pass
+        directory = self.data_dir
+        if owner.read_text(encoding='ascii') != key:
+            directory = self.data_dir / 'route_profiles' / key
+        scoped = copy(self)
+        scoped.settings_path = directory / 'route_settings.yml'
+        return scoped
+
+    def _check_saved_references(self, ref: BagelRouteRef) -> None:
+        owner = self.data_dir / 'route_owner.txt'
+        profiles = [(self.data_dir, owner.read_text('ascii') if owner.exists() else '')]
+        profiles.extend((p, p.name) for p in (self.data_dir / 'route_profiles').glob('*') if p.is_dir())
+        affected = []
+        for directory, key in profiles:
+            try:
+                label = '原配置'
+                if key:
+                    instance, group = key.split('_', 1)
+                    label = f'账号 {instance} / 应用组 {bytes.fromhex(group).decode()}'
+                presets = directory / 'presets.yml'
+                if presets.exists():
+                    data = yaml.safe_load(presets.read_bytes())
+                    snapshot = data['free_mode_snapshot']
+                    if snapshot and any(BagelRouteRef.from_dict(raw) == ref for raw in snapshot['enabled_refs']):
+                        affected.append(f'{label}的自由配置')
+                settings = directory / 'route_settings.yml'
+                if settings != self.settings_path and settings.exists():
+                    other = copy(self)
+                    other.settings_path = settings
+                    active, rooms = other._read_settings()
+                    if ref in active.values() or any(ref == s.room or ref in s.entries.values() for s in rooms.values()):
+                        affected.append(f'{label}的启用路线')
+            except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as error:
+                raise BagelRouteConfigError(f'无法检查{label}的路线引用') from error
+        if affected:
+            raise BagelRouteConfigError('路线仍被以下配置引用：' + '、'.join(affected))
 
     # ---------- 读取 ----------
 
@@ -960,6 +1015,7 @@ class BagelRouteStore:
         path = self._route_path(ref)
         if not path.is_file():
             raise BagelRouteConfigError(f'路线不存在：{ref}')
+        self._check_saved_references(ref)
         catalog = self.load_catalog()
         if any(ref.to_dict() in chain['segments'] for chain in catalog.chains):
             raise BagelRouteConfigError('路线仍被流程链引用')
@@ -1142,16 +1198,31 @@ class BagelRouteStore:
             if not isinstance(old, dict):
                 raise BagelRouteConfigError(f'原路线格式无效，无法备份：{path.name}')
             if old.get('version') == 2:
-                backup = self.custom_dir / '.v2_backup' / path.name
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                if not backup.exists():
-                    tmp = backup.with_suffix('.tmp')
-                    try:
-                        tmp.write_bytes(original)
-                        os.replace(tmp, backup)
-                    finally:
-                        tmp.unlink(missing_ok=True)
+                self._backup_v2(path, original, route.ref)
         _atomic_write(path, text, check)
+
+    def _backup_v2(self, path: Path, original: bytes, ref: BagelRouteRef) -> None:
+        backup = self.custom_dir / '.v2_backup' / path.name
+        tmp = backup.with_name(f'{path.name}.{uuid.uuid4().hex}.tmp')
+        try:
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            existing = backup.exists()
+            if not existing:
+                tmp.write_bytes(original)
+            raw = (backup if existing else tmp).read_bytes()
+            if not raw or (not existing and raw != original):
+                raise ValueError('备份为空或读回内容不符')
+            data = json.loads(raw)
+            if not isinstance(data, dict) or data.get('version') != 2 or 'schema_version' in data:
+                raise ValueError('备份版本无效')
+            if BagelRoute.from_dict(data, SOURCE_CUSTOM).ref != ref:
+                raise ValueError('备份路线标识不符')
+            if not existing:
+                os.replace(tmp, backup)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise BagelRouteConfigError(f'旧路线备份无效：{path.name}，{error}') from error
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def _read_settings(
         self,

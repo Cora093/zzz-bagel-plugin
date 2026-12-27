@@ -137,6 +137,7 @@ class BagelApp(ZApplication):
             run_record=record,
         )
         self.config: BagelConfig = config
+        self._route_store: BagelRouteStore | None = None
         self.attempts: int = 0
         self._last_watch_attempt: int = -1
         self.success_rounds: int = 0
@@ -588,7 +589,8 @@ class BagelApp(ZApplication):
         try:
             self.config.validate()
             self._time_limit_plan = self._build_time_limit_plan()
-            catalog = BagelRouteStore(self.ctx).load_catalog()
+            self._route_store = BagelRouteStore(self.ctx).for_config(self.config)
+            catalog = self._route_store.load_catalog()
             if self._is_rally():
                 self._room_names = self._check_rally_ready(catalog)
                 self._card_stocks = dict.fromkeys(self._room_names)
@@ -1338,6 +1340,7 @@ class BagelApp(ZApplication):
                 self._map_layers = load_map_locators(map_id=None if is_rally else self._entry_map)
             walker = BagelRouteWalker(
                 self.ctx, blueprint_priority=self.config.blueprint_priority,
+                store=self._route_store,
                 keycard_rooms=self._available_rooms() if uses_keycard else None,
                 turn_memory=self._turn_memory,
                 organize_backpack=True,

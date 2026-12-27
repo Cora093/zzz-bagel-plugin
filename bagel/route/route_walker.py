@@ -605,6 +605,7 @@ class BagelRouteWalker(BagelOperation):
         rally: bool = False,
         rally_map_modes: Mapping[str, Collection[str]] | None = None,
         auction_card_capped: bool = False,
+        store: BagelRouteStore | None = None,
     ) -> None:
         """加载出生点清单并准备定位。
 
@@ -624,6 +625,7 @@ class BagelRouteWalker(BagelOperation):
                 每层约 6 MiB，23 层合计约 135 MiB，逐局加载会让内存随局数上涨。
             low_priority: 低优先级物品（类型 -> 选中的品质），开箱入箱与整理背包共用。
             auction_card_capped: 本区服本周是否已达到竞拍金卡上限。
+            store: 当前账号和应用组绑定的路线存储。
             skip_low_yield: 是否按 `LOW_YIELD_SKIP_MAX` 跳过低出货容器；路线试跑默认关闭。
             difficulty: 本局难度；出生点识别只比较该难度会出现的出生点。
                 None 表示难度未知（路线试跑），比较全部出生点。
@@ -637,7 +639,7 @@ class BagelRouteWalker(BagelOperation):
         # 不加「检测游戏窗口」节点：执行器只在确认局内后创建，这个节点用不上；
         # 而它的回调闭包引用执行器自身，执行器结束后要等完整垃圾回收才能释放。
         super().__init__(ctx, op_name='贝果-路线执行', timeout_seconds=-1, need_check_game_win=False)
-        self.store: BagelRouteStore = BagelRouteStore(self.ctx)
+        self.store: BagelRouteStore = store or BagelRouteStore(self.ctx)
         self.keycard_rooms: tuple[str, ...] | None = (
             tuple(keycard_rooms) if keycard_rooms is not None and route_ref is None else None
         )

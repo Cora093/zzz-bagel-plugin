@@ -1400,7 +1400,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         if self.config is None:
             return
         try:
-            catalog = BagelRouteStore(self.ctx).load_catalog()
+            catalog = self.route_settings.manager.store.load_catalog()
         except (OSError, ValueError, BagelRouteConfigError) as error:
             # 读取失败时无法判断哪些路线已关闭，保留原策略，直到下次刷新成功。
             self._rally_read_error = f'拉力模式读取路线失败，已保留分图策略。请重新打开设置页重试。{error}'
@@ -1520,7 +1520,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         if self._rally_read_error is not None:
             return [('error', self._rally_read_error)]
         try:
-            catalog = BagelRouteStore(self.ctx).load_catalog()
+            catalog = self.route_settings.manager.store.load_catalog()
         except (OSError, ValueError, BagelRouteConfigError) as error:
             return [('error', f'拉力模式：{error}')]
         modes = self.config.rally_map_modes
@@ -1604,7 +1604,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         map_name = self.config.map_name
         difficulty = self.config.run_difficulty
         try:
-            count = BagelRouteStore(self.ctx).load_catalog().validate_run_selection(map_name, difficulty)
+            count = self.route_settings.manager.store.load_catalog().validate_run_selection(map_name, difficulty)
         except BagelRouteConfigError as error:
             return 'error', f'无法启动：{error}'
         except (OSError, ValueError) as error:
@@ -1616,7 +1616,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         """开房卡：已选房间能不能跑，每个房间一行列出可用出生点或缺什么；多选时再写覆盖了几个出生点。"""
         assert self.config is not None
         try:
-            catalog = BagelRouteStore(self.ctx).load_catalog()
+            catalog = self.route_settings.manager.store.load_catalog()
         except (OSError, ValueError, BagelRouteConfigError) as error:
             return [('error', f'开房卡：{error}')]
         room_ids = self.config.keycard_rooms
@@ -1662,7 +1662,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
     def _read_rooms(self) -> None:
         """读开房卡房间清单；读不到时按没有房间处理。"""
         try:
-            self._rooms = BagelRouteStore(self.ctx).load_catalog().rooms
+            self._rooms = self.route_settings.manager.store.load_catalog().rooms
         except (OSError, ValueError, BagelRouteConfigError):
             log.error('贝果设置页读取房间清单失败', exc_info=True)
             self._rooms = []
@@ -1709,7 +1709,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
     def _room_spawns(self) -> dict[str, str]:
         """各房间开启了入口段的出生点，用顿号连起来；读不到路线时返回空，列表就不显示出生点。"""
         try:
-            catalog = BagelRouteStore(self.ctx).load_catalog()
+            catalog = self.route_settings.manager.store.load_catalog()
         except (OSError, ValueError, BagelRouteConfigError):
             log.error('贝果设置页读取房间出生点失败', exc_info=True)
             return {}
@@ -2386,6 +2386,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
 
         try:
             editor = acquire_route_editor(self.ctx)
+            editor.store = self.route_settings.manager.store
             url = editor.start()
         except (OSError, ValueError, RuntimeError) as error:
             log.error('打开贝果路线编辑器失败', exc_info=True)
@@ -2480,6 +2481,10 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             self._config_error.show()
             return
         self.config = config
+        self.route_settings.bind(config, BagelRouteStore(self.ctx))
+        if self._route_editor is not None and self._route_editor.is_running:
+            self._route_editor.store = self.route_settings.manager.store
+            self._publish_route_changes()
         if previous_config is not self.config:
             self._last_single_mode = MODE_RUN
         problem = self.config.stored_mode_map_problem()
@@ -2505,7 +2510,6 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.sell_mode_selector.set_value(self.config.sell_mode)
         for control, field in bindings:
             control.init_with_adapter(get_prop_adapter(self.config, field))
-        self.route_settings.bind(config, BagelRouteStore(self.ctx))
         self._refresh_target()
         self._refresh_low_priority()
         self._config_loaded = True

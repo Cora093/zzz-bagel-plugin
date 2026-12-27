@@ -128,6 +128,8 @@ class BagelConfig(ApplicationConfig):
     def __init__(self, instance_idx: int, group_id: str) -> None:
         """加载当前账号和应用组的配置。"""
         super().__init__(APP_ID, instance_idx, group_id)
+        self.instance_idx = instance_idx
+        self.group_id = group_id
 
     @property
     def mode(self) -> str:

@@ -6,7 +6,8 @@ from threading import Condition
 from time import monotonic
 from uuid import uuid4
 
-HEARTBEAT_TIMEOUT = 6.0
+HEARTBEAT_TIMEOUT = 1.5
+POLL_MS = 50
 ACTION_NAMES = {
     'card_reader': '刷卡（可能消耗门禁卡）',
     'door': '开门',
@@ -56,10 +57,14 @@ class TrialSession:
             self._publish('trial_log', {'run_id': self.run_id, **row})
             self._publish('trial_status', self.snapshot())
 
-    def expired(self) -> bool:
+    def can_input(self) -> bool:
+        with self._condition:
+            return self._phase == 'running' and not self.expired()
+
+    def expired(self, *, margin: float = 0) -> bool:
         with self._condition:
             return (
-                self._phase in ('running', 'waiting') and monotonic() >= self._deadline
+                self._phase in ('running', 'waiting') and monotonic() + margin >= self._deadline
             )
 
     def _check(self, run_id: str) -> None:
@@ -114,5 +119,5 @@ class TrialSession:
             }
             self.log(message)
             while self._pending and not stopped() and not self.expired():
-                self._condition.wait(timeout=0.2)
+                self._condition.wait(timeout=POLL_MS / 1000)
             return self._phase == 'running' and not stopped() and not self.expired()

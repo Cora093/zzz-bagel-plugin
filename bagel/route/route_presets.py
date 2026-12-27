@@ -127,6 +127,7 @@ class PresetResult:
     message: str = ''
     buy_keycard_limit: int | None = None
     preset_name: str = ''
+    invalid_refs: tuple[BagelRouteRef, ...] = ()
 
     @property
     def requires_confirmation(self) -> bool:
@@ -135,9 +136,9 @@ class PresetResult:
 
 class PresetStore:
     def __init__(self, store: BagelRouteStore, config: BagelConfig | None = None):
-        self.store = store
+        self.store = store.for_config(config) if config is not None else store
         self.config = config
-        self.path = store.data_dir / 'presets.yml'
+        self.path = self.store.settings_path.with_name('presets.yml')
 
     def _validate(self, data: dict, *, restoring: bool = False) -> None:
         fields(
@@ -217,7 +218,10 @@ class PresetStore:
                 'presets': presets,
             }
         else:
-            data = yaml.safe_load(self.path.read_text(encoding='utf-8'))
+            try:
+                data = yaml.safe_load(self.path.read_text(encoding='utf-8'))
+            except (yaml.YAMLError, UnicodeError) as error:
+                raise BagelRouteConfigError('快捷配置文件 presets.yml 已损坏') from error
         self._validate(data, restoring=restoring)
         return data
 
@@ -376,8 +380,8 @@ class BagelPresetManager:
 
     def __init__(self, config: BagelConfig, store: BagelRouteStore):
         self.config = config
-        self.store = store
         self.presets = PresetStore(store, config)
+        self.store = self.presets.store
 
     def _snapshot(self, catalog: BagelRouteCatalog, scope: dict | None = None) -> dict:
         # 自由底稿覆盖全部地图。比较预设时只取该地图和模式实际控制的槽位。
@@ -495,6 +499,7 @@ class BagelPresetManager:
         *,
         confirm_auto_buy: bool = False,
         keep_auto_buy_off: bool = False,
+        ignore_invalid: bool | tuple[BagelRouteRef, ...] = False,
     ) -> PresetResult:
         """首次切换保存全图底稿，确认未完成时三份文件均保持原状。"""
         if confirm_auto_buy is True and keep_auto_buy_off is True:
@@ -506,11 +511,22 @@ class BagelPresetManager:
             decision = False
         catalog = self.store.load_catalog(read_only=True)
         current = self._snapshot(catalog)
-        if (
-            preset_id is None
-            and self.presets.load(restoring=True)['active_preset_id'] is None
-        ):
-            return PresetResult(current, preset_name='自由配置')
+        invalid = []
+        if preset_id is None:
+            saved = self.presets.load(restoring=True)
+            if saved['active_preset_id'] is None:
+                return PresetResult(current, preset_name='自由配置')
+            for raw in saved['free_mode_snapshot']['enabled_refs']:
+                ref = BagelRouteRef.from_dict(raw)
+                try:
+                    catalog.binding(ref)
+                except BagelRouteConfigError:
+                    invalid.append(ref)
+            if invalid and ignore_invalid is not True and ignore_invalid != tuple(invalid):
+                return PresetResult(
+                    None, True, f'自由配置有 {len(invalid)} 条路线已失效。关闭这些路线并恢复其余设置？',
+                    invalid_refs=tuple(invalid),
+                )
         original = self.config.data
         config_path = Path(self.config.file_path)
         paths = [config_path, self.store.settings_path, self.presets.path]
@@ -524,6 +540,10 @@ class BagelPresetManager:
                 if result.requires_confirmation:
                     return result
                 target = result.settings
+                if invalid:
+                    target['enabled_refs'] = [
+                        raw for raw in target['enabled_refs'] if BagelRouteRef.from_dict(raw) not in invalid
+                    ]
                 self._select(catalog, target, restoring=preset_id is None)
                 # 始终只合并六项受控设置；旧单房间配置仍按原有读取规则兼容。
                 updated = deepcopy(original)

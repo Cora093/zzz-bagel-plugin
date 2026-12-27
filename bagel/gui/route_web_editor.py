@@ -53,7 +53,7 @@ from ..route.route_store import (
 from .local_web_server import EventSubscription, LocalWebServer
 from .record_overlay import BagelRecordOverlay
 from .run_overlay import BagelRunOverlay
-from .trial_session import TrialSession
+from .trial_session import POLL_MS, TrialSession
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -143,7 +143,7 @@ class BagelRouteEditor(QObject):
         self.test_thread: Any = None
         self._trial: TrialSession | None = None
         self._trial_timer = QTimer(self)
-        self._trial_timer.setInterval(250)
+        self._trial_timer.setInterval(POLL_MS)
         self._trial_timer.timeout.connect(self._check_trial)
         self.locate_thread: Any = None
         self.track_thread: Any = None
@@ -261,6 +261,9 @@ class BagelRouteEditor(QObject):
             self._closing = True
             QObject.disconnect(self._theme_connection)
             self._cancel_pending_calls('正在关闭编辑器')
+            self._trial_timer.stop()
+            if self._trial:
+                self._trial.finish('stopped', '编辑器服务已关闭，试跑已停止')
             self._stop_web_server()
             self._overlay_timer.stop()
             self._run_overlay_timer.stop()
@@ -935,6 +938,7 @@ class BagelRouteEditor(QObject):
         thread = BagelRouteTestThread(self.ctx, route.ref, self)
         self._trial = TrialSession(self._publish, route.ref.to_dict())
         thread.session = self._trial
+        thread.store = self.store
         self._trial_timer.start()
         self.test_thread = thread
         thread.status_changed.connect(self._on_trial_status)
@@ -951,7 +955,8 @@ class BagelRouteEditor(QObject):
         self._set_status(message)
 
     def _check_trial(self) -> None:
-        if self._trial and self._trial.expired():
+        # 为下一轮检查和实际停键各留一个轮询周期。
+        if self._trial and self._trial.expired(margin=2 * POLL_MS / 1000):
             self._trial.finish('disconnected', '页面已失联，已停止试跑')
             self._stop_test()
 

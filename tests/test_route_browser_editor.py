@@ -1195,13 +1195,20 @@ def test_editor_locate_track_record_and_trial_flows(
         assert _post('/api/trial/heartbeat', run)['data']['phase'] == 'running'
         assert not _post('/api/trial/confirm', dict(run, request_id='old', confirmed=True))['ok']
         assert _post('/api/routes', {'name': '冲突', 'spawn_id': spawn['spawn_id']})['ok'] is False
-        assert _post('/api/trial/stop')['ok'] is True
+        assert _post('/api/trial/stop', run)['ok'] is True
+        assert editor._trial.snapshot()['phase'] == 'stopped'
         assert not _post('/api/trial/heartbeat', run)['ok']
         assert _post('/api/trial/start', {'ref': sample_route['ref']})['ok']
-        editor._trial._deadline = 0
-        editor._check_trial()
+        assert editor._trial_timer.interval() <= 150
+        trial = editor._trial
+        started = trial._deadline - 1.5
+        while editor.test_thread is not None and time.monotonic() - started < 1.5:
+            qt_app.processEvents()
+            time.sleep(0.001)
+        assert time.monotonic() - started <= 1.5
         assert editor._trial.snapshot()['phase'] == 'disconnected'
         assert editor.test_thread is None
+        assert not _post('/api/trial/heartbeat', {'run_id': trial.run_id})['ok']
 
         # 关闭服务并确认 SSE 后台消费线程收到全部预期事件
         editor.close()

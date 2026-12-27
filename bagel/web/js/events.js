@@ -1,4 +1,4 @@
-import { trialLog, trialStatus, leave } from './trial.js';
+import { trialLog, trialStatus, leave, disconnectTrial } from './trial.js';
 import { ROOM_PREFIX, activeRouteOf, getSpawn, hasUnsavedEdits, resetDraft, routeByKey, routeKey, routesForSpawn, state, wrap } from './state.js';
 import { defaultFloor, fitMap, floorOf, focusRoute, followFloor, locatedText, renderMapTabs } from './maps.js';
 import { cancelInsert, hidePointMenu, renderAll, renderDetail } from './point_editor.js';
@@ -269,6 +269,7 @@ function connectEvents() {
   });
   eventSource.addEventListener('server_closing', (ev) => {
     state.serverClosed = true;
+    disconnectTrial('编辑器服务已关闭，试跑已停止');
     if (eventSource) {
       eventSource.close();
       eventSource = null;
@@ -278,7 +279,10 @@ function connectEvents() {
     syncTopBar();
   });
   eventSource.onerror = () => {
-    if (!state.serverClosed) setTopStatus('与主程序连接断开，正在重连…', true);
+    if (state.serverClosed || left) return;
+    disconnectTrial('与主程序连接断开，试跑确认已取消');
+    setTopStatus(eventSource.readyState === EventSource.CLOSED ? '与主程序连接已关闭' : '与主程序连接断开，正在重连…', true);
+    syncTopBar();
   };
 }
 

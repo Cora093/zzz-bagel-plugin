@@ -303,12 +303,28 @@ def detach_segment(
 ) -> dict:
     catalog = store.load_assets()
     chain = _find_chain(catalog, ref)
+    parts = chain_routes(chain, {r.ref: r for r in catalog.routes})
     index = chain['segments'].index(segment.to_dict())
-    route = catalog.resolve(segment).copy()
+    route = parts[index]
     if route.role != 'segment':
         raise ValueError('请选择共用路段')
-    route.route_id, route.source = store._new_custom_id(), 'custom'
-    route.name = _name(catalog, route.name)
-    chain['segments'][index] = route.ref.to_dict()
-    store.save_chains(catalog.anchors, catalog.chains, [route])
-    return route.ref.to_dict()
+    # 复制自定义端点及使用这些接缝的相邻段，保留出生点和房间绑定。
+    replacements = {}
+    for key in set(route.anchors.values()) & catalog.anchors.keys():
+        new_key = f'anchor:{uuid4().hex}'
+        catalog.anchors[new_key] = catalog.anchors[key].copy()
+        replacements[key] = new_key
+    pending = []
+    for pos, part in enumerate(parts):
+        if pos != index and not replacements.keys() & set(part.anchors.values()):
+            continue
+        clone = part.copy()
+        clone.route_id, clone.source = store._new_custom_id(), 'custom'
+        clone.name = _name(catalog, part.name)
+        clone.anchors = {side: replacements.get(key, key) for side, key in part.anchors.items()}
+        catalog.routes.append(clone)
+        pending.append(clone)
+        chain['segments'][pos] = clone.ref.to_dict()
+    chain['anchors'] = {side: replacements.get(key, key) for side, key in chain['anchors'].items()}
+    store.save_chains(catalog.anchors, catalog.chains, pending)
+    return chain['segments'][index]

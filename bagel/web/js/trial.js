@@ -4,23 +4,25 @@ import { guardUnsaved } from './draft.js';
 import { showModal, closeModal } from './dialogs.js';
 
 let owned, heartbeat, request, current;
+let generation = 0;
 const phases = {running:'试跑中',waiting:'等待确认',completed:'已完成',cancelled:'已拒绝',failed:'试跑失败',stopped:'已停止',disconnected:'连接中断'};
 
 export function startTrial(part) {
   guardUnsaved(async () => {
     const route = part || savedRoute();
     if (!route?.ref || state.trial || owned) return;
+    const started = generation;
     const result = await call('test',{ref:route.ref});
-    if (!result.ok) return;
+    if (!result.ok || started !== generation || state.serverClosed) return;
     owned = result.data.run_id;
     const run_id = owned;
-    heartbeat = setInterval(() => call('trial_heartbeat',{run_id}),1200);
+    heartbeat = setInterval(() => call('trial_heartbeat',{run_id}),400);
     try {
       const {data} = await read('trial/status');
       if (owned === run_id && data.run_id === run_id) trialStatus(data);
     } catch (error) {
       notify(error.message,true);
-      if (owned === run_id) trialStatus(result.data);
+      if (owned === run_id && current?.run_id !== run_id) trialStatus(result.data);
     }
   });
 }
@@ -78,14 +80,29 @@ export function trialStatus(trial) {
     request = null;
   }
   if (!running) {
-    clearInterval(heartbeat);
-    owned = null;
+    clearTrial();
   } else if (trial.pending && !request) confirmSpend(trial.pending);
+}
+
+function clearTrial() {
+  clearInterval(heartbeat);
+  if (request && $('allow')) closeModal();
+  heartbeat = owned = request = null;
+}
+
+export function disconnectTrial(message) {
+  generation++;
+  clearTrial();
+  state.trial = false;
+  if (!current || !['running','waiting'].includes(current.phase)) return;
+  trialStatus({...current, phase:'disconnected', pending:null,
+    logs:[...current.logs, {message, phase:'disconnected'}]});
 }
 
 export function leave(client) {
   const post = (url,body) => fetch(url,{method:'POST',keepalive:true,
     headers:{'X-Bagel-Token':AUTH_TOKEN,'Content-Type':'application/json'},body:JSON.stringify(body)}).catch(() => {});
   if (owned) post('/api/trial/stop',{run_id:owned});
+  disconnectTrial('已离开页面，试跑连接已关闭');
   post('/api/client/disconnect?client='+encodeURIComponent(client),{});
 }

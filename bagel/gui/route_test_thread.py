@@ -83,9 +83,10 @@ class _TrialRunState:
 class _TrialController:
     """转发游戏控制器调用。已取出的定时动作在松键时也重新核对运行权。"""
 
-    def __init__(self, controller: Any, state: _TrialRunState) -> None:
+    def __init__(self, controller: Any, state: _TrialRunState, session=None) -> None:
         self._controller: Any = controller
         self._state: _TrialRunState = state
+        self._session = session
 
     @property
     def is_moving(self) -> bool:
@@ -102,6 +103,8 @@ class _TrialController:
             return value
 
         def call(*args: Any, **kwargs: Any) -> Any:
+            if self._session and not kwargs.get('release') and not self._session.can_input():
+                return None
             if self._state.is_context_stop and (self._state.inputs_taken or not kwargs.get('release')):
                 return None
             return value(*args, **kwargs)
@@ -135,6 +138,7 @@ class BagelRouteTestThread(QThread):
         self.route_ref: BagelRouteRef = route_ref
         self._stop_requested: Event = Event()
         self.session = None
+        self.store = None
         self._run_lock: Lock = Lock()
         self._owns_run: bool = False
         """本线程是否已取得共享运行状态；只有取得后，停止试跑才能结束运行状态。"""
@@ -167,8 +171,8 @@ class BagelRouteTestThread(QThread):
             register_release_at_exit(self.ctx)  # 进程退出钩子使用主上下文，不保留试跑临时视图。
             trial_ctx = copy(self.ctx)
             trial_ctx.run_context = self._state
-            trial_ctx.controller = _TrialController(self.ctx.controller, self._state)
-            walker = BagelRouteWalker(trial_ctx, route_ref=self.route_ref, map_layers=layers)
+            trial_ctx.controller = _TrialController(self.ctx.controller, self._state, self.session)
+            walker = BagelRouteWalker(trial_ctx, route_ref=self.route_ref, map_layers=layers, store=self.store)
             walker.confirm_action = self._confirm_action
             result = self._run_with_state(walker, {item.name: item.image_path for item in layers})
         except ValueError as error:
@@ -217,7 +221,7 @@ class BagelRouteTestThread(QThread):
         if not self.session or not self.session.request(kind, stopped):
             self._stop_requested.set()
             return False
-        return self._activate_game() and not stopped() and not self.session.expired()
+        return self._activate_game() and not stopped() and self.session.can_input()
 
     def stop(self) -> None:
         """请求停止试跑；未取得运行状态时只设停止标记，不影响其他功能的运行。"""

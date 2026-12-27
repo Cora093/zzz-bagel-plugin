@@ -294,8 +294,7 @@ def test_private(store, key):
 
 def test_pack_graph(store, tmp_path):
     anchors, chain, first, last = make_chain(store)
-    raw = export_pack(store, [first.ref], pack_id='test', name='分享')
-    assert raw == export_pack(
+    raw = export_pack(
         store, [BagelRouteRef('custom', 'chain', 'chain')], pack_id='test', name='分享'
     )
     dest = BagelRouteStore(None, tmp_path / 'other')

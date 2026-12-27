@@ -27,6 +27,10 @@ def map_markers(store: BagelRouteStore, map_id: str) -> dict:
     if map_id not in MAPS:
         raise ValueError('请选择已支持的地图')
     path = PLUGIN_DIR / 'data' / 'map_markers' / f'{map_id}.json'
+    markers = json.loads(path.read_bytes())
+    for index, marker in enumerate(markers, 1):
+        if not isinstance(marker, dict) or marker.get('status') not in ('normal', 'rotating'):
+            raise ValueError(f'{map_id}第 {index} 个参考点的 status 必须为 normal 或 rotating')
     groups = []
     for key, name, items in [
         ('chest', '高价值容器', CHESTS),
@@ -46,6 +50,6 @@ def map_markers(store: BagelRouteStore, map_id: str) -> dict:
         'map_id': map_id,
         'groups': groups,
         'default_kinds': [kind for kind, _ in CHESTS],
-        'markers': json.loads(path.read_bytes()),
+        'markers': markers,
         'spawns': [spawn.to_json() for spawn in store.load_spawns()],
     }

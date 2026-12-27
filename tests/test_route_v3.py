@@ -67,6 +67,27 @@ def test_upgrade(store, legacy):
     assert backup.read_bytes() == original
 
 
+@pytest.mark.parametrize('damage', ['empty', 'json', 'version', 'id', 'points'])
+def test_invalid_backup_preserves_both_files(store, legacy, damage):
+    path = store.custom_dir / 'custom_old.route.json'
+    backup = store.custom_dir / '.v2_backup' / path.name
+    backup.parent.mkdir(parents=True)
+    original = json.dumps(legacy).encode()
+    invalid = {
+        'empty': b'',
+        'json': b'{',
+        'version': json.dumps(dict(legacy, version=1)).encode(),
+        'id': json.dumps(dict(legacy, route_id='custom_other')).encode(),
+        'points': json.dumps(dict(legacy, points=[])).encode(),
+    }[damage]
+    path.write_bytes(original)
+    backup.write_bytes(invalid)
+    with pytest.raises(route_store.BagelRouteConfigError, match='备份'):
+        store.rename_custom_route('custom_old', '新名称')
+    assert (path.read_bytes(), backup.read_bytes()) == (original, invalid)
+    assert list(backup.parent.iterdir()) == [backup]
+
+
 def test_defaults(store):
     assets = store.load_assets()
     validate_graph(assets, include_all=True)
