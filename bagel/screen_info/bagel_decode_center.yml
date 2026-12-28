@@ -38,3 +38,7 @@ area_list:
   pc_rect: [1650, 1008, 1790, 1050]
   text: 一键领取
   lcs_percent: 0.75
+- area_name: 一键领取宽框
+  pc_rect: [1630, 998, 1810, 1060]
+  text: 一键领取
+  lcs_percent: 0.75

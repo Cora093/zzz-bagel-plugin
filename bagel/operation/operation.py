@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
@@ -316,6 +317,35 @@ class BagelOperation(ZOperation):
     def _execute_one_round(self) -> OperationRoundResult:
         """程序异常不在局内继续重试输入。"""
         return execute_bagel_round(self)
+
+    def _click_guarded_text(
+        self, image: MatLike, screen_name: str, area_name: str,
+        check_before_click: Callable[[], OperationRoundResult | None],
+    ) -> OperationRoundResult | None:
+        """等待和文字定位后再检查交易条件。点击成功返回 None，否则交回节点处理。"""
+        area = self.ctx.screen_loader.get_area(screen_name, area_name)
+        if area is None:
+            return self.round_fail(f'区域未配置 {area_name}')
+        if not area.is_text_area or not area.can_match:
+            return self.round_retry(f'未找到 {area_name}', wait=0.6)
+        time.sleep(0.3)
+        matches = self.ctx.ocr_service.get_ocr_result_list(
+            image=image, rect=area.rect, color_range=area.color_range, crop_first=True,
+        )
+        target = gt(area.text, 'game')
+        point = next((item.center for item in matches if str_utils.find_by_lcs(
+            target, item.data, percent=area.lcs_percent,
+        )), None)
+        gated = check_before_click()
+        if gated is not None:
+            return gated
+        if point is None:
+            return self.round_retry(f'未找到 {area_name}', wait=0.6)
+        if not self.ctx.controller.click(point, pc_alt=area.pc_alt, gamepad_key=area.gamepad_key):
+            return self.round_retry(f'点击失败 {area_name}', wait=0.6)
+        self.node_clicked = True
+        self.update_screen_after_operation(screen_name, area_name)
+        return None
 
     def round_recoverable_fail(self, reason: str) -> OperationRoundResult:
         """保留原始状态，并供正式应用区分业务失败与程序错误。"""

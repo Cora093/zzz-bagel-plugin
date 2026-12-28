@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
-from one_dragon.utils import str_utils
-from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 
 from .. import screenshot
@@ -216,31 +213,14 @@ class BagelSellSafeItems(BagelOperation):
         self, frame: SaleReadFrame, count: tuple[int, int], reason: str,
     ) -> OperationRoundResult:
         """复核读数只在有效期限内可用，按钮定位和点击前等待也计入期限。"""
-        area = self.ctx.screen_loader.get_area('贝果-仓库', '批量出售')
-        if area is None:
-            return self.round_fail('区域未配置 批量出售')
-        if not area.is_text_area or not area.can_match:
-            return self.round_retry('未找到 批量出售', wait=0.6)
-        time.sleep(0.3)
-        matches = self.ctx.ocr_service.get_ocr_result_list(
-            image=frame.image, rect=area.rect, color_range=area.color_range, crop_first=True,
+        gated = self._click_guarded_text(
+            frame.image, '贝果-仓库', '批量出售', lambda: self._check_pre_sale_recheck_gate(frame, reason),
         )
-        target = gt(area.text, 'game')
-        point = next((item.center for item in matches if str_utils.find_by_lcs(
-            target, item.data, percent=area.lcs_percent,
-        )), None)
-        gated = self._check_pre_sale_recheck_gate(frame, reason)
         if gated is not None:
             return gated
-        if point is None:
-            return self.round_retry('未找到 批量出售', wait=0.6)
-        if not self.ctx.controller.click(point, pc_alt=area.pc_alt, gamepad_key=area.gamepad_key):
-            return self.round_retry('点击失败 批量出售', wait=0.6)
         self._warehouse_recheck_pending = False
         self._pre_sale_recheck_started_at = None
         self._warehouse_before = count
-        self.node_clicked = True
-        self.update_screen_after_operation('贝果-仓库', '批量出售')
         return self.round_wait('批量出售', wait=0.8)
 
     def _save_preview(self, prefix: str = 'BagelSalePreview') -> None:

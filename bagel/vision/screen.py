@@ -70,7 +70,9 @@ def mask_coin_left(crop: MatLike) -> MatLike | None:
     return masked
 
 
-def read_coin_value(ctx: ZContext, screen: MatLike, screen_name: str, area_name: str) -> str:
+def read_coin_value(
+    ctx: ZContext, screen: MatLike, screen_name: str, area_name: str, *, single_box: bool = False,
+) -> str:
     """先排除金币再读完整金额；定位失败保留为未知，不返回零。
 
     金币紧贴数字，OCR 会把图标边缘读成多余的字（如「雪258000」）；
@@ -84,6 +86,8 @@ def read_coin_value(ctx: ZContext, screen: MatLike, screen_name: str, area_name:
     if masked is None:
         return ''
     matches = ctx.ocr_service.get_ocr_result_list(masked, color_range=area.color_range)
+    if single_box and len(matches) != 1:
+        return ''
     return ''.join(match.data for match in sorted(matches, key=lambda match: (match.y, match.x)))
 
 
