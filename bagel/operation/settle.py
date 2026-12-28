@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from one_dragon.base.operation.operation_edge import node_from
@@ -26,7 +27,8 @@ from ..vision.sale_preview import (
 from ..vision.slots import safe_occupied_indices
 from .clean import BagelCleanWarehouse
 from .deposit import BagelDeposit
-from .sell_safe import BagelSellSafeItems
+from .operation import is_context_paused, is_context_stopped
+from .sell_safe import BagelSellSafeItems, SaleReadFrame
 from .store_carried import BagelStoreCarried
 from .wait_warehouse import BagelWarehouseOperation
 
@@ -35,6 +37,14 @@ if TYPE_CHECKING:
     from one_dragon.base.operation.operation_base import OperationResult
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
+
+
+@dataclass
+class _ReadonlyRecheck:
+    started_at: float
+    reason: str
+    fail_reason: str
+    count: int = 1
 
 
 class BagelSettleWarehouse(BagelWarehouseOperation):
@@ -99,6 +109,18 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         """本局出售获得的齿轮硬币；未出售或读不到即为 None，只用于统计日志。"""
         self.pre_deposit_screenshot: MatLike | None = None
         """结算仓库刚就绪、出售和入仓前的整屏截图，只用于每局通知；启动转存不记。"""
+        self._paused_usage_time: float | None = None
+        self._first_pause_start_time: float | None = None
+        self._max_seen_frame: float | None = None
+        self._pause_gen = 0
+        self._readonly_rechecks: dict[str, _ReadonlyRecheck] = {}
+
+    @property
+    def operation_usage_time(self) -> float:
+        """暂停期间冻结计时，避免只读复核上限在暂停时被消耗。"""
+        if self._paused_usage_time is not None:
+            return self._paused_usage_time
+        return super().operation_usage_time
 
     def handle_init(self) -> None:
         """同一操作再次运行也不能沿用上次出售结果。"""
@@ -111,6 +133,70 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         self.pre_deposit_screenshot = None
         self.carried_s_disks = 0
         self._disks_counted = False
+        self._paused_usage_time = None
+        self._first_pause_start_time = None
+        self._max_seen_frame = None
+        self._pause_gen = 0
+        self._readonly_rechecks.clear()
+
+    def _advance_seen_frame(self, stamp: float) -> None:
+        """单调推进历史最大截图水位，绝不因倒退帧拉低水位。"""
+        if self._max_seen_frame is None or stamp > self._max_seen_frame:
+            self._max_seen_frame = stamp
+
+    def _observe_frame(self) -> SaleReadFrame:
+        frame = SaleReadFrame(self._pause_gen, self.last_screenshot, self.last_screenshot_time, self._max_seen_frame)
+        self._advance_seen_frame(frame.stamp)
+        return frame
+
+    def handle_pause(self) -> None:
+        """暂停冻结计时并要求恢复后重新取新图核对。"""
+        if self._paused_usage_time is None:
+            self._paused_usage_time = self.operation_usage_time
+            self._first_pause_start_time = self.pause_start_time
+        elif self._first_pause_start_time is not None:
+            self.pause_start_time = self._first_pause_start_time
+        super().handle_pause()
+        self._pause_gen += 1
+        self._advance_seen_frame(self.last_screenshot_time)
+
+    def handle_resume(self) -> None:
+        """恢复后解除计时冻结。"""
+        self._paused_usage_time = None
+        self._first_pause_start_time = None
+        super().handle_resume()
+
+    def _readonly_recheck_gate(self, frame: SaleReadFrame) -> OperationRoundResult | None:
+        """读数前后均核对当前帧，末验容量与奖励共享同一帧且各自受原期限约束。"""
+        if is_context_stopped(self.ctx):
+            return self.round_fail('人工结束')
+        if is_context_paused(self.ctx) or frame.changed(self, self._pause_gen):
+            return self.round_wait('等待恢复后重新核对仓库', wait=0.25)
+        for state in self._readonly_rechecks.values():
+            if self.operation_usage_time - state.started_at >= 4.0:
+                return self.round_fail(state.fail_reason)
+        if frame.previous is not None and frame.stamp <= frame.previous and (self._readonly_rechecks or self._pause_gen):
+            pending = next(iter(self._readonly_rechecks.values()), None)
+            return self.round_wait(pending.reason if pending else '等待恢复后重新核对仓库', wait=0.25)
+        return None
+
+    def _readonly_recheck(
+        self,
+        key: str,
+        *,
+        reason: str,
+        fail_reason: str,
+        max_new_frames: int = 3,
+    ) -> OperationRoundResult:
+        """仅用于确认前的纯只读读数复核：严格递增截图时间戳、零输入、受时间与新帧上限约束。"""
+        state = self._readonly_rechecks.get(key)
+        if state is None:
+            self._readonly_rechecks[key] = _ReadonlyRecheck(self.operation_usage_time, reason, fail_reason)
+            return self.round_wait(reason, wait=0.5)
+        state.count += 1
+        if state.count > max_new_frames:
+            return self.round_fail(fail_reason)
+        return self.round_wait(reason, wait=0.5)
 
     def _record_carried_disks(self, frame: MatLike | None) -> None:
         """只读扫描安全箱与撤离奖励中的 S 级数据存盘数；识别异常或状态不明时记日志并按 0 降级。"""
@@ -157,6 +243,10 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         """仅卖本局模式下，在入仓前先逐格出售两栏命中范围的本局物品。"""
         if self.sell_mode == SELL_MODE_WAREHOUSE or self.starting:
             return self.round_success('跳过出售')
+        frame = self._observe_frame()
+        gated = self._readonly_recheck_gate(frame)
+        if gated is not None:
+            return gated
         notice = self._close_settle_notice()
         if notice is not None:
             return notice
@@ -171,30 +261,45 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
             log.info('贝果结算：当前模式没有可出售的物品范围，跳过出售，全部入仓')
             self._record_carried_disks(self.last_screenshot)
             return self.round_success('跳过出售')
+        carried_s_disks = None
         if self.count_carried_disks:
-            scanned = scan_sale_slots(self.ctx, self.last_screenshot)
-            if scanned is None:
-                return self.round_retry('出售前无法核对本局物品，等待仓库刷新', wait=0.5)
-            occupied, marks = scanned
-            planned = tuple(
-                PlannedSaleSlot(mark.index, mark.center, mark.quality, mark.item_type)
-                for mark in marks
-                if is_sellable(mark, self.sell_items)
-            )
-            sold_indices = {slot.index for slot in planned}
-            self.carried_s_disks = count_kept_s_disks(marks, sold_indices)
-            self._disks_counted = True
+            scanned = scan_sale_slots(self.ctx, frame.image)
+            plan = None
+            if scanned is not None:
+                occupied, marks = scanned
+                planned = tuple(
+                    PlannedSaleSlot(mark.index, mark.center, mark.quality, mark.item_type)
+                    for mark in marks
+                    if is_sellable(mark, self.sell_items)
+                )
+                carried_s_disks = count_kept_s_disks(marks, {slot.index for slot in planned})
+                plan = occupied, planned
         else:
-            plan = plan_safe_sale(self.ctx, self.last_screenshot, self.sell_items)
-            if plan is None:
-                return self.round_retry('出售前无法核对本局物品，等待仓库刷新', wait=0.5)
-            occupied, planned = plan
+            plan = plan_safe_sale(self.ctx, frame.image, self.sell_items)
+        gated = self._readonly_recheck_gate(frame)
+        if gated is not None:
+            return gated
+        if plan is None:
+            return self._readonly_recheck(
+                'plan',
+                reason='出售前无法核对本局物品，等待仓库刷新',
+                fail_reason='出售前无法核对本局物品，停止并保留现场',
+            )
+        occupied, planned = plan
+        if planned:
+            summary = '、'.join(f'{slot.label} {slot.quality}{slot.item_type}' for slot in planned)
+            log.info('贝果结算：本局待售 %s/%s 格（%s），仓库旧库存不参与出售',
+                     len(planned), len(occupied), summary)
+            gated = self._readonly_recheck_gate(frame)
+            if gated is not None:
+                return gated
+        if carried_s_disks is not None:
+            self.carried_s_disks = carried_s_disks
+            self._disks_counted = True
+        self._readonly_rechecks.pop('plan', None)
         if not planned:
             log.info('贝果结算：本局没有符合出售范围的物品，跳过出售')
             return self.round_success('跳过出售')
-        summary = '、'.join(f'{slot.label} {slot.quality}{slot.item_type}' for slot in planned)
-        log.info('贝果结算：本局待售 %s/%s 格（%s），仓库旧库存不参与出售',
-                 len(planned), len(occupied), summary)
         result = BagelSellSafeItems(self.ctx, planned, occupied).execute()
         if not result.success:
             return self.round_by_op_result(result)
@@ -244,31 +349,53 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         if not self.auto_clean:
             return self.round_success(self.deposit_status)
         self.screenshot()
+        frame = self._observe_frame()
         if not self._warehouse_ready():
-            return self.round_retry('等待入仓后的仓库画面', wait=0.5)
+            return self._readonly_recheck_gate(frame) or self.round_retry('等待入仓后的仓库画面', wait=0.5)
         occupied = safe_occupied_indices(self.last_screenshot)
+        if occupied is None:
+            return self.round_fail('出售前安全箱或仓库容量不明，停止并保留现场')
+        gated = self._readonly_recheck_gate(frame)
+        if gated is not None:
+            return gated
         pair = screen.parse_capacity_pair(screen.read_area(
             self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量',
         ))
-        if occupied is None or pair is None:
-            return self.round_fail('出售前安全箱或仓库容量不明，停止并保留现场')
-        if occupied:
-            self.retry_deposit = True
-        if not self.sell_due and not self.retry_deposit and pair[0] < pair[1]:
+        gated = self._readonly_recheck_gate(frame)
+        if gated is not None:
+            return gated
+        if pair is None:
+            return self._readonly_recheck(
+                'clean_capacity',
+                reason='出售前无法读取仓库容量，等待仓库刷新',
+                fail_reason='出售前安全箱或仓库容量不明，停止并保留现场',
+                max_new_frames=2,
+            )
+        retry_deposit = self.retry_deposit or bool(occupied)
+        if not self.sell_due and not retry_deposit and pair[0] < pair[1]:
+            self._readonly_rechecks.pop('clean_capacity', None)
             log.info('贝果结算：未到出售间隔，本局只入仓；安全箱已空，仓库=%s/%s', pair[0], pair[1])
             return self.round_success(self.deposit_status)
         if not self.filter_groups:
+            self._readonly_rechecks.pop('clean_capacity', None)
+            self.retry_deposit = retry_deposit
             log.info('贝果结算：当前模式没有可执行的出售步骤，跳过出售')
             return self.round_success(self.deposit_status)
         if any(not areas for areas in self.filter_groups):
             return self.round_fail('自定义出售每一步都要同时选择类型和品质')
-        reason = '有残留' if self.retry_deposit else '仓库已满' if pair[0] >= pair[1] else '到期或正常结束'
+        reason = '有残留' if retry_deposit else '仓库已满' if pair[0] >= pair[1] else '到期或正常结束'
         log.info('贝果结算：出售原因=%s，步骤=%s；安全箱占用=%s，仓库=%s/%s，需重试入仓=%s',
-                 reason, len(self.filter_groups), occupied, pair[0], pair[1], self.retry_deposit)
-        self.sale_coins = 0
+                 reason, len(self.filter_groups), occupied, pair[0], pair[1], retry_deposit)
         for index, areas in enumerate(self.filter_groups, start=1):
             log.info('贝果出售步骤：%s/%s，筛选=%s', index, len(self.filter_groups),
                      '、'.join(name.removeprefix('筛选-') for name in areas))
+            if index == 1:
+                gated = self._readonly_recheck_gate(frame)
+                if gated is not None:
+                    return gated
+                self._readonly_rechecks.pop('clean_capacity', None)
+                self.retry_deposit = retry_deposit
+                self.sale_coins = 0
             result = BagelCleanWarehouse(
                 self.ctx, areas, allow_safe_items=self.retry_deposit,
             ).execute()
@@ -303,25 +430,46 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
     @operation_node(name='核对结算后仓库', timeout_seconds=10)
     def verify_warehouse_capacity(self) -> OperationRoundResult:
         """核对安全箱与仓库容量，仅卖本局还要为返回时自动转移的撤离奖励留出空位。"""
+        frame = self._observe_frame()
         if not self._warehouse_ready():
-            return self.round_retry('等待结算后仓库画面', wait=0.5)
+            return self._readonly_recheck_gate(frame) or self.round_retry('等待结算后仓库画面', wait=0.5)
         occupied = safe_occupied_indices(self.last_screenshot)
         if occupied is None:
             return self.round_fail('结算后安全箱格子状态不明，停止并保留现场')
         if occupied:
             return self.round_fail('结算后安全箱里仍有物品，停止并保留现场')
+        gated = self._readonly_recheck_gate(frame)
+        if gated is not None:
+            return gated
         header = screen.read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量')
         pair = screen.parse_capacity_pair(header)
+        gated = self._readonly_recheck_gate(frame)
+        if gated is not None:
+            return gated
         if pair is None:
-            return self.round_retry('结算后无法核对仓库容量，停止前再看一帧', wait=0.5)
+            return self._readonly_recheck(
+                'verify_capacity',
+                reason='结算后无法核对仓库容量，等待仓库刷新',
+                fail_reason='结算后无法核对仓库容量，停止并保留现场',
+            )
         full_capacity = screen.parse_warehouse_capacity(header)
         reward_reserve = 0
-        if self.sell_mode != SELL_MODE_WAREHOUSE and (
+        check_rewards = self.sell_mode != SELL_MODE_WAREHOUSE and (
             not self.starting or self.starting_settlement or self._has('返回研究站', '贝果-仓库')
-        ):
-            rewards = reward_occupied_indices(self.ctx, self.last_screenshot)
+        )
+        rewards = reward_occupied_indices(self.ctx, frame.image) if check_rewards else ()
+        gated = self._readonly_recheck_gate(frame)
+        if gated is not None:
+            return gated
+        self._readonly_rechecks.pop('verify_capacity', None)
+        if check_rewards:
             if rewards is None or (rewards and full_capacity is None):
-                return self.round_retry('无法核对撤离奖励与仓库空位，等待仓库刷新', wait=0.5)
+                return self._readonly_recheck(
+                    'verify_rewards',
+                    reason='无法核对撤离奖励与仓库空位，等待仓库刷新',
+                    fail_reason='无法核对撤离奖励与仓库空位，停止并保留现场',
+                )
+            self._readonly_rechecks.pop('verify_rewards', None)
             if rewards:
                 # 安全箱已空时不会再点入仓。返回时才自动转移，买卡也不能预支这几格。
                 if len(rewards) > pair[1] - pair[0]:

@@ -40,7 +40,13 @@ from .clear_loadout import LOADOUT_CENTERS, BagelClearLoadout
 from .exit import BagelExit
 from .go_back import BagelReturn
 from .open_compendium import BagelOpenCompendium, count_compendium_tabs
-from .operation import BagelOperation, execute_foreign_operation
+from .operation import (
+    BagelOperation,
+    BagelOutOfRaidRetryableFailure,
+    execute_foreign_operation,
+    is_context_stopped,
+    is_non_retryable_status,
+)
 from .settle import BagelSettleWarehouse
 from .store_carried import read_carried_backpack
 from .transfer import carried_slot_state
@@ -48,6 +54,7 @@ from .transfer import carried_slot_state
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
 
+    from one_dragon.base.operation.operation_base import OperationResult
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
 
@@ -142,6 +149,8 @@ class BagelEnter(BagelOperation):
         self.world_recovery_attempted: bool = False
         self.clear_attempted: bool = False
         self.loadout_misses: int = 0
+        self._loadout_read_timed_out: bool = False
+        self._stock_retry_failure: BagelOutOfRaidRetryableFailure | None = None
         self.zero_checked: bool = False
         self.confirmed_warnings: set[str] = set()
         self.investment_confirmed: bool = False
@@ -167,6 +176,8 @@ class BagelEnter(BagelOperation):
         self._entry_reclicked = False
         self.clear_attempted = False
         self.loadout_misses = 0
+        self._loadout_read_timed_out = False
+        self._stock_retry_failure = None
         self._pending_warning = None
         self._warning_started_at = 0
         self._warning_reclicked = False
@@ -174,6 +185,60 @@ class BagelEnter(BagelOperation):
         self.card_stock = None
         self.stock_checked = False
         self.auction_coin_claimed = False
+
+    def out_of_raid_retry_failure(
+        self, result: OperationResult,
+    ) -> BagelOutOfRaidRetryableFailure | None:
+        """严格按白名单识别可复位重开的局外失败；未知失败、非零携带、清空途中与入场加载超时一律拒绝。"""
+        if (result.success
+                or self.zero_checked
+                or is_context_stopped(self.ctx)
+                or is_non_retryable_status(result.status)):
+            return None
+        node = self._current_node.cn if self._current_node is not None else None
+        status = result.status or ''
+        if node is None or not status:
+            return None
+        if node == '打开贝果主页面':
+            if not self.world_recovery_attempted and status == self.STATUS_TIMEOUT:
+                return BagelOutOfRaidRetryableFailure('进大厅入口', status, allow_normal_world=True)
+            return None
+        if node == '传送录像店':
+            if status == self.STATUS_TIMEOUT:
+                return BagelOutOfRaidRetryableFailure('传送入口', status, allow_normal_world=True)
+            return None
+        if node == '从快捷手册进入贝果':
+            if status == self.STATUS_TIMEOUT or BagelOpenCompendium.is_retryable_ui_failure(status):
+                return BagelOutOfRaidRetryableFailure('快捷手册入口', status, allow_normal_world=True)
+            return None
+        if node == '打开贝果选图':
+            if status in (self.STATUS_TIMEOUT, '请从贝果计划-主页面开始', '未找到 前往空洞', '点击失败 前往空洞'):
+                return BagelOutOfRaidRetryableFailure('打开选图', status, allow_normal_world=True)
+            return None
+        if node == '备战返回选图':
+            if status in (self.STATUS_TIMEOUT, '等待备战返回选图', '未找到 返回', '点击失败 返回'):
+                return BagelOutOfRaidRetryableFailure('选图备战', status, allow_normal_world=False)
+            return None
+        if node in ('选择地图', '选择难度'):
+            target = self.map_name if node == '选择地图' else self.difficulty
+            if status in (self.STATUS_TIMEOUT, f'未找到 {target}', f'点击失败 {target}'):
+                return BagelOutOfRaidRetryableFailure('选图备战', status, allow_normal_world=False)
+            return None
+        if node == '打开备战':
+            if status in (self.STATUS_TIMEOUT, '未找到 前往备战', '点击失败 前往备战'):
+                return BagelOutOfRaidRetryableFailure('选图备战', status, allow_normal_world=False)
+            return None
+        if node == '核对零携带':
+            if (not self.zero_checked and not self.node_clicked
+                    and (self._loadout_read_timed_out
+                         or status in (self.STATUS_TIMEOUT, '未识别备战页', '未找到 前往空洞'))):
+                return BagelOutOfRaidRetryableFailure('备战核对携带', status, allow_normal_world=False)
+            return None
+        if node == '核对房卡库存':
+            if not self.card_buy_pending and self._stock_retry_failure is not None:
+                return self._stock_retry_failure
+            return None
+        return None
 
     def _map_state(self) -> str:
         """读选图页：``ok`` 地图与难度都对，``wrong`` 明确选错，``unknown`` 读数不明。"""
@@ -569,8 +634,10 @@ class BagelEnter(BagelOperation):
             self.loadout_misses += 1
             if self.loadout_misses < 5:
                 return self.round_wait(f'携带识别不完整，重新核对 {values}，槽位 {states}', wait=0.5)
+            self._loadout_read_timed_out = True
             return self.round_fail(f'无法完整识别携带，停止并保留现场 {values}，槽位 {states}')
         self.loadout_misses = 0
+        self._loadout_read_timed_out = False
         carrying = not zero_containers(values) or any(states)
         if carrying and self.allow_clear_loadout and not self.clear_attempted:
             # 首次入场先清空全部携带。
@@ -598,20 +665,27 @@ class BagelEnter(BagelOperation):
         以停止状态结束，``data`` 为读数，由调用方买卡或结束任务。
         """
         self.stock_checked = True
+        self._stock_retry_failure = None
         # 有状态的成功结果结束本操作，默认无状态的成功结果继续核对零携带。
         status = '已核对房卡库存' if self.stop_after_stock else None
         groups = self.card_rooms_by_map or ((self.map_name, self.card_rooms),)
         if len(groups) == 1:
             stock_map, stock_rooms = groups[0]
-            result = BagelCheckKeycard(
+            check_op = BagelCheckKeycard(
                 self.ctx, stock_map, stock_rooms, from_prepare=True,
                 reserve=self.card_reserve, unavailable=self.card_unavailable, need_groups=self.card_need_groups,
                 buy_pending=self.card_buy_pending,
-            ).execute()
+            )
+            result = check_op.execute()
             self.screenshot()
             if isinstance(result.data, KeycardStock):
                 self.card_stock = result.data
             if not result.success:
+                if not self.card_buy_pending and result.status not in BagelCheckKeycard.STOP_STATUSES:
+                    checker = getattr(check_op, 'out_of_raid_retry_failure', None)
+                    retry_failure = checker(result) if callable(checker) else None
+                    if isinstance(retry_failure, BagelOutOfRaidRetryableFailure):
+                        self._stock_retry_failure = retry_failure
                 return self.round_fail(result.status, data=result.data)
             return self.round_success(status, wait=0.5)
 
@@ -620,11 +694,12 @@ class BagelEnter(BagelOperation):
         for stock_map, stock_rooms in groups:
             room_ids = {room_id for room_id, _name in stock_rooms}
             pending = {room_id: expected for room_id, expected in self.card_buy_pending.items() if room_id in room_ids}
-            result = BagelCheckKeycard(
+            check_op = BagelCheckKeycard(
                 self.ctx, stock_map, stock_rooms, from_prepare=True,
                 reserve=self.card_reserve, unavailable=self.card_unavailable, need_groups=(),
                 buy_pending=pending,
-            ).execute()
+            )
+            result = check_op.execute()
             self.screenshot()
             if isinstance(result.data, KeycardStock):
                 merged_counts.update(result.data.counts)
@@ -632,6 +707,11 @@ class BagelEnter(BagelOperation):
                     capacity = result.data.capacity
             if not result.success and result.status not in BagelCheckKeycard.STOP_STATUSES:
                 self.card_stock = KeycardStock(merged_counts, capacity) if merged_counts else None
+                if not self.card_buy_pending:
+                    checker = getattr(check_op, 'out_of_raid_retry_failure', None)
+                    retry_failure = checker(result) if callable(checker) else None
+                    if isinstance(retry_failure, BagelOutOfRaidRetryableFailure):
+                        self._stock_retry_failure = retry_failure
                 return self.round_fail(result.status, data=self.card_stock)
         self.card_stock = KeycardStock(merged_counts, capacity)
 

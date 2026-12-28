@@ -279,3 +279,33 @@ def test_stop_when_stock_differs_from_expected(monkeypatch: pytest.MonkeyPatch, 
     _run(op)
     assert op.outcome.is_fail and ROOM in op.outcome.status
     assert op.outcome.status not in BagelCheckKeycard.STOP_STATUSES
+
+
+def test_open_warehouse_missing_go_warehouse_area_fails_immediately_without_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-5 反例：查卡包缺少「前往仓库」区域配置时立刻停机，不落入未识别前往仓库且不触发复位。"""
+    from one_dragon.base.operation.operation_base import OperationResult
+    from one_dragon.base.screen import screen_utils
+
+    ctx = Mock()
+    ctx.run_context.is_context_stop = False
+    chk = BagelCheckKeycard(ctx, '城郊幻境', ((ROOM_ID, ROOM),), from_prepare=True)
+    chk._init_network()
+    chk._current_node = chk._node_map['打开核对仓库']
+    chk.last_screenshot = np.zeros((2, 2, 3), dtype=np.uint8)
+
+    def fake_find(*, ctx, screen, screen_name: str, area_name: str, **_kwargs):
+        if (screen_name, area_name) == ('贝果-仓库', '放入仓库'):
+            return screen_utils.FindAreaResultEnum.FALSE
+        if (screen_name, area_name) == ('贝果-备战', '预设组合'):
+            return screen_utils.FindAreaResultEnum.TRUE
+        if (screen_name, area_name) == ('贝果-备战', '前往仓库'):
+            return screen_utils.FindAreaResultEnum.AREA_NO_CONFIG
+        return screen_utils.FindAreaResultEnum.FALSE
+
+    monkeypatch.setattr(screen_utils, 'find_area', fake_find)
+    res = chk.open_warehouse()
+    assert res.is_fail and '区域未配置' in (res.status or '')
+    assert chk._viewing_backpack is False
+    assert chk.out_of_raid_retry_failure(OperationResult(False, res.status)) is None
