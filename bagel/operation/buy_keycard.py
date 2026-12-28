@@ -14,12 +14,18 @@ from one_dragon.utils import str_utils
 from one_dragon.utils.log_utils import log
 
 from .open_compendium import BagelOpenCompendium
-from .operation import BagelOperation
+from .operation import (
+    BagelOperation,
+    BagelOutOfRaidRetryableFailure,
+    is_context_stopped,
+    is_non_retryable_status,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from one_dragon.base.operation.context_event_bus import ContextEventItem
+    from one_dragon.base.operation.operation_base import OperationResult
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
 
@@ -246,6 +252,7 @@ class BagelBuyKeycard(BagelOperation):
         self._dialog_read_started: bool = False
         self._plus_remaining: int | None = None
         self._plus_sent: int = 0
+        self._confirm_clicked: bool = False
         self._gain_seen: bool = False
         self._result_confirmed: bool = False
         self._finish_checks: int = 0
@@ -261,6 +268,57 @@ class BagelBuyKeycard(BagelOperation):
     def count(self) -> int:
         """当前房间要买的张数。"""
         return self.orders[self._order_index][1]
+
+    _PRE_SUBMIT_NODES: frozenset[str] = frozenset({
+        '准备前往商店',
+        '打开商店',
+        '切换门卡专柜',
+        '查找并选择房卡',
+        '兑换确认弹窗',
+    })
+
+    def _is_retryable_pre_submit_status(self, node: str, status: str) -> bool:
+        """仅白名单内的首笔提交前 UI/页面超时允许复位，未知失败默认不复位。"""
+        if node == '准备前往商店':
+            return status == self.STATUS_TIMEOUT or BagelOpenCompendium.is_retryable_ui_failure(status)
+        if node == '打开商店':
+            return status in (self.STATUS_TIMEOUT, '未找到 商店', '点击失败 商店')
+        if node == '切换门卡专柜':
+            return status in (self.STATUS_TIMEOUT, '未找到 门卡专柜', '点击失败 门卡专柜')
+        if node == '查找并选择房卡':
+            return status in (self.STATUS_TIMEOUT, '未找到门禁卡', f'在商店门卡专柜中未找到门禁卡「{self.room_name}」')
+        if node == '兑换确认弹窗':
+            return (
+                status == self.STATUS_TIMEOUT
+                or status == '未能呼出门禁卡兑换确认弹窗'
+                or status == f'「{self.room_name}」核对兑换数量超时，请核对弹窗'
+            )
+        return False
+
+    def out_of_raid_retry_failure(
+        self, result: OperationResult,
+    ) -> BagelOutOfRaidRetryableFailure | None:
+        """严苛门禁：仅首笔尚未提交、未发加量/确认点击的白名单 UI/超时失败允许复位。"""
+        if (result.success
+                or self.submitted
+                or self._order_index != 0
+                or self._plus_sent > 0
+                or self._confirm_clicked
+                or is_context_stopped(self.ctx)
+                or is_non_retryable_status(result.status)):
+            return None
+        status = result.status or ''
+        if not status or '发生暂停' in status:
+            return None
+        node = self._current_node.cn if self._current_node is not None else None
+        if node not in self._PRE_SUBMIT_NODES or not self._is_retryable_pre_submit_status(node, status):
+            return None
+        return BagelOutOfRaidRetryableFailure(
+            stage='自动买卡提交前',
+            reason=status,
+            allow_normal_world=(node == '准备前往商店'),
+            allow_shop_dialog=(node == '兑换确认弹窗'),
+        )
 
     def handle_init(self) -> None:
         """每次运行重置计数与状态。"""
@@ -280,6 +338,12 @@ class BagelBuyKeycard(BagelOperation):
         """恢复回调可能先到，同样作废暂停前的画面。"""
         self._exchange_paused.set()
         super().handle_resume()
+
+    def _check_shop_areas(self) -> OperationRoundResult | None:
+        for name in ('标题', '常驻商店'):
+            if self.ctx.screen_loader.get_area('贝果-商店', name) is None:
+                return self.round_fail(f'区域未配置 {name}')
+        return None
 
     def _in_shop(self) -> bool:
         """核对是否已在大富豪商店：标题或左栏「常驻商店」任一区域认出即可。"""
@@ -304,45 +368,64 @@ class BagelBuyKeycard(BagelOperation):
     @operation_node(name='准备前往商店', is_start_node=True, timeout_seconds=30)
     def prepare_navigation(self) -> OperationRoundResult:
         """从当前画面返回或进入主页面。"""
+        missing = self._check_shop_areas()
+        if missing is not None:
+            return missing
         if self._in_shop():
             return self.round_success('已在商店')
         if self._at_main_page():
             return self.round_success('已在主页面')
 
-        # 若在选图、备战、仓库等子页面，点击左上返回
-        if (
-            self.round_by_find_area(self.last_screenshot, '贝果-选图', '前往备战').is_success
-            or self.round_by_find_area(self.last_screenshot, '贝果-备战', '预设组合').is_success
-            or self.round_by_find_area(self.last_screenshot, '贝果-仓库', '放入仓库').is_success
+        # 若在选图、备战、仓库等子页面，点击左上返回；区域缺失直接失败不吞错。
+        for screen_name, area_name in (
+            ('贝果-选图', '前往备战'),
+            ('贝果-备战', '预设组合'),
+            ('贝果-仓库', '放入仓库'),
         ):
-            self.round_by_click_area('菜单', '返回')
-            return self.round_wait('从子页面返回主页面', wait=0.8)
+            found = self.round_by_find_area(self.last_screenshot, screen_name, area_name)
+            if found.is_fail:
+                return found
+            if found.is_success:
+                back = self.round_by_click_area('菜单', '返回')
+                if back.is_fail:
+                    return back
+                return self.round_wait('从子页面返回主页面', wait=0.8)
 
-        # 若在大世界，通过快捷手册进入
-        if self.round_by_find_area(self.last_screenshot, '大世界-普通', '快捷手册').is_success:
+        # 若在大世界，通过快捷手册进入；原样透传子操作失败状态，绝不改写异常或配置缺失。
+        world = self.round_by_find_area(self.last_screenshot, '大世界-普通', '快捷手册')
+        if world.is_fail:
+            return world
+        if world.is_success:
             log.info('贝果买卡：在大世界画面，打开快捷手册进入主页面')
             res = BagelOpenCompendium(self.ctx).execute()
             self.screenshot()
             if not res.success:
-                return self.round_fail('大世界进入主页面失败')
+                return self.round_by_op_result(res)
             return self.round_wait('等待主页面加载', wait=1.0)
 
-        # 未知弹窗兜底：点击返回或 ESC
-        self.round_by_click_area('菜单', '返回')
+        # 未知弹窗兜底：点击返回；区域缺失直接返回失败。
+        back = self.round_by_click_area('菜单', '返回')
+        if back.is_fail:
+            return back
         return self.round_wait('尝试返回主页面', wait=0.6)
 
     @node_from(from_name='准备前往商店', status='已在主页面')
     @operation_node(name='打开商店', timeout_seconds=15)
     def open_shop(self) -> OperationRoundResult:
         """在主页面点击中间右侧的商店。"""
+        missing = self._check_shop_areas()
+        if missing is not None:
+            return missing
         if self._in_shop():
             return self.round_success('已打开商店')
 
-        # 尝试通过区域查找并点击
-        clicked = self.round_by_find_and_click_area(
+        # 尝试通过区域查找并点击；区域缺失直接停机，不走坐标兜底。
+        click_res = self.round_by_find_and_click_area(
             self.last_screenshot, '贝果计划-主页面', '商店', success_wait=1.0, retry_wait=0.5,
-        ).is_success
-        if not clicked:
+        )
+        if click_res.is_fail:
+            return click_res
+        if not click_res.is_success:
             # 坐标兜底点击
             self.ctx.controller.click(HUB_SHOP_BUTTON_POS)
             log.info('点击主页面商店按钮坐标 %s', HUB_SHOP_BUTTON_POS)
@@ -356,13 +439,17 @@ class BagelBuyKeycard(BagelOperation):
         """左侧点「常驻商店」，等页签出现后点上方「门卡专柜」。
 
         3.4 起门禁卡从「战备直售」移到新增的「门卡专柜」页签（#139）。上方页签随左栏切换，
-        所以「门卡专柜」认到文字才点，不按坐标盲点；认不到时等待，由节点超时结束。
+        所以「门卡专柜」认到文字才点，不按坐标盲点；认不到时等待，由节点超时结束；区域缺失立刻停机。
         """
+        if self.ctx.screen_loader.get_area('贝果-商店', '门卡专柜') is None:
+            return self.round_fail('区域未配置 门卡专柜')
         if not self.node_clicked:
             self.ctx.controller.click(SHOP_PERMANENT_TAB_POS)
             self.node_clicked = True
             return self.round_wait('已点击常驻商店', wait=0.5)
         result = self.round_by_find_and_click_area(self.last_screenshot, '贝果-商店', '门卡专柜')
+        if result.is_fail:
+            return result
         if result.is_success:
             return self.round_success('已切换门卡专柜', wait=0.5)
         return self.round_wait('等待门卡专柜页签', wait=0.5)
@@ -498,6 +585,7 @@ class BagelBuyKeycard(BagelOperation):
             self._plus_remaining = 0
 
         # 点击可能已经生效但回执丢失，发出前就封住本笔的再次提交入口。
+        self._confirm_clicked = True
         self.submitted.append((self.room_name, self.count))
         if not self.ctx.controller.click(CONFIRM_BUTTON_POS):
             return self._unknown_result()

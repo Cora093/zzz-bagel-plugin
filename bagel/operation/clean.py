@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
+from one_dragon.base.screen.screen_area import ScreenArea
+from one_dragon.utils import str_utils
+from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 
 from .. import screenshot
@@ -18,7 +22,7 @@ from ..vision.screen import (
     read_coin_value,
 )
 from ..vision.slots import safe_occupied_indices
-from .operation import BagelOperation
+from .operation import BagelOperation, is_context_paused, is_context_stopped
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
@@ -32,6 +36,22 @@ FILTER_AREAS: tuple[str, ...] = tuple(
 # 选中底色覆盖大片按钮；未选中的彩色图标（门禁卡实测约 0.025）不能当成过渡态。
 _FILTER_SELECTED_MIN: float = 0.2
 _FILTER_UNSELECTED_MAX: float = 0.08
+# 首轮筛选标题连续缺失后的只读复核参数；每步共享 2 次额外新图机会且不返还。
+_FILTER_INITIAL_MISS_LIMIT: int = 4
+_FILTER_RECHECK_MAX: int = 2
+_FILTER_RECHECK_INTERVAL_SECONDS: float = 2.0
+_FILTER_WAIT_MAX_SECONDS: float = 6.0
+_FILTER_WAIT_STEP_SECONDS: float = 0.25
+
+
+@dataclass(frozen=True, eq=False)
+class _FilterFrame:
+    pause_gen: int
+    image: MatLike | None
+    stamp: float
+    miss_started_at: float | None
+    pending: str | None
+    clicked_at: float
 
 
 @dataclass
@@ -79,9 +99,30 @@ class BagelCleanWarehouse(BagelOperation):
         self._pending_filter: str | None = None
         self._filter_clicked_at: float = 0
         self._filter_missing_frames: int = 0
+        self._paused_usage_time: float | None = None
+        self._first_pause_start_time: float | None = None
+        self._filter_last_frame: float | None = None
+        self._filter_miss_started_at: float | None = None
+        self._filter_wait_active: bool = False
+        self._filter_rechecks_used: int = 0
+        self._filter_next_recheck_at: float | None = None
+        self._filter_needs_context_verify: bool = False
+        self._filter_pause_recheck_pending: bool = False
+        self._filter_paused_frame: float | None = None
+        self._filter_pause_wait_started_at: float | None = None
+        self._pause_gen: int = 0
+        self._last_trusted_filter_states: dict[str, bool] | None = None
+        self._verified_filter_states: dict[str, bool] | None = None
         self._sale = _SaleCheck()
         self.sale_coins: int | None = None
         """「获得」弹窗上的齿轮硬币数，只用于统计日志；读不到为 None。"""
+
+    @property
+    def operation_usage_time(self) -> float:
+        """暂停期间冻结有效运行计时，避免等待上限与待核对期限在暂停时被消耗。"""
+        if self._paused_usage_time is not None:
+            return self._paused_usage_time
+        return super().operation_usage_time
 
     def handle_init(self) -> None:
         """每次执行清空勾选进度。"""
@@ -93,20 +134,71 @@ class BagelCleanWarehouse(BagelOperation):
         self._pending_filter = None
         self._filter_clicked_at = 0
         self._filter_missing_frames = 0
+        self._paused_usage_time = None
+        self._first_pause_start_time = None
+        self._filter_last_frame = None
+        self._filter_miss_started_at = None
+        self._filter_wait_active = False
+        self._filter_rechecks_used = 0
+        self._filter_next_recheck_at = None
+        self._filter_needs_context_verify = False
+        self._filter_pause_recheck_pending = False
+        self._filter_paused_frame = None
+        self._filter_pause_wait_started_at = None
+        self._pause_gen = 0
+        self._last_trusted_filter_states = None
+        self._verified_filter_states = None
         self._sale = _SaleCheck()
         self.sale_coins = None
 
+    def _advance_filter_frame(self, stamp: float) -> None:
+        """单调推进筛选阶段已观察最大截图时间戳，绝不因倒退帧拉低水位。"""
+        if self._filter_last_frame is None or stamp > self._filter_last_frame:
+            self._filter_last_frame = stamp
+
     def handle_pause(self) -> None:
-        """人工暂停后不自动重卖，避免把暂停期间的操作算进本次出售。"""
+        """人工暂停后冻结计时、递增暂停代次、清空暂停前未连续证据并禁重卖，不返还复核额度。"""
+        if self._paused_usage_time is None:
+            self._paused_usage_time = self.operation_usage_time
+            self._first_pause_start_time = self.pause_start_time
+        elif self._first_pause_start_time is not None:
+            self.pause_start_time = self._first_pause_start_time
         super().handle_pause()
+        self._pause_gen += 1
         self._sale.frames = 0
         self._sale.can_retry = False
+        self._filter_missing_frames = 0
+        if not self._filter_wait_active:
+            self._filter_miss_started_at = None
+        self._filter_pause_recheck_pending = True
+        watermarks = [
+            val for val in (self._filter_paused_frame, self._filter_last_frame, self.last_screenshot_time)
+            if val is not None
+        ]
+        self._filter_paused_frame = max(watermarks) if watermarks else self.last_screenshot_time
+        self._filter_needs_context_verify = True
+        self._verified_filter_states = None
+
+    def handle_resume(self) -> None:
+        """恢复后解除计时冻结，后续仍须在新截图上重新核对上下文。"""
+        self._paused_usage_time = None
+        self._first_pause_start_time = None
+        super().handle_resume()
+        if self._filter_pause_recheck_pending and self._filter_pause_wait_started_at is None:
+            self._filter_pause_wait_started_at = self.operation_usage_time
 
     def _has_area(self, area_name: str) -> bool:
         """当前帧是否命中仓库指定文字区。"""
         return self.round_by_find_area(
             self.last_screenshot, '贝果-仓库', area_name,
         ).is_success
+
+    def _has_other_area(self, screen_name: str, area_name: str) -> bool:
+        """核对仓库外的其他已知画面区域；单测未装载真实画面配置时返回假。"""
+        area = self.ctx.screen_loader.get_area(screen_name, area_name)
+        if not isinstance(area, ScreenArea):
+            return False
+        return self.round_by_find_area(self.last_screenshot, screen_name, area_name).is_success
 
     def _warehouse_idle(self) -> bool:
         """仓库主界面；研究站打开仓库时没有结算页的返回研究站按钮。"""
@@ -121,14 +213,321 @@ class BagelCleanWarehouse(BagelOperation):
         """快速选择弹窗是否打开。"""
         return self._has_area('快速选择标题')
 
-    def _require_filter(self) -> OperationRoundResult | None:
-        """标题缺失时只读复查，不能用单帧异常截图断言弹窗已关闭。"""
-        if self._in_filter():
-            self._filter_missing_frames = 0
+    def _filter_frame(self) -> _FilterFrame:
+        return _FilterFrame(
+            self._pause_gen, self.last_screenshot, self.last_screenshot_time,
+            self._filter_miss_started_at, self._pending_filter, self._filter_clicked_at,
+        )
+
+    def _check_filter_interrupt(self, frame: _FilterFrame) -> OperationRoundResult | None:
+        """整轮沿用识别前的截图、暂停代次和期限，直至实际点击。"""
+        if is_context_stopped(self.ctx):
+            return self.round_fail('人工结束')
+        if is_context_paused(self.ctx) or self._pause_gen != frame.pause_gen:
+            return self.round_wait('等待恢复后重新核对快速选择', wait=_FILTER_WAIT_STEP_SECONDS)
+        if self.last_screenshot is not frame.image or self.last_screenshot_time != frame.stamp:
+            return self.round_wait('截图已更新，重新核对快速选择', wait=_FILTER_WAIT_STEP_SECONDS)
+        now = self.operation_usage_time
+        if frame.pending is not None and now - frame.clicked_at >= 3:
+            return self.round_fail(f'{frame.pending}点击后未能核对目标状态，停止并保留现场')
+        if frame.miss_started_at is not None and now - frame.miss_started_at >= _FILTER_WAIT_MAX_SECONDS:
+            if self._filter_wait_active or self._filter_rechecks_used > 0:
+                return self._stop_filter_wait_fail()
+            return self.round_fail('快速选择持续未识别，停止并保留现场')
+        return None
+
+    def _has_trusted_step_baseline(self) -> bool:
+        """是否已建立本步可信的仓库与安全箱基线。"""
+        return self._warehouse_before is not None and (
+            self._safe_was_clear or (self.allow_safe_items and self._safe_before is not None)
+        )
+
+    def _detect_filter_popup_conflict(self) -> str | None:
+        """检查是否出现出售确认或获得提示等冲突弹窗。"""
+        if self._has_area('出售获得标题'):
+            self._sale.can_retry = False
+            return '出售获得弹窗'
+        if self._has_area('出售确认标题'):
+            return '出售确认弹窗'
+        return None
+
+    def _detect_filter_conflict(self) -> str | None:
+        """标题缺失时检测是否出现冲突弹窗或已离开快速选择换页。"""
+        popup = self._detect_filter_popup_conflict()
+        if popup is not None:
+            return popup
+        if self._warehouse_idle():
+            return '仓库主界面'
+        bar = self._sell_bar()
+        if bar is not None:
+            return bar
+        if self._has_other_area('战斗画面', '按键-普通攻击'):
+            return '战斗画面'
+        if (self._has_other_area('贝果计划-主页面', '标题')
+                and self._has_other_area('贝果计划-主页面', '前往空洞')
+                and not self._has_other_area('贝果-入场确认', '投资风险提示')):
+            return '贝果主页面'
+        if self._has_other_area('贝果-选图', '前往备战'):
+            return '贝果选图页'
+        if self._has_other_area('贝果-备战', '预设组合'):
+            return '贝果备战页'
+        if self._has_other_area('大世界-普通', '快捷手册'):
+            return '大世界画面'
+        return None
+
+    def _verify_filter_context(self, *, require_all_target: bool) -> tuple[dict[str, bool] | None, str | None]:
+        """恢复或暂停后核对完整筛选状态与本步上下文一致，防止遮挡或外部改动误继续。
+
+        首次进入尚无按钮历史时，仅在已建立本步仓库/安全箱可信基线、无待核对点击项、
+        且全部筛选按钮颜色清晰可读的前提下允许作为初始状态继续逐项调整。
+        """
+        if not self._has_trusted_step_baseline():
+            return None, '缺少本步可信基线，停止并保留现场'
+        states = self._filter_states()
+        if states is None:
+            return None, '快速选择恢复后筛选状态无法确认，停止并保留现场'
+        if require_all_target:
+            if any(selected != (name in self.filter_areas) for name, selected in states.items()):
+                return None, '筛选条件不符，停止并保留现场'
+            return states, None
+        baseline = self._last_trusted_filter_states
+        if baseline is None:
+            if self._pending_filter is not None:
+                return None, '缺少筛选按钮历史基线，停止并保留现场'
+            return states, None
+        pending = self._pending_filter
+        for name, selected in states.items():
+            expected_before = baseline[name]
+            if name == pending:
+                if selected not in (expected_before, name in self.filter_areas):
+                    return None, '快速选择筛选状态发生意外变化，停止并保留现场'
+            elif selected != expected_before:
+                return None, '快速选择筛选状态发生意外变化，停止并保留现场'
+        return states, None
+
+    def _stop_filter_wait_fail(self) -> OperationRoundResult:
+        """只读等待复核耗尽或超时后的统一停机出口。"""
+        log.warning('仍无法确认快速选择，已停止。请核对当前出售页面。')
+        return self.round_fail('仍无法确认快速选择，已停止。请核对当前出售页面。')
+
+    def _click_filter_area(
+        self,
+        frame: _FilterFrame,
+        area_name: str,
+        *,
+        pre_delay: float = 0.0,
+        until_not_find_all: list[tuple[str, str]] | None = None,
+        success_wait: float | None = None,
+        retry_wait: float | None = None,
+    ) -> OperationRoundResult:
+        """插件内完成点击前等待与识别，发点击前再次同步核对停止、暂停代次与截图一致。"""
+        expected_frame = frame.image
+        guarded = self._check_filter_interrupt(frame)
+        if guarded is not None:
+            return guarded
+
+        if until_not_find_all is not None and self.node_clicked:
+            visible = any(
+                self.round_by_find_area(expected_frame, s_name, a_name).is_success
+                for s_name, a_name in until_not_find_all
+            )
+            guarded = self._check_filter_interrupt(frame)
+            if guarded is not None:
+                return guarded
+            if not visible:
+                return self.round_success(status=area_name, wait=success_wait)
+
+        if pre_delay > 0:
+            time.sleep(pre_delay)
+
+        guarded = self._check_filter_interrupt(frame)
+        if guarded is not None:
+            return guarded
+
+        if 'round_by_find_and_click_area' in vars(self):
+            return self.round_by_find_and_click_area(
+                expected_frame, '贝果-仓库', area_name,
+                until_not_find_all=until_not_find_all,
+                pre_delay=0, success_wait=success_wait, retry_wait=retry_wait,
+            )
+
+        area = self.ctx.screen_loader.get_area('贝果-仓库', area_name)
+        if area is None:
+            return self.round_fail(status=f'区域未配置 {area_name}')
+        if (area.is_text_area or area.is_template_area) and not area.can_match:
+            return self.round_retry(status=f'未找到 {area_name}', wait=retry_wait)
+
+        to_click = None
+        if area.is_text_area:
+            ocr_result_list = self.ctx.ocr_service.get_ocr_result_list(
+                image=expected_frame,
+                rect=area.rect,
+                color_range=area.color_range,
+                crop_first=True,
+            )
+            target_text = gt(area.text, 'game')
+            for ocr_result in ocr_result_list:
+                if str_utils.find_by_lcs(target_text, ocr_result.data, percent=area.lcs_percent):
+                    to_click = ocr_result.center
+                    break
+        elif area.is_template_area:
+            mrl = self.ctx.tm.crop_and_match_template(
+                expected_frame, area.rect, area.template_sub_dir, area.template_id,
+                threshold=area.template_match_threshold,
+            )
+            if mrl.max is not None:
+                to_click = mrl.max.center + area.rect.left_top
+        else:
+            to_click = area.center
+
+        guarded = self._check_filter_interrupt(frame)
+        if guarded is not None:
+            return guarded
+
+        if to_click is None:
+            return self.round_retry(status=f'未找到 {area_name}', wait=retry_wait)
+
+        if self.ctx.controller.click(to_click, pc_alt=area.pc_alt, gamepad_key=area.gamepad_key):
+            self.node_clicked = True
+            self.update_screen_after_operation('贝果-仓库', area_name)
+            if until_not_find_all is None:
+                return self.round_success(status=area_name, wait=success_wait)
+            return self.round_wait(status=area_name, wait=success_wait)
+        return self.round_retry(status=f'点击失败 {area_name}', wait=retry_wait)
+
+    def _begin_filter_read(self, frame: _FilterFrame) -> OperationRoundResult | None:
+        interrupted = self._check_filter_interrupt(frame)
+        if interrupted is not None:
+            return interrupted
+        if self._filter_pause_recheck_pending:
+            now = self.operation_usage_time
+            if self._filter_pause_wait_started_at is None:
+                self._filter_pause_wait_started_at = now
+            if now - self._filter_pause_wait_started_at >= _FILTER_WAIT_MAX_SECONDS:
+                return self.round_fail('暂停恢复后等待新截图超时，停止并保留现场')
+            if self._filter_paused_frame is not None and frame.stamp <= self._filter_paused_frame:
+                return self.round_wait('暂停恢复后等待新截图', wait=_FILTER_WAIT_STEP_SECONDS)
+            self._filter_pause_recheck_pending = False
+            self._filter_paused_frame = None
+            self._filter_pause_wait_started_at = None
+        return None
+
+    def _require_filter(self, frame: _FilterFrame, *, require_all_target: bool) -> OperationRoundResult | None:
+        """标题缺失时只读复查；首轮非重筛时在原 4 帧后最多共享 2 次额外新图复核机会。"""
+        self._verified_filter_states = None
+        interrupted = self._begin_filter_read(frame)
+        if interrupted is not None:
+            return interrupted
+        now = self.operation_usage_time
+        stamp = frame.stamp
+        is_new_frame = self._filter_last_frame is None or stamp > self._filter_last_frame
+        in_filter = self._in_filter()
+        interrupted = self._check_filter_interrupt(frame)
+        if interrupted is not None:
+            return interrupted
+        conflict = self._detect_filter_popup_conflict() if in_filter else self._detect_filter_conflict()
+        interrupted = self._check_filter_interrupt(frame)
+        if interrupted is not None:
+            return interrupted
+        if conflict is not None:
+            if in_filter:
+                return self.round_fail(f'快速选择期间出现冲突弹窗（{conflict}），停止并保留现场')
+            return self.round_fail(f'快速选择期间画面已切换或出现冲突（{conflict}），停止并保留现场')
+
+        # 额外等待期内轮间仅轮询中断与冲突，只在约定时点对严格递增新图做恢复核验。
+        if self._filter_wait_active:
+            if self._filter_next_recheck_at is not None and now < self._filter_next_recheck_at:
+                if is_new_frame:
+                    self._advance_filter_frame(stamp)
+                return self.round_wait(
+                    f'暂未看到快速选择，等待恢复（{self._filter_rechecks_used}/{_FILTER_RECHECK_MAX}）',
+                    wait=_FILTER_WAIT_STEP_SECONDS,
+                )
+            if not is_new_frame:
+                return self.round_wait(
+                    f'暂未看到快速选择，等待新截图复核（{self._filter_rechecks_used}/{_FILTER_RECHECK_MAX}）',
+                    wait=_FILTER_WAIT_STEP_SECONDS,
+                )
+            self._advance_filter_frame(stamp)
+            if in_filter:
+                states, error = self._verify_filter_context(require_all_target=require_all_target)
+                interrupted = self._check_filter_interrupt(frame)
+                if interrupted is not None:
+                    return interrupted
+                if error is not None:
+                    return self.round_fail(error)
+                log.info('快速选择已恢复，继续本步。')
+                self._verified_filter_states = states
+                self._filter_missing_frames = 0
+                self._filter_miss_started_at = None
+                self._filter_wait_active = False
+                self._filter_next_recheck_at = None
+                self._filter_needs_context_verify = False
+                return None
+            if (self._filter_rechecks_used < _FILTER_RECHECK_MAX
+                    and self._filter_miss_started_at is not None
+                    and now - self._filter_miss_started_at < _FILTER_WAIT_MAX_SECONDS):
+                self._filter_rechecks_used += 1
+                self._filter_next_recheck_at = now + _FILTER_RECHECK_INTERVAL_SECONDS
+                log.warning('暂未看到快速选择，等待恢复（%s/%s）。',
+                            self._filter_rechecks_used, _FILTER_RECHECK_MAX)
+                return self.round_wait(
+                    f'暂未看到快速选择，等待恢复（{self._filter_rechecks_used}/{_FILTER_RECHECK_MAX}）',
+                    wait=_FILTER_WAIT_STEP_SECONDS,
+                )
+            return self._stop_filter_wait_fail()
+
+        if in_filter:
+            need_verify = self._filter_missing_frames > 0 or self._filter_needs_context_verify
+            if need_verify:
+                if not is_new_frame:
+                    return self.round_wait('等待快速选择恢复后的新截图', wait=_FILTER_WAIT_STEP_SECONDS)
+                self._advance_filter_frame(stamp)
+                states, error = self._verify_filter_context(require_all_target=require_all_target)
+                interrupted = self._check_filter_interrupt(frame)
+                if interrupted is not None:
+                    return interrupted
+                if error is not None:
+                    return self.round_fail(error)
+                self._verified_filter_states = states
+                self._filter_missing_frames = 0
+                self._filter_miss_started_at = None
+                self._filter_needs_context_verify = False
+                return None
+            if is_new_frame:
+                self._advance_filter_frame(stamp)
             return None
+
+        if not is_new_frame:
+            if self._filter_miss_started_at is None:
+                self._filter_miss_started_at = now
+            return self.round_wait('快速选择暂未识别，等待新截图', wait=_FILTER_WAIT_STEP_SECONDS)
+
+        self._advance_filter_frame(stamp)
+        if self._filter_miss_started_at is None:
+            self._filter_miss_started_at = now
+
         self._filter_missing_frames += 1
-        if self._filter_missing_frames <= 3:
-            return self.round_wait('快速选择暂未识别，等待新截图', wait=0.25)
+        if self._filter_missing_frames < _FILTER_INITIAL_MISS_LIMIT:
+            return self.round_wait('快速选择暂未识别，等待新截图', wait=_FILTER_WAIT_STEP_SECONDS)
+
+        if (not self._sale.retried
+                and self._filter_rechecks_used < _FILTER_RECHECK_MAX
+                and now - self._filter_miss_started_at < _FILTER_WAIT_MAX_SECONDS
+                and self._has_trusted_step_baseline()):
+            self._filter_wait_active = True
+            self._filter_needs_context_verify = True
+            self._filter_rechecks_used += 1
+            self._filter_next_recheck_at = now + _FILTER_RECHECK_INTERVAL_SECONDS
+            log.warning('暂未看到快速选择，等待恢复（%s/%s）。',
+                        self._filter_rechecks_used, _FILTER_RECHECK_MAX)
+            return self.round_wait(
+                f'暂未看到快速选择，等待恢复（{self._filter_rechecks_used}/{_FILTER_RECHECK_MAX}）',
+                wait=_FILTER_WAIT_STEP_SECONDS,
+            )
+
+        if self._filter_rechecks_used > 0:
+            return self._stop_filter_wait_fail()
         return self.round_fail('快速选择连续4帧未识别，停止并保留现场')
 
     def _sell_bar(self) -> str | None:
@@ -233,30 +632,31 @@ class BagelCleanWarehouse(BagelOperation):
     @operation_node(name='勾选筛选', node_max_retry_times=8, timeout_seconds=25)
     def tick_filter(self) -> OperationRoundResult:
         """先取消禁止项，再补选目标项；每次点击后回读，不盲目翻转已有选择。"""
-        pending = self._require_filter()
+        frame = self._filter_frame()
+        pending = self._require_filter(frame, require_all_target=False)
         if pending is not None:
             return pending
-        states = self._filter_states()
+        states = self._verified_filter_states if self._verified_filter_states is not None else self._filter_states()
+        interrupted = self._check_filter_interrupt(frame)
+        if interrupted is not None:
+            return interrupted
         if self._pending_filter is not None:
             name = self._pending_filter
             if states is not None and states[name] == (name in self.filter_areas):
                 self._pending_filter = None
-            elif self.operation_usage_time - self._filter_clicked_at >= 3:
-                return self.round_fail(f'{name}点击后未能核对目标状态，停止并保留现场')
+                self._last_trusted_filter_states = dict(states)
             else:
                 return self.round_wait('等待筛选状态更新', wait=0.25)
         if states is None:
             return self.round_retry('筛选状态不清晰', wait=0.5)
+        self._last_trusted_filter_states = dict(states)
         # 先取消范围外的选项，避免切换步骤时暂时扩大类型与品质的组合。
         ordered = sorted(states, key=lambda name: name in self.filter_areas)
         for name in ordered:
             selected = states[name]
             if selected == (name in self.filter_areas):
                 continue
-            result = self.round_by_find_and_click_area(
-                self.last_screenshot, '贝果-仓库', name,
-                pre_delay=0.15, retry_wait=0.5,
-            )
+            result = self._click_filter_area(frame, name, pre_delay=0.15, retry_wait=0.5)
             if result.is_success:
                 self._pending_filter = name
                 self._filter_clicked_at = self.operation_usage_time
@@ -268,18 +668,26 @@ class BagelCleanWarehouse(BagelOperation):
     @operation_node(name='读取筛选数量')
     def read_count(self) -> OperationRoundResult:
         """用弹窗里的件数决定要不要点确认出售。"""
-        pending = self._require_filter()
+        frame = self._filter_frame()
+        pending = self._require_filter(frame, require_all_target=True)
         if pending is not None:
             return pending
-        states = self._filter_states()
+        states = self._verified_filter_states if self._verified_filter_states is not None else self._filter_states()
+        interrupted = self._check_filter_interrupt(frame)
+        if interrupted is not None:
+            return interrupted
         if states is None or any(selected != (name in self.filter_areas) for name, selected in states.items()):
             return self.round_fail('筛选条件不符，停止并保留现场')
-        text = read_area(self.ctx, self.last_screenshot, '贝果-仓库', '筛选数量')
+        text = read_area(self.ctx, frame.image, '贝果-仓库', '筛选数量')
+        interrupted = self._check_filter_interrupt(frame)
+        if interrupted is not None:
+            return interrupted
         count = parse_filter_count(text)
         if count is None:
             return self.round_fail(f'无法读取筛选数量（{text}），停止并保留现场')
         if self._sale.retried and count != self._filter_count:
             return self.round_fail('重新筛选后待售件数变化，停止并保留现场')
+        self._last_trusted_filter_states = dict(states)
         self._filter_count = count
         log.info('贝果出售筛选：条件=%s；命中=%s件，允许安全箱参与=%s；仓库基线=%s，安全箱基线=%s',
                  '、'.join(name.removeprefix('筛选-') for name in sorted(self.filter_areas)),
@@ -291,11 +699,51 @@ class BagelCleanWarehouse(BagelOperation):
     @node_from(from_name='读取筛选数量')
     @operation_node(name='确认筛选', node_max_retry_times=8)
     def confirm_filter(self) -> OperationRoundResult:
-        """点确认后必须看到快速选择关掉，才去决定是否出售。"""
-        if not self._in_filter():
+        """点确认后必须看到快速选择关掉，才去决定是否出售；期间暂停须用新图重验筛选与件数。"""
+        frame = self._filter_frame()
+        interrupted = self._begin_filter_read(frame)
+        if interrupted is not None:
+            return interrupted
+        in_filter = self._in_filter()
+        interrupted = self._check_filter_interrupt(frame)
+        if interrupted is not None:
+            return interrupted
+        if not in_filter:
+            if self._filter_needs_context_verify:
+                return self.round_fail('暂停恢复后快速选择已不可见，无法复核筛选状态，停止并保留现场')
             return self.round_success('筛选确认')
-        return self.round_by_find_and_click_area(
-            self.last_screenshot, '贝果-仓库', '筛选确认',
+        if self._filter_needs_context_verify:
+            popup = self._detect_filter_popup_conflict()
+            interrupted = self._check_filter_interrupt(frame)
+            if interrupted is not None:
+                return interrupted
+            if popup is not None:
+                return self.round_fail(f'快速选择期间出现冲突弹窗（{popup}），停止并保留现场')
+            states, error = self._verify_filter_context(require_all_target=True)
+            interrupted = self._check_filter_interrupt(frame)
+            if interrupted is not None:
+                return interrupted
+            if error is not None:
+                return self.round_fail(error)
+            assert states is not None
+            text = read_area(self.ctx, frame.image, '贝果-仓库', '筛选数量')
+            interrupted = self._check_filter_interrupt(frame)
+            if interrupted is not None:
+                return interrupted
+            count = parse_filter_count(text)
+            if count is None:
+                return self.round_fail(f'暂停恢复后无法读取筛选数量（{text}），停止并保留现场')
+            if self._filter_count is not None and count != self._filter_count:
+                return self.round_fail(
+                    f'暂停恢复后待售件数变化（{self._filter_count} -> {count}），停止并保留现场',
+                )
+            self._last_trusted_filter_states = dict(states)
+            self._filter_count = count
+            self._advance_filter_frame(frame.stamp)
+            self._filter_needs_context_verify = False
+
+        return self._click_filter_area(
+            frame, '筛选确认',
             until_not_find_all=[('贝果-仓库', '快速选择标题')],
             success_wait=0.8, retry_wait=0.6,
         )

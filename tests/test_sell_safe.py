@@ -291,6 +291,9 @@ class _SafeSaleHarness:
         monkeypatch.setattr(screen_utils, 'find_and_click_area', self._click_area)
         monkeypatch.setattr(screen_utils, 'find_area', self._find_area)
         op.ctx.screen_loader.get_area.return_value.goto_list = []
+        op.ctx.screen_loader.get_area.return_value.text = '批量出售'
+        op.ctx.screen_loader.get_area.return_value.lcs_percent = 0.7
+        op.ctx.ocr_service.get_ocr_result_list.return_value = [Mock(data='批量出售', center=Point(1150, 920))]
         op.ctx.controller.click.side_effect = self._click_point
         op.last_screenshot = np.zeros((1080, 1920, 3), dtype=np.uint8)
         op.need_check_game_win = False
@@ -318,8 +321,13 @@ class _SafeSaleHarness:
         assert self.step(_PENDING_SELL).result == OperationRoundResultEnum.WAIT
         assert self.step(_PREVIEW).is_success
 
-    def _click_point(self, point: Point) -> None:
+    def _click_point(self, point: Point, **_kwargs) -> bool:
+        if point.tuple() == (1150, 920):
+            assert '批量出售' in self.visible
+            self.area_clicks.append('批量出售')
+            return True
         self.point_clicks.append(point)
+        return True
 
     def step(self, visible: set[str], delta: float = 0.5):
         op = self.op
@@ -652,3 +660,136 @@ def test_confirm_actual_sale_cards(
     assert result.is_success if accepted else result.is_fail
     assert click.call_count == int(accepted)
     assert '匹配' not in str(info.call_args_list)
+
+
+def test_before_sale_recheck_ignores_stale_frames_and_stops_at_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """售前仓库基线复核忽略重复/倒退截图时间戳，并在超过 4 秒上限后停止。"""
+    slot = PlannedSaleSlot(0, SALE_CENTERS[0], 'A', '贵重物品')
+
+    # 1. 重复与倒退帧不耗次，有效期内真正新图可读后正常进入批量出售
+    h_ok = _SafeSaleHarness(monkeypatch, (slot,), (0, 5))
+    h_ok.warehouse_text = ''
+    assert h_ok.step(_IDLE, delta=0.5).result == OperationRoundResultEnum.RETRY
+    assert h_ok.step(_IDLE, delta=0.0).result == OperationRoundResultEnum.WAIT
+    h_ok.op.last_screenshot_time = 0.1
+    h_ok.time += 0.5
+    assert h_ok.op._current_node.op_method(h_ok.op).result == OperationRoundResultEnum.WAIT
+    assert not h_ok.area_clicks
+    h_ok.warehouse_text = '全部(216/280)'
+    assert h_ok.step(_IDLE, delta=0.5).result == OperationRoundResultEnum.WAIT
+    assert h_ok.area_clicks == ['批量出售']
+
+    # 2. 持续旧图推进至超过 4 秒有效运行上限后立即停机，零点击
+    h_cap = _SafeSaleHarness(monkeypatch, (slot,), (0, 5))
+    h_cap.warehouse_text = ''
+    assert h_cap.step(_IDLE, delta=0.5).result == OperationRoundResultEnum.RETRY
+    h_cap.time += 4.1
+    h_cap.op.last_screenshot_time = 0.5  # 仍停在旧时间戳
+    res_cap = h_cap.op._current_node.op_method(h_cap.op)
+    assert res_cap.is_fail
+    assert not h_cap.area_clicks
+
+
+@pytest.mark.parametrize('case', [
+    'duplicate', 'regressed', 'pre_pause_regressed', 'expired', 'hidden',
+    'expire_during_read', 'stop', 'pause', 'resume', 'replaced',
+])
+def test_before_sale_recheck_rejects_readable_stale_regressed_or_expired_frames(
+    monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    """P0-2 反例：售前待复核期间，即使可读也不得采用重复帧、倒退帧、暂停前旧帧或超 4s 过期新帧。"""
+    slot = PlannedSaleSlot(0, SALE_CENTERS[0], 'A', '贵重物品')
+    h = _SafeSaleHarness(monkeypatch, (slot,), (0, 5))
+    h.warehouse_text = ''
+    h.time = 10.0
+    h.op.last_screenshot_time = 10.0
+    h.visible = _IDLE
+    assert h.op._current_node.op_method(h.op).result == OperationRoundResultEnum.RETRY
+    assert not h.area_clicks
+
+    # 下一帧给合法可读容量，但时间戳异常或已超 4 秒期限
+    h.warehouse_text = '全部(216/280)'
+    if case == 'duplicate':
+        h.time = 10.5
+        h.op.last_screenshot_time = 10.0  # Δ = 0
+        res = h.op._current_node.op_method(h.op)
+        assert res.result == OperationRoundResultEnum.WAIT
+    elif case == 'regressed':
+        h.time = 10.5
+        h.op.last_screenshot_time = 9.75  # Δ = -0.25s
+        res = h.op._current_node.op_method(h.op)
+        assert res.result == OperationRoundResultEnum.WAIT
+    elif case == 'pre_pause_regressed':
+        # 暂停回调发生在倒退帧 9.0 上，绝不能拉低原水位 10.0；恢复后 9.5/10.0 仍不得采用
+        h.op.last_screenshot_time = 9.0
+        h.op.handle_pause()
+        h.op.handle_resume()
+        for ts in (9.5, 10.0):
+            h.time += 0.5
+            h.op.last_screenshot_time = ts
+            res = h.op._current_node.op_method(h.op)
+            assert res.result == OperationRoundResultEnum.WAIT
+    elif case == 'expired':
+        h.time = 15.0  # 有效时间已过 5 秒（>= 4 秒）
+        h.op.last_screenshot_time = 15.0
+        res = h.op._current_node.op_method(h.op)
+        assert res.is_fail
+    elif case == 'hidden':
+        h.time = h.op.last_screenshot_time = 11.0
+        h.visible = set()
+        assert h.op.open_sell().result == OperationRoundResultEnum.RETRY
+        h.visible = _IDLE
+        h.op.last_screenshot_time = 10.5
+        assert h.op.open_sell().result == OperationRoundResultEnum.WAIT
+        assert h.op._max_seen_frame == 11.0
+    else:
+        h.time = h.op.last_screenshot_time = 13.90
+        context = h.op.ctx.run_context
+
+        def interrupted_count():
+            if case == 'expire_during_read':
+                h.time = 14.25
+            elif case == 'stop':
+                context.is_context_stop = True
+            elif case == 'replaced':
+                h.op.last_screenshot = Mock()
+            else:
+                context.is_context_pause = True
+                h.op.handle_pause()
+                if case == 'resume':
+                    context.is_context_pause = False
+                    h.op.handle_resume()
+            return 216, 280
+
+        monkeypatch.setattr(h.op, '_warehouse_count', interrupted_count)
+        result = h.op.open_sell()
+        assert result.is_fail if case in ('expire_during_read', 'stop') else result.result == OperationRoundResultEnum.WAIT
+        assert h.op._warehouse_recheck_pending
+        assert h.op._max_seen_frame == 13.90
+    assert not h.area_clicks
+    assert h.op._warehouse_before is None
+
+
+@pytest.mark.parametrize('case', ['expire', 'resume'])
+def test_rechecked_sale_cannot_click_after_button_ocr_interruption(monkeypatch, case):
+    slot = PlannedSaleSlot(0, SALE_CENTERS[0], 'A', '贵重物品')
+    sale = _SafeSaleHarness(monkeypatch, (slot,), (0,))
+    sale.warehouse_text = ''
+    assert sale.step(_IDLE, delta=10.0).result == OperationRoundResultEnum.RETRY
+    sale.warehouse_text = '全部(216/280)'
+
+    def read_button(**_kwargs):
+        if case == 'expire':
+            sale.time = 14.25
+        else:
+            sale.op.handle_pause()
+            sale.op.handle_resume()
+        return [Mock(data='批量出售', center=Point(1150, 920))]
+
+    sale.op.ctx.ocr_service.get_ocr_result_list.side_effect = read_button
+    result = sale.step(_IDLE, delta=3.90)
+    assert result.is_fail if case == 'expire' else result.result == OperationRoundResultEnum.WAIT
+    assert sale.op._warehouse_before is None and sale.op._warehouse_recheck_pending
+    sale.op.ctx.controller.click.assert_not_called()

@@ -24,12 +24,18 @@ from ..vision.keycard_pack import (
     title_matches,
 )
 from ..vision.screen import parse_capacity_pair, read_area
-from .operation import BagelOperation
+from .operation import (
+    BagelOperation,
+    BagelOutOfRaidRetryableFailure,
+    is_context_stopped,
+    is_non_retryable_status,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
 
     from one_dragon.base.geometry.rectangle import Rect
+    from one_dragon.base.operation.operation_base import OperationResult
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
 
@@ -79,6 +85,59 @@ class BagelCheckKeycard(BagelOperation):
     STATUS_NEED_BUY: str = '有出生点能去的已选房间都没有可用的门禁卡'
     STOP_STATUSES: tuple[str, ...] = (STATUS_NONE_AVAILABLE, STATUS_NEED_BUY)
     """没有可用的卡或有出生点无房可去：调用方应买卡或正常结束任务。"""
+    _RETRYABLE_NODES: frozenset[str] = frozenset({
+        '打开核对仓库',
+        '读取仓库容量',
+        '打开卡包',
+        '读取房卡张数',
+        '关闭卡包',
+        '核对后返回备战',
+    })
+
+    def _is_retryable_ui_status(self, node: str, status: str) -> bool:
+        """仅白名单内的入场前 UI/开关/读数超时允许复位，未知或配置缺失默认不复位。"""
+        names = '、'.join(name for _room_id, name in self.rooms)
+        read_count_ui = status in (
+            self.STATUS_TIMEOUT, '核对房卡库存时卡包画面不可见',
+            f'无法确认已选中「{self.map_name}」卡包页签',
+            f'卡包「{self.map_name}」页里没读到「{names}」的持有张数',
+        )
+        if node == '打开核对仓库':
+            return status in (
+                self.STATUS_TIMEOUT, '等待仓库画面', '等待备战仓库打开',
+                '未识别前往仓库', '未找到 前往仓库', '点击失败 前往仓库', '点击失败 背包数量',
+            )
+        if node == '读取仓库容量':
+            return status == self.STATUS_TIMEOUT
+        if node == '打开卡包':
+            return status in (self.STATUS_TIMEOUT, '点了钥匙按钮卡包仍没有打开')
+        if node == '读取房卡张数':
+            return read_count_ui
+        if node == '关闭卡包':
+            return status in (self.STATUS_TIMEOUT, '点了关闭按钮卡包仍开着，停止并保留现场')
+        if node == '核对后返回备战':
+            return status in (self.STATUS_TIMEOUT, '点击失败 返回') or read_count_ui
+        return False
+
+    def out_of_raid_retry_failure(
+        self, result: OperationResult,
+    ) -> BagelOutOfRaidRetryableFailure | None:
+        """仅入场前非买后核账的白名单 UI/开关/切页/读数失败允许复位。"""
+        if (result.success or not self.from_prepare or self.buy_pending
+                or result.status in self.STOP_STATUSES
+                or is_context_stopped(self.ctx)
+                or is_non_retryable_status(result.status)):
+            return None
+        status = result.status or ''
+        node = self._current_node.cn if self._current_node is not None else None
+        if not status or node not in self._RETRYABLE_NODES or not self._is_retryable_ui_status(node, status):
+            return None
+        return BagelOutOfRaidRetryableFailure(
+            stage='入场前查卡包',
+            reason=status,
+            allow_normal_world=False,
+            allow_shop_dialog=False,
+        )
 
     def __init__(
         self, ctx: ZContext, map_name: str, rooms: Sequence[tuple[str, str]], *, from_prepare: bool,
@@ -153,16 +212,25 @@ class BagelCheckKeycard(BagelOperation):
 
     @operation_node(name='打开核对仓库', is_start_node=True, timeout_seconds=20)
     def open_warehouse(self) -> OperationRoundResult:
-        """备战页先切到背包视图，再点「前往仓库」；已在仓库时直接开始。"""
-        if self._at_warehouse():
+        """备战页先切到背包视图，再点「前往仓库」；已在仓库时直接开始，区域缺失立刻停机。"""
+        warehouse = self.round_by_find_area(self.last_screenshot, '贝果-仓库', '放入仓库')
+        if warehouse.is_fail:
+            return warehouse
+        if warehouse.is_success:
             return self.round_success()
         if not self.from_prepare:
             return self.round_retry('等待仓库画面', wait=0.5)
-        if not self._at_prepare():
+        prepare = self.round_by_find_area(self.last_screenshot, '贝果-备战', '预设组合')
+        if prepare.is_fail:
+            return prepare
+        if not prepare.is_success:
             return self.round_retry('等待备战仓库打开', wait=0.5)
         if self.node_clicked:
             return self.round_wait('已点击前往仓库，等待切换', wait=0.5)
-        if self.round_by_find_area(self.last_screenshot, '贝果-备战', '前往仓库').is_success:
+        go_warehouse = self.round_by_find_area(self.last_screenshot, '贝果-备战', '前往仓库')
+        if go_warehouse.is_fail:
+            return go_warehouse
+        if go_warehouse.is_success:
             result = self.round_by_find_and_click_area(
                 self.last_screenshot, '贝果-备战', '前往仓库', success_wait=0.5, retry_wait=0.5,
             )

@@ -74,8 +74,8 @@ def read_coin_value(ctx: ZContext, screen: MatLike, screen_name: str, area_name:
 
 
 def warehouse_sale_state(ctx: ZContext, screen: MatLike) -> str | None:
-    """识别仓库出售底栏和出售相关弹窗，供启动清空拒绝继续操作。"""
-    for name in ('取消出售', '快速选择标题', '出售确认标题'):
+    """识别仓库出售底栏和出售相关弹窗，供启动清空与局外复位拒绝继续操作。"""
+    for name in ('取消出售', '批量选择', '取消选择', '确认出售', '快速选择标题', '出售确认标题'):
         if screen_utils.find_area(ctx, screen, '贝果-仓库', name) == screen_utils.FindAreaResultEnum.TRUE:
             return name
     if all(screen_utils.find_area(ctx, screen, '贝果-仓库', name) == screen_utils.FindAreaResultEnum.TRUE

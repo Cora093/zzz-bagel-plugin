@@ -627,3 +627,73 @@ def test_multiple_orders_buy_in_one_visit(monkeypatch: pytest.MonkeyPatch) -> No
     assert op.ctx.controller.click.call_args_list.count(call(PLUS_BUTTON_POS)) == 3
     drags = [(drag.kwargs['start'].tuple(), drag.kwargs['end'].tuple()) for drag in op.ctx.controller.drag_to.call_args_list]
     assert drags == [((1100, 250), (1100, 750))] * 3
+
+
+@pytest.mark.parametrize('sub_status', [
+    '异常',
+    '初始化失败',
+    '缺少快捷手册副本或前往列表区域',
+    '人工结束',
+    '区域未配置 快捷手册',
+])
+def test_prepare_navigation_preserves_non_retryable_subop_errors(
+    monkeypatch: pytest.MonkeyPatch, sub_status: str,
+) -> None:
+    """P0-5 反例：买卡准备阶段原样透传快捷手册子操作的异常/初始化失败/缺区，绝不改写且不触发复位。"""
+    import numpy as np
+    from one_dragon.base.operation.operation_base import OperationResult
+
+    from bagel.operation import buy_keycard
+
+    ctx = Mock()
+    ctx.run_context.is_context_stop = False
+    op = BagelBuyKeycard(ctx, [('房间一', 1)])
+    op._init_network()
+    op._current_node = op._node_map['准备前往商店']
+    op.last_screenshot = np.zeros((2, 2, 3), dtype=np.uint8)
+    monkeypatch.setattr(op, '_in_shop', lambda: False)
+    monkeypatch.setattr(op, '_at_main_page', lambda: False)
+    monkeypatch.setattr(op, 'screenshot', lambda: None)
+
+    def fake_find_area(_img, screen_name: str, area_name: str):
+        if (screen_name, area_name) == ('大世界-普通', '快捷手册'):
+            return op.round_success(area_name)
+        return op.round_retry(f'未找到 {area_name}')
+
+    monkeypatch.setattr(op, 'round_by_find_area', fake_find_area)
+    sub_op = Mock()
+    sub_op.execute.return_value = OperationResult(False, sub_status)
+    monkeypatch.setattr(buy_keycard, 'BagelOpenCompendium', lambda _ctx: sub_op)
+
+    round_res = op.prepare_navigation()
+    assert round_res.is_fail
+    assert round_res.status == sub_status
+    assert op.out_of_raid_retry_failure(OperationResult(False, round_res.status)) is None
+
+
+def test_switch_shop_tabs_and_open_shop_missing_area_fail_without_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-5 反例：门卡专柜与主页面商店区域缺失立刻停机，不等待、不坐标兜底且不触发复位。"""
+    import numpy as np
+    from one_dragon.base.operation.operation_base import OperationResult
+
+    ctx = Mock()
+    ctx.run_context.is_context_stop = False
+    ctx.screen_loader.get_area.return_value = None
+    buy = BagelBuyKeycard(ctx, [('房间一', 1)])
+    buy._init_network()
+    buy.last_screenshot = np.zeros((2, 2, 3), dtype=np.uint8)
+
+    buy._current_node = buy._node_map['切换门卡专柜']
+    buy.node_clicked = True
+    tab_res = buy.switch_shop_tabs()
+    assert tab_res.is_fail and '区域未配置' in (tab_res.status or '')
+    assert buy.out_of_raid_retry_failure(OperationResult(False, tab_res.status)) is None
+
+    buy._current_node = buy._node_map['打开商店']
+    monkeypatch.setattr(buy, '_in_shop', lambda: False)
+    open_res = buy.open_shop()
+    assert open_res.is_fail and '区域未配置' in (open_res.status or '')
+    ctx.controller.click.assert_not_called()
+    assert buy.out_of_raid_retry_failure(OperationResult(False, open_res.status)) is None

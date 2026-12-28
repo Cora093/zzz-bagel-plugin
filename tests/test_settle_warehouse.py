@@ -560,3 +560,302 @@ def test_confirmed_sale_counted_when_deposit_fails(
     monkeypatch.setattr(settle.BagelWarehouseOperation, 'handle_init', Mock())
     reward_only.handle_init()
     assert not reward_only.sale_confirmed
+
+
+def test_multistep_bulk_clean_second_step_fail_preserves_first_step_without_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """多步批量出售第 1 步已成交、第 2 步筛选失败时：不重跑第 1 步、记录已成交硬币且不增连续失败。"""
+    from bagel.defs import SELL_MODE_WAREHOUSE
+
+    app = bagel_app.BagelApp(Mock(), Mock(), Mock())
+    app.config = Mock(
+        auto_clean_warehouse=True,
+        sell_mode=SELL_MODE_WAREHOUSE,
+        sell_interval=1,
+        max_success_rounds=0,
+        clean_filter_groups=Mock(return_value=(
+            ('筛选-贵重物品', '筛选-A'),
+            ('筛选-其他', '筛选-B'),
+        )),
+        max_consecutive_failures=5,
+    )
+    app._stats.start_round(1)
+    op = settle.BagelSettleWarehouse(
+        app.ctx,
+        True,
+        sell_mode=SELL_MODE_WAREHOUSE,
+        filter_groups=app.config.clean_filter_groups(),
+        sell_due=True,
+    )
+    op.last_screenshot = Mock()
+    monkeypatch.setattr(op, 'screenshot', lambda: None)
+    monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
+    monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _: ())
+    monkeypatch.setattr(settle.screen, 'read_area', lambda *_: '全部(210/280)')
+    op.deposit_status = BagelDeposit.STATUS_DONE
+
+    calls: list[tuple[str, ...]] = []
+    outcomes = iter([
+        OperationResult(True, settle.BagelCleanWarehouse.STATUS_DONE, data={'sale_coins': 90000}),
+        OperationResult(False, '仍无法确认快速选择，已停止。请核对当前出售页面。'),
+    ])
+
+    class _StepClean:
+        STATUS_DONE = settle.BagelCleanWarehouse.STATUS_DONE
+        STATUS_SKIPPED = settle.BagelCleanWarehouse.STATUS_SKIPPED
+
+        def __init__(self, _ctx, areas, *, allow_safe_items: bool = False) -> None:
+            calls.append(areas)
+
+        def execute(self) -> OperationResult:
+            return next(outcomes)
+
+    monkeypatch.setattr(settle, 'BagelCleanWarehouse', _StepClean)
+    monkeypatch.setattr(op, 'execute', lambda: OperationResult(
+        (res := op.clean_after_deposit()).is_success, res.status, data=res.data,
+    ))
+    monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', lambda *args, **kwargs: op)
+
+    res = app.settle()
+    assert res.is_fail and '快速选择' in res.status
+    assert calls == [('筛选-贵重物品', '筛选-A'), ('筛选-其他', '筛选-B')]
+    assert op.sale_confirmed is True and op.sale_completed is False
+    assert app._stats.sale_count == 1 and app._stats.sale_coins == 90000
+    assert app.rounds_since_sell == 0
+    assert app.consecutive_failures == 0
+    assert app.success_rounds == 0
+
+
+def test_settle_pre_confirm_readonly_recheck_and_hard_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """确认前纯只读读数（计划、仓库容量）支持严格递增时间戳复核；安全箱不明仍立刻硬停。"""
+    from bagel.defs import SELL_MODE_WAREHOUSE
+
+    # 1. clean_after_deposit：安全箱不明立刻硬停；仓库容量单帧不明支持新图复核恢复
+    op = settle.BagelSettleWarehouse(
+        Mock(), True, sell_mode=SELL_MODE_WAREHOUSE,
+        filter_groups=(('筛选-贵重物品', '筛选-A'),), sell_due=False,
+    )
+    now = [0.0]
+    monkeypatch.setattr(settle.BagelSettleWarehouse, 'operation_usage_time', property(lambda _: now[0]))
+    op.last_screenshot = Mock()
+    op.deposit_status = BagelDeposit.STATUS_DONE
+    monkeypatch.setattr(op, 'screenshot', lambda: None)
+    monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
+
+    monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _: None)
+    monkeypatch.setattr(settle.screen, 'read_area', lambda *_: '全部(210/280)')
+    assert op.clean_after_deposit().is_fail
+
+    monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _: ())
+    monkeypatch.setattr(settle.screen, 'read_area', lambda *_: '')
+    now[0] = 1.0
+    op.last_screenshot_time = 1.0
+    assert op.clean_after_deposit().result == OperationRoundResultEnum.WAIT
+    # 重复时间戳不耗次
+    now[0] = 1.5
+    assert op.clean_after_deposit().result == OperationRoundResultEnum.WAIT
+    # 新图恢复可读
+    monkeypatch.setattr(settle.screen, 'read_area', lambda *_: '全部(210/280)')
+    now[0] = 2.0
+    op.last_screenshot_time = 2.0
+    assert op.clean_after_deposit().is_success
+
+    # 2. verify_warehouse_capacity：容量读不清经严格递增时间戳复核后仍失败，安全箱不明立刻停
+    op2 = settle.BagelSettleWarehouse(Mock(), False)
+    op2.last_screenshot = Mock()
+    monkeypatch.setattr(op2, '_warehouse_ready', lambda: True)
+    monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _: None)
+    assert op2.verify_warehouse_capacity().is_fail
+
+    monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _: ())
+    monkeypatch.setattr(settle.screen, 'read_area', lambda *_: '')
+    now[0] = 10.0
+    op2.last_screenshot_time = 10.0
+    assert op2.verify_warehouse_capacity().result == OperationRoundResultEnum.WAIT
+    now[0] = 10.5
+    op2.last_screenshot_time = 10.0  # 同时间戳不消耗次数
+    assert op2.verify_warehouse_capacity().result == OperationRoundResultEnum.WAIT
+    for step_idx in range(2):
+        now[0] += 0.5
+        op2.last_screenshot_time = now[0]
+        assert op2.verify_warehouse_capacity().result == OperationRoundResultEnum.WAIT, step_idx
+    now[0] += 0.5
+    op2.last_screenshot_time = now[0]
+    assert op2.verify_warehouse_capacity().is_fail
+
+
+@pytest.mark.parametrize('site', ['plan', 'clean_capacity', 'verify_capacity', 'verify_rewards'])
+@pytest.mark.parametrize('case', [
+    'duplicate', 'regressed', 'pre_pause_regressed', 'expired', 'hidden',
+    'expire_during_read', 'stop', 'pause', 'resume', 'replaced',
+])
+def test_settle_readonly_recheck_rejects_readable_stale_regressed_or_expired_frames(
+    monkeypatch: pytest.MonkeyPatch, site: str, case: str,
+) -> None:
+    """P0-2 反例：计划、入仓后容量、末验容量与奖励四处待复核，即使可读也拒绝重复/倒退/暂停前旧图/超 4s 过期新图。"""
+    from one_dragon.base.geometry.point import Point
+
+    from bagel.defs import SELL_MODE_WAREHOUSE
+    from bagel.vision.sale_preview import PlannedSaleSlot
+
+    now = [10.0]
+    monkeypatch.setattr(settle.BagelSettleWarehouse, 'operation_usage_time', property(lambda _: now[0]))
+    sell_safe_cls = Mock()
+    clean_cls = Mock()
+    monkeypatch.setattr(settle, 'BagelSellSafeItems', sell_safe_cls)
+    monkeypatch.setattr(settle, 'BagelCleanWarehouse', clean_cls)
+
+    if site == 'plan':
+        op = settle.BagelSettleWarehouse(Mock(), True)
+        op.last_screenshot = Mock()
+        monkeypatch.setattr(op, '_close_settle_notice', lambda: None)
+        monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
+        readable = [False]
+        slot = PlannedSaleSlot(0, Point(267, 897), 'A', '贵重物品')
+        monkeypatch.setattr(settle, 'plan_safe_sale', lambda *_: ((0,), (slot,)) if readable[0] else None)
+        invoke = op.sell_new_items
+    elif site == 'clean_capacity':
+        op = settle.BagelSettleWarehouse(
+            Mock(), True, sell_mode=SELL_MODE_WAREHOUSE,
+            filter_groups=(('筛选-贵重物品', '筛选-A'),), sell_due=True,
+        )
+        op.last_screenshot = Mock()
+        op.deposit_status = BagelDeposit.STATUS_DONE
+        monkeypatch.setattr(op, 'screenshot', lambda: None)
+        monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
+        monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _: ())
+        readable = [False]
+        monkeypatch.setattr(settle.screen, 'read_area', lambda *_: '全部(210/280)' if readable[0] else '')
+        invoke = op.clean_after_deposit
+    elif site == 'verify_capacity':
+        op = settle.BagelSettleWarehouse(Mock(), False)
+        op.last_screenshot = Mock()
+        monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
+        monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _: ())
+        monkeypatch.setattr(settle, 'reward_occupied_indices', lambda *_: ())
+        readable = [False]
+        monkeypatch.setattr(settle.screen, 'read_area', lambda *_: '全部(210/280)' if readable[0] else '')
+        invoke = op.verify_warehouse_capacity
+    else:
+        op = settle.BagelSettleWarehouse(Mock(), False)
+        op.last_screenshot = Mock()
+        monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
+        monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _: ())
+        monkeypatch.setattr(settle.screen, 'read_area', lambda *_: '全部(210/280)')
+        readable = [False]
+        monkeypatch.setattr(settle, 'reward_occupied_indices', lambda *_: () if readable[0] else None)
+        invoke = op.verify_warehouse_capacity
+
+    # 第 1 帧读不清 -> 进入待复核，水位记为 10.0
+    op.last_screenshot_time = 10.0
+    assert invoke().result == OperationRoundResultEnum.WAIT
+
+    # 下一帧切为合法可读，按反例设置时间戳
+    readable[0] = True
+    if case == 'duplicate':
+        now[0] = 10.5
+        op.last_screenshot_time = 10.0
+        res = invoke()
+        assert res.result == OperationRoundResultEnum.WAIT and not res.is_success
+    elif case == 'regressed':
+        now[0] = 10.5
+        op.last_screenshot_time = 9.75
+        res = invoke()
+        assert res.result == OperationRoundResultEnum.WAIT and not res.is_success
+    elif case == 'pre_pause_regressed':
+        op.last_screenshot_time = 9.0
+        op.handle_pause()
+        op.handle_resume()
+        for ts in (9.5, 10.0):
+            now[0] += 0.5
+            op.last_screenshot_time = ts
+            res = invoke()
+            assert res.result == OperationRoundResultEnum.WAIT and not res.is_success
+    elif case == 'expired':
+        now[0] = 15.0
+        op.last_screenshot_time = 15.0
+        res = invoke()
+        assert res.is_fail and not res.is_success
+    elif case == 'hidden':
+        now[0] = op.last_screenshot_time = 11.0
+        monkeypatch.setattr(op, '_warehouse_ready', lambda: False)
+        assert invoke().result in (OperationRoundResultEnum.WAIT, OperationRoundResultEnum.RETRY)
+        monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
+        op.last_screenshot_time = 10.5
+        assert invoke().result == OperationRoundResultEnum.WAIT
+        assert op._max_seen_frame == 11.0
+    else:
+        now[0] = op.last_screenshot_time = 13.90
+        context = op.ctx.run_context
+        owner, name = {
+            'plan': (settle, 'plan_safe_sale'),
+            'clean_capacity': (settle.screen, 'read_area'),
+            'verify_capacity': (settle.screen, 'read_area'),
+            'verify_rewards': (settle, 'reward_occupied_indices'),
+        }[site]
+        read = getattr(owner, name)
+
+        def interrupted_read(*args):
+            if case == 'expire_during_read':
+                now[0] = 14.25
+            elif case == 'stop':
+                context.is_context_stop = True
+            elif case == 'replaced':
+                op.last_screenshot = Mock()
+            else:
+                context.is_context_pause = True
+                op.handle_pause()
+                if case == 'resume':
+                    context.is_context_pause = False
+                    op.handle_resume()
+            return read(*args)
+
+        interrupted = Mock(side_effect=interrupted_read)
+        monkeypatch.setattr(owner, name, interrupted)
+        result = invoke()
+        interrupted.assert_called_once()
+        assert result.is_fail if case in ('expire_during_read', 'stop') else result.result == OperationRoundResultEnum.WAIT
+        assert site in op._readonly_rechecks
+        assert op._max_seen_frame == 13.90
+
+    op.ctx.controller.click.assert_not_called()
+    sell_safe_cls.assert_not_called()
+    clean_cls.assert_not_called()
+
+
+@pytest.mark.parametrize('site', ['plan', 'clean_capacity'])
+def test_settle_rechecks_before_starting_first_sale(monkeypatch, site):
+    from bagel.defs import SELL_MODE_WAREHOUSE
+    from bagel.vision.sale_preview import SALE_CENTERS, BagelSlotMark
+
+    now = [10.0]
+    monkeypatch.setattr(settle.BagelSettleWarehouse, 'operation_usage_time', property(lambda _: now[0]))
+    child = Mock()
+    if site == 'plan':
+        op = settle.BagelSettleWarehouse(Mock(), True, count_carried_disks=True)
+        monkeypatch.setattr(op, '_close_settle_notice', lambda: None)
+        mark = BagelSlotMark(0, SALE_CENTERS[0], 'A', '贵重物品')
+        monkeypatch.setattr(settle, 'scan_sale_slots', Mock(side_effect=[None, ((0,), (mark,))]))
+        monkeypatch.setattr(settle, 'BagelSellSafeItems', child)
+        invoke = op.sell_new_items
+    else:
+        op = settle.BagelSettleWarehouse(Mock(), True, sell_mode=SELL_MODE_WAREHOUSE)
+        op.deposit_status = BagelDeposit.STATUS_DONE
+        monkeypatch.setattr(op, 'screenshot', lambda: None)
+        monkeypatch.setattr(settle, 'safe_occupied_indices', lambda _: ())
+        monkeypatch.setattr(settle.screen, 'read_area', Mock(side_effect=['', '全部(210/280)']))
+        monkeypatch.setattr(settle, 'BagelCleanWarehouse', child)
+        invoke = op.clean_after_deposit
+    monkeypatch.setattr(op, '_warehouse_ready', lambda: True)
+    op.last_screenshot_time = now[0]
+    assert invoke().result == OperationRoundResultEnum.WAIT
+    now[0] = op.last_screenshot_time = 13.9
+
+    def expire(*_args):
+        now[0] = 14.25
+
+    monkeypatch.setattr(settle.log, 'info', expire)
+    assert invoke().is_fail
+    assert site in op._readonly_rechecks
+    child.assert_not_called()

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
+from one_dragon.utils import str_utils
+from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 
 from .. import screenshot
@@ -19,12 +23,26 @@ from ..vision.sale_preview import (
     verify_sale_preview,
 )
 from ..vision.screen import parse_warehouse_capacity, read_area
-from .operation import BagelOperation
+from .operation import BagelOperation, is_context_paused, is_context_stopped
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
+
+
+@dataclass(frozen=True, eq=False)
+class SaleReadFrame:
+    """售前只读核对开始时的截图、暂停代次和上一轮水位。"""
+
+    pause_gen: int
+    image: MatLike | None
+    stamp: float
+    previous: float | None
+
+    def changed(self, operation: BagelOperation, pause_gen: int) -> bool:
+        return (self.pause_gen != pause_gen or self.image is not operation.last_screenshot
+                or self.stamp != operation.last_screenshot_time)
 
 
 class BagelSellSafeItems(BagelOperation):
@@ -66,6 +84,11 @@ class BagelSellSafeItems(BagelOperation):
         )
         self._warehouse_before: tuple[int, int] | None = None
         self._warehouse_recheck_pending: bool = False
+        self._pause_gen = 0
+        self._pre_sale_recheck_started_at: float | None = None
+        self._max_seen_frame: float | None = None
+        self._paused_usage_time: float | None = None
+        self._first_pause_start_time: float | None = None
         self._sell_base_frame: MatLike | None = None
         self._selected: set[int] = set()
         self._pending_slot: PlannedSaleSlot | None = None
@@ -83,11 +106,23 @@ class BagelSellSafeItems(BagelOperation):
         self.sale_coins: int | None = None
         """「获得」弹窗上的齿轮硬币数，只用于统计日志；读不到为 None。"""
 
+    @property
+    def operation_usage_time(self) -> float:
+        """暂停期间冻结计时，避免售前复核与点选核对期限在暂停时被消耗。"""
+        if self._paused_usage_time is not None:
+            return self._paused_usage_time
+        return super().operation_usage_time
+
     def handle_init(self) -> None:
         """每次执行清空基线与勾选进度。"""
         super().handle_init()
         self._warehouse_before = None
         self._warehouse_recheck_pending = False
+        self._pause_gen = 0
+        self._pre_sale_recheck_started_at = None
+        self._max_seen_frame = None
+        self._paused_usage_time = None
+        self._first_pause_start_time = None
         self._sell_base_frame = None
         self._selected = set()
         self._pending_slot = None
@@ -103,6 +138,28 @@ class BagelSellSafeItems(BagelOperation):
         self._gain_closed = False
         self._cancelled_empty = False
         self.sale_coins = None
+
+    def _advance_seen_frame(self, stamp: float) -> None:
+        """单调推进历史最大截图水位，绝不因倒退帧拉低水位。"""
+        if self._max_seen_frame is None or stamp > self._max_seen_frame:
+            self._max_seen_frame = stamp
+
+    def handle_pause(self) -> None:
+        """暂停冻结计时，并要求恢复后在新截图上继续售前复核。"""
+        if self._paused_usage_time is None:
+            self._paused_usage_time = self.operation_usage_time
+            self._first_pause_start_time = self.pause_start_time
+        elif self._first_pause_start_time is not None:
+            self.pause_start_time = self._first_pause_start_time
+        super().handle_pause()
+        self._pause_gen += 1
+        self._advance_seen_frame(self.last_screenshot_time)
+
+    def handle_resume(self) -> None:
+        """恢复后解除计时冻结。"""
+        self._paused_usage_time = None
+        self._first_pause_start_time = None
+        super().handle_resume()
 
     def _has_area(self, area_name: str) -> bool:
         """当前帧是否命中仓库指定文字区。"""
@@ -128,11 +185,63 @@ class BagelSellSafeItems(BagelOperation):
         return parse_warehouse_capacity(read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量'))
 
     def _recheck_warehouse(self, reason: str) -> OperationRoundResult:
-        """售前读数和售后核验各允许复核一次，复核时不发送点击。"""
+        """售后核验允许复核一次，复核时不发送点击。"""
         if self._warehouse_recheck_pending:
             return self.round_fail(f'{reason}，停止并保留现场')
         self._warehouse_recheck_pending = True
         return self.round_retry(f'{reason}，等待仓库刷新后复核', wait=0.5)
+
+    def _check_pre_sale_recheck_gate(self, frame: SaleReadFrame, reason: str) -> OperationRoundResult | None:
+        """读数前后均须核对中断、有效期限与截图水位。"""
+        if is_context_stopped(self.ctx):
+            return self.round_fail('人工结束')
+        if is_context_paused(self.ctx) or frame.changed(self, self._pause_gen):
+            return self.round_wait('等待恢复后重新核对仓库占用', wait=0.25)
+        started = self._pre_sale_recheck_started_at
+        if started is not None and self.operation_usage_time - started >= 4.0:
+            return self.round_fail(f'{reason}，停止并保留现场')
+        if frame.previous is not None and frame.stamp <= frame.previous:
+            return self.round_wait(f'{reason}，等待新截图后复核', wait=0.25)
+        return None
+
+    def _recheck_pre_sale_warehouse(self, reason: str) -> OperationRoundResult:
+        """售前读仓库基线允许复核一张新图；重复或倒退时间戳不耗次，受 4 秒有效运行上限约束。"""
+        if not self._warehouse_recheck_pending:
+            self._warehouse_recheck_pending = True
+            self._pre_sale_recheck_started_at = self.operation_usage_time
+            return self.round_retry(f'{reason}，等待仓库刷新后复核', wait=0.5)
+        return self.round_fail(f'{reason}，停止并保留现场')
+
+    def _open_rechecked_sell(
+        self, frame: SaleReadFrame, count: tuple[int, int], reason: str,
+    ) -> OperationRoundResult:
+        """复核读数只在有效期限内可用，按钮定位和点击前等待也计入期限。"""
+        area = self.ctx.screen_loader.get_area('贝果-仓库', '批量出售')
+        if area is None:
+            return self.round_fail('区域未配置 批量出售')
+        if not area.is_text_area or not area.can_match:
+            return self.round_retry('未找到 批量出售', wait=0.6)
+        time.sleep(0.3)
+        matches = self.ctx.ocr_service.get_ocr_result_list(
+            image=frame.image, rect=area.rect, color_range=area.color_range, crop_first=True,
+        )
+        target = gt(area.text, 'game')
+        point = next((item.center for item in matches if str_utils.find_by_lcs(
+            target, item.data, percent=area.lcs_percent,
+        )), None)
+        gated = self._check_pre_sale_recheck_gate(frame, reason)
+        if gated is not None:
+            return gated
+        if point is None:
+            return self.round_retry('未找到 批量出售', wait=0.6)
+        if not self.ctx.controller.click(point, pc_alt=area.pc_alt, gamepad_key=area.gamepad_key):
+            return self.round_retry('点击失败 批量出售', wait=0.6)
+        self._warehouse_recheck_pending = False
+        self._pre_sale_recheck_started_at = None
+        self._warehouse_before = count
+        self.node_clicked = True
+        self.update_screen_after_operation('贝果-仓库', '批量出售')
+        return self.round_wait('批量出售', wait=0.8)
 
     def _save_preview(self, prefix: str = 'BagelSalePreview') -> None:
         """仅异常时保存确认弹窗截图，正常流程不写盘。"""
@@ -144,24 +253,35 @@ class BagelSellSafeItems(BagelOperation):
     @operation_node(name='打开批量出售', is_start_node=True, node_max_retry_times=8, timeout_seconds=12)
     def open_sell(self) -> OperationRoundResult:
         """核对两栏与仓库基线后进入批量出售态，已存在选中项时直接停止。"""
-        if self._warehouse_idle():
-            if sale_occupied_indices(self.ctx, self.last_screenshot) != self.occupied_before:
-                return self.round_fail('出售前本局物品状态不符，停止并保留现场')
+        frame = SaleReadFrame(self._pause_gen, self.last_screenshot, self.last_screenshot_time, self._max_seen_frame)
+        self._advance_seen_frame(frame.stamp)
+        idle = self._warehouse_idle()
+        if idle and sale_occupied_indices(self.ctx, frame.image) != self.occupied_before:
+            return self.round_fail('出售前本局物品状态不符，停止并保留现场')
+        bar = None if idle else self._sell_bar()
+        if bar == '待售界面':
+            return self.round_fail('打开出售时已有选中物品，停止并保留现场')
+        reason = '出售前无法读取仓库占用'
+        gated = self._check_pre_sale_recheck_gate(frame, reason)
+        if gated is not None:
+            return gated
+        if idle:
             count = self._warehouse_count()
+            gated = self._check_pre_sale_recheck_gate(frame, reason)
+            if gated is not None:
+                return gated
             if count is None:
-                return self._recheck_warehouse('出售前无法读取仓库占用')
-            self._warehouse_recheck_pending = False
+                return self._recheck_pre_sale_warehouse(reason)
+            if self._warehouse_recheck_pending:
+                return self._open_rechecked_sell(frame, count, reason)
             self._warehouse_before = count
             return self.round_by_find_and_click_area(
                 self.last_screenshot, '贝果-仓库', '批量出售',
                 until_find_all=[('贝果-仓库', '取消出售'), ('贝果-仓库', '批量选择')],
                 success_wait=0.8, retry_wait=0.6,
             )
-        bar = self._sell_bar()
-        if bar == '待售界面':
-            return self.round_fail('打开出售时已有选中物品，停止并保留现场')
         if bar == '未选物品的出售界面':
-            if self._warehouse_before is None:
+            if self._warehouse_before is None or self._warehouse_recheck_pending:
                 return self.round_fail('进入出售前未记录仓库占用，停止并保留现场')
             return self.round_success('已到批量出售')
         return self.round_retry('等待进入批量出售界面', wait=0.6)

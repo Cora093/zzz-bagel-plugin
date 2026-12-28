@@ -85,6 +85,28 @@ class BagelOpenCompendium(BagelOperation):
     （issue #30）。本操作只用无颜色过滤的 OCR 和页面内容判断位置，不调用画面路由。
     """
 
+    _RETRYABLE_UI_STATUSES: frozenset[str] = frozenset({
+        BagelOperation.STATUS_TIMEOUT,
+        '未找到作战页签，停止并保留现场',
+        '点击作战页签后未见作战页分类，停止并保留现场',
+        '点击作战页签失败，停止并保留现场',
+        '点击快捷手册按钮后手册未打开，停止并保留现场',
+        '点击快捷手册按钮失败，停止并保留现场',
+        '未识别到快捷手册或大世界手册按钮，停止并保留现场',
+        '未找到 快捷手册，停止并保留现场',
+        '点击失败 快捷手册，停止并保留现场',
+        '快捷手册未找到迷宫诡域，停止并保留现场',
+        '无法确认迷宫诡域卡片的前往按钮，停止并保留现场',
+        '点击迷宫诡域前往失败',
+        '未找到 周期征讨',
+        '点击失败 周期征讨',
+    })
+
+    @classmethod
+    def is_retryable_ui_failure(cls, status: str | None) -> bool:
+        """仅白名单内的 UI 或页面超时失败允许局外复位，异常与区域缺失默认不复位。"""
+        return bool(status and status in cls._RETRYABLE_UI_STATUSES)
+
     def __init__(self, ctx: ZContext) -> None:
         """复用快捷手册列表区域，不执行副本传送确认。"""
         super().__init__(ctx, op_name='贝果-快捷手册入口', timeout_seconds=90)
@@ -99,11 +121,18 @@ class BagelOpenCompendium(BagelOperation):
         self.open_clicks = 0
         self.tab_clicks = 0
 
+    def _check_navigation_areas(self) -> OperationRoundResult | None:
+        for screen, name in (
+            ('快捷手册', 'TAB列表'), ('快捷手册', '分类列表'),
+            ('大世界-普通', '快捷手册'),
+        ):
+            if self.ctx.screen_loader.get_area(screen, name) is None:
+                return self.round_fail(f'区域未配置 {name}')
+        return None
+
     def _ocr_area(self, area_name: str) -> list[OcrMatchResult]:
-        """对快捷手册指定区域做无颜色过滤 OCR；区域缺失时返回空列表。"""
+        """对已检查配置的快捷手册区域做无颜色过滤 OCR。"""
         area = self.ctx.screen_loader.get_area('快捷手册', area_name)
-        if area is None:
-            return []
         return self.ctx.ocr_service.get_ocr_result_list(image=self.last_screenshot, rect=area.rect)
 
     def _at_combat_tab(self) -> bool:
@@ -116,6 +145,9 @@ class BagelOpenCompendium(BagelOperation):
 
         过渡状态一律等待，由时间上限结束，不消耗框架的重试次数。
         """
+        missing = self._check_navigation_areas()
+        if missing is not None:
+            return missing
         # 顶部页签每轮只读一次：既判断是否在手册，也用来定位「作战」页签。
         tabs = self._ocr_area('TAB列表')
         in_compendium = count_compendium_tabs(tabs) >= 2
@@ -140,6 +172,8 @@ class BagelOpenCompendium(BagelOperation):
                 result = self.round_by_find_and_click_area(
                     self.last_screenshot, '大世界-普通', '快捷手册', pre_delay=0,
                 )
+                if result.is_fail:
+                    return result
                 if result.is_success:
                     self.open_clicks += 1
                     # 手册展开有动画，间隔过短会在动画中再次点到大世界按钮。
@@ -155,6 +189,9 @@ class BagelOpenCompendium(BagelOperation):
     @operation_node(name='选择周期征讨', screenshot_before_round=False)
     def choose_category(self) -> OperationRoundResult:
         """复用快捷手册分类选择，下一节点重新读取卡片内容。"""
+        missing = self._check_navigation_areas()
+        if missing is not None:
+            return missing
         operation = CompendiumChooseCategory(self.ctx, '周期征讨')
         operation.timeout_seconds = min(15, max(0, self.timeout_seconds - self.operation_usage_time))
         return self.round_by_op_result(execute_foreign_operation(operation))
@@ -163,6 +200,9 @@ class BagelOpenCompendium(BagelOperation):
     @operation_node(name='打开迷宫诡域', timeout_seconds=30)
     def open_bagel(self) -> OperationRoundResult:
         """标题与前往按钮必须属于同一卡片；点击后只等完整贝果入口。"""
+        missing = self._check_navigation_areas()
+        if missing is not None:
+            return missing
         if self._at_bagel_hub():
             return self.round_success('已到贝果入口')
         if self.node_clicked:

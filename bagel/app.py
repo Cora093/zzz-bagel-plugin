@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -20,6 +21,7 @@ from .defs import (
     MAPS,
     SELL_MODE_WAREHOUSE,
 )
+from .operation.back_to_home import BagelBackToHome
 from .operation.buy_keycard import BagelBuyKeycard, plan_keycard_orders
 from .operation.check_keycard import BagelCheckKeycard, KeycardStock
 from .operation.craft_disk import BagelCraftDisk
@@ -28,11 +30,14 @@ from .operation.exit import BagelExit
 from .operation.go_back import BagelReturn
 from .operation.operation import (
     BagelOperation,
+    BagelOutOfRaidRetryableFailure,
     BagelRecoverableFailure,
     bagel_run_events,
     execute_bagel_round,
     foreground_input_mode,
     is_bagel_result,
+    is_context_paused,
+    is_context_stopped,
     release_flow_inputs,
 )
 from .operation.organize_backpack import BagelOrganizeBackpack
@@ -86,6 +91,23 @@ def _yes_no(value: bool) -> str:
     return '是' if value else '否'
 
 
+_OUT_OF_RAID_RESET_COOLDOWN_SECONDS: float = 1.5
+"""白名单回到贝果主页面后的短冷却时长，分片等待以即时响应暂停与停止。"""
+_RESET_STATUS_AT_HOME: str = BagelBackToHome.STATUS_AT_HOME
+
+
+@dataclass(frozen=True)
+class _OutOfRaidResetPlan:
+    """单次局外白名单复位计划；执行完成或失败后立即清空。"""
+
+    stage: str
+    reason: str
+    target: str
+    allow_normal_world: bool
+    allow_shop_dialog: bool
+    previous_round_reason: str | None = None
+
+
 class BagelApp(ZApplication):
     """支持出生点收集并按成功局数循环。"""
 
@@ -98,6 +120,9 @@ class BagelApp(ZApplication):
     STATUS_CONTINUE: str = '继续入场'
     STATUS_TIME_LIMIT: str = '已到结束时间'
     """到点的停止状态。必须用具体状态边接住：``返回入口`` 的出边是兜底边，会被路由去下一局。"""
+    STATUS_OUT_OF_RAID_RESET: str = '局外失败，准备复位重开'
+    STATUS_OUT_OF_RAID_RETRY_ENTER: str = '局外复位完成，重新入场'
+    STATUS_OUT_OF_RAID_RETRY_BUY: str = '局外复位完成，重新买卡'
 
     def __init__(
         self, ctx: ZContext, config: BagelConfig, record: BagelRunRecord,
@@ -124,6 +149,7 @@ class BagelApp(ZApplication):
         self.failure_retry_pending: bool = False
         self.failure_reason: str | None = None
         self.failure_history: list[dict[str, object]] = []
+        self._out_of_raid_reset: _OutOfRaidResetPlan | None = None
         self._spawn_hud_misses: int = 0
         self.initial_clear_pending: bool = True
         self.last_return_status: str | None = None
@@ -431,6 +457,7 @@ class BagelApp(ZApplication):
         self.failure_retry_pending = False
         self.failure_reason = None
         self.failure_history = []
+        self._out_of_raid_reset = None
         self._spawn_hud_misses = 0
         self.initial_clear_pending = True
         self.last_return_status = None
@@ -879,6 +906,7 @@ class BagelApp(ZApplication):
     @node_from(from_name='没有门禁卡退出', status='继续入场')
     @node_from(from_name='门禁卡用完结束', status='继续入场')
     @node_from(from_name='自动购买房卡', status='待核对房卡到账', ignore_status=False)
+    @node_from(from_name='局外失败复位重开', status=STATUS_OUT_OF_RAID_RETRY_ENTER, ignore_status=False)
     @operation_node(name='零携带入场', screenshot_before_round=False)
     def enter(self) -> OperationRoundResult:
         """非支持出生点可继续重开，不受尝试次数限制。"""
@@ -970,6 +998,22 @@ class BagelApp(ZApplication):
                 self._entry_map = map_name
         if keycard and not result.success and result.status in BagelCheckKeycard.STOP_STATUSES:
             return self.round_success(self.STATUS_CARDS_OUT)
+        if not result.success:
+            retry_failure = self._extract_out_of_raid_failure(operation, result)
+            if retry_failure is not None:
+                if getattr(operation, 'last_screenshot', None) is not None:
+                    self.last_screenshot = operation.last_screenshot
+                    self.last_screenshot_time = operation.last_screenshot_time
+                previous_round_reason = (
+                    self.failure_reason
+                    if (retrying_failure or (stop_after_stock and self.failure_retry_pending))
+                    else None
+                )
+                return self._handle_out_of_raid_failure(
+                    retry_failure,
+                    target='enter',
+                    previous_round_reason=previous_round_reason,
+                )
         if (retrying_failure or (stop_after_stock and self.failure_retry_pending)) and not result.success:
             return self._finish_failed_round(result, '额外入场')
         return self.round_by_op_result(result, wait=1)
@@ -1042,6 +1086,7 @@ class BagelApp(ZApplication):
     @node_from(from_name='没有门禁卡退出', status=STATUS_BUY_CARDS, ignore_status=False)
     @node_from(from_name='判断成功局数', status=STATUS_BUY_CARDS, ignore_status=False)
     @node_from(from_name='判断连续失败次数', status=STATUS_BUY_CARDS, ignore_status=False)
+    @node_from(from_name='局外失败复位重开', status=STATUS_OUT_OF_RAID_RETRY_BUY, ignore_status=False)
     @operation_node(name='自动购买房卡', screenshot_before_round=False)
     def auto_buy_cards(self) -> OperationRoundResult:
         """一次进商店，给无房可去的出生点能去的房间补卡；总张数受仓库空位和「本次最多买」限制，不够时轮流分。"""
@@ -1059,6 +1104,20 @@ class BagelApp(ZApplication):
         for room_id, count in orders[:len(op.submitted)]:
             self._buy_pending[room_id] = (self._held_before_buy(room_id), count)
             self._card_stocks[room_id] = None
+        if not result.success and not self._buy_pending and not op.submitted:
+            retry_failure = self._extract_out_of_raid_failure(op, result)
+            if retry_failure is not None:
+                if getattr(op, 'last_screenshot', None) is not None:
+                    self.last_screenshot = op.last_screenshot
+                    self.last_screenshot_time = op.last_screenshot_time
+                else:
+                    self.screenshot()
+                previous_round_reason = self.failure_reason if self.failure_retry_pending else None
+                return self._handle_out_of_raid_failure(
+                    retry_failure,
+                    target='buy',
+                    previous_round_reason=previous_round_reason,
+                )
         self._stock_known = False
         self.screenshot()
         if not result.success:
@@ -1068,6 +1127,124 @@ class BagelApp(ZApplication):
         if op.submitted != requested:
             return self.round_fail('门禁卡兑换结果不明，请核对门禁卡和齿轮硬币')
         return self.round_success('待核对房卡到账')
+
+    @staticmethod
+    def _extract_out_of_raid_failure(
+        operation: object, result: OperationResult,
+    ) -> BagelOutOfRaidRetryableFailure | None:
+        """仅接收操作显式返回的白名单局外可复位标记，防止单测 Mock 属性误触发。"""
+        checker = getattr(operation, 'out_of_raid_retry_failure', None)
+        failure = checker(result) if callable(checker) else None
+        return failure if isinstance(failure, BagelOutOfRaidRetryableFailure) else None
+
+    def _handle_out_of_raid_failure(
+        self,
+        failure: BagelOutOfRaidRetryableFailure,
+        *,
+        target: str,
+        previous_round_reason: str | None = None,
+    ) -> OperationRoundResult:
+        """记录局外失败并递增连续失败次数；达上限或到点立刻停机，未达上限进入白名单复位。"""
+        release_flow_inputs(self.ctx)
+        self.consecutive_failures += 1
+        path = (
+            screenshot.save_screenshot(self.ctx, self.last_screenshot, 'BagelApp')
+            if self.last_screenshot is not None
+            else None
+        )
+        full_reason = f'局外{failure.stage}失败：{failure.reason}'
+        self.failure_history.append({
+            'stage': failure.stage,
+            'reason': full_reason,
+            'screenshot': str(path) if path is not None else '',
+            'consecutive_failures': self.consecutive_failures,
+            'route': None,
+        })
+        log.error('贝果%s。%s。', full_reason, self._failure_progress())
+        usage.log_screenshot(path)
+        if is_context_stopped(self.ctx):
+            return self.round_fail('人工结束')
+        limit = self.config.max_consecutive_failures
+        if self.consecutive_failures >= limit:
+            if previous_round_reason:
+                return self.round_fail(
+                    f'连续失败 {self.consecutive_failures} 次，达到上限 {limit}，停止自动重开；'
+                    f'上一局失败：{previous_round_reason}；{full_reason}',
+                )
+            return self.round_fail(
+                f'连续失败 {self.consecutive_failures} 次，达到上限 {limit}，停止自动重开；{full_reason}',
+            )
+        if (time_reason := self._time_limit_reason()) is not None:
+            log.info('贝果结束条件满足：%s，不再执行局外复位。', time_reason)
+            return self.round_success(self.STATUS_TIME_LIMIT, data=time_reason)
+        if previous_round_reason:
+            self.failure_retry_pending = True
+        self._out_of_raid_reset = _OutOfRaidResetPlan(
+            stage=failure.stage,
+            reason=failure.reason,
+            target=target,
+            allow_normal_world=failure.allow_normal_world,
+            allow_shop_dialog=failure.allow_shop_dialog,
+            previous_round_reason=previous_round_reason,
+        )
+        return self.round_success(self.STATUS_OUT_OF_RAID_RESET)
+
+    def _cooldown_after_reset(self) -> bool:
+        """白名单复位后的短冷却；按 0.25 秒分片检查停止与暂停，人工停止返回假。"""
+        elapsed = 0.0
+        while elapsed < _OUT_OF_RAID_RESET_COOLDOWN_SECONDS:
+            if is_context_stopped(self.ctx):
+                return False
+            if is_context_paused(self.ctx):
+                time.sleep(0.25)
+                continue
+            step = min(0.25, _OUT_OF_RAID_RESET_COOLDOWN_SECONDS - elapsed)
+            time.sleep(step)
+            elapsed += step
+        return not is_context_stopped(self.ctx)
+
+    @node_from(from_name='零携带入场', status=STATUS_OUT_OF_RAID_RESET, ignore_status=False)
+    @node_from(from_name='自动购买房卡', status=STATUS_OUT_OF_RAID_RESET, ignore_status=False)
+    @operation_node(name='局外失败复位重开', screenshot_before_round=False)
+    def reset_after_out_of_raid_failure(self) -> OperationRoundResult:
+        """执行插件自有白名单回到贝果主页复位；失败立刻停机保现场，成功短冷却后重进局外入口。"""
+        plan = self._out_of_raid_reset
+        self._out_of_raid_reset = None
+        if plan is None:
+            return self.round_fail('缺少局外复位计划，停止并保留现场')
+        if is_context_stopped(self.ctx):
+            return self.round_fail('人工结束')
+        if (time_reason := self._time_limit_reason()) is not None:
+            log.info('贝果结束条件满足：%s，不再执行局外复位。', time_reason)
+            return self.round_success(self.STATUS_TIME_LIMIT, data=time_reason)
+        reset_op = BagelBackToHome(
+            self.ctx,
+            allow_normal_world=plan.allow_normal_world,
+            allow_shop_dialog=plan.allow_shop_dialog,
+        )
+        reset_result = reset_op.execute()
+        if getattr(reset_op, 'last_screenshot', None) is not None:
+            self.last_screenshot = reset_op.last_screenshot
+            self.last_screenshot_time = reset_op.last_screenshot_time
+        if not reset_result.success:
+            if reset_result.status == '人工结束' or is_context_stopped(self.ctx):
+                return self.round_fail('人工结束')
+            detail = f'局外{plan.stage}失败：{plan.reason}；回到贝果主页面复位失败：{reset_result.status}'
+            if plan.previous_round_reason:
+                detail = f'本局失败：{plan.previous_round_reason}；{detail}'
+            return self.round_fail(detail, data=reset_result.data)
+        if not self._cooldown_after_reset():
+            return self.round_fail('人工结束')
+        if (time_reason := self._time_limit_reason()) is not None:
+            log.info('贝果结束条件满足：%s，复位后不再重开。', time_reason)
+            return self.round_success(self.STATUS_TIME_LIMIT, data=time_reason)
+        if plan.target == 'buy' and reset_result.status == _RESET_STATUS_AT_HOME and self._stock_known:
+            log.info('贝果局外复位完成（%s），重新执行自动购买门禁卡', reset_result.status)
+            return self.round_success(self.STATUS_OUT_OF_RAID_RETRY_BUY)
+        if plan.target == 'buy':
+            self._stock_known = False
+        log.info('贝果局外复位完成（%s），重新进入零携带入场', reset_result.status)
+        return self.round_success(self.STATUS_OUT_OF_RAID_RETRY_ENTER)
 
     @node_from(from_name='零携带入场')
     @operation_node(name='识别出生点', timeout_seconds=10)
@@ -1625,6 +1802,8 @@ class BagelApp(ZApplication):
         )
 
     @node_from(from_name='零携带入场', status=STATUS_TIME_LIMIT)
+    @node_from(from_name='自动购买房卡', status=STATUS_TIME_LIMIT, ignore_status=False)
+    @node_from(from_name='局外失败复位重开', status=STATUS_TIME_LIMIT, ignore_status=False)
     @node_from(from_name='判断成功局数', status=STATUS_TIME_LIMIT)
     @node_from(from_name='返回入口', status=STATUS_TIME_LIMIT)
     @node_from(from_name='判断连续失败次数', status=STATUS_TIME_LIMIT)

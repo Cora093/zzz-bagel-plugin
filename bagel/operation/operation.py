@@ -235,6 +235,56 @@ class BagelRecoverableFailure:
     reason: str
 
 
+@dataclass(frozen=True)
+class BagelOutOfRaidRetryableFailure:
+    """明确允许通过插件白名单回到贝果主页复位重开的局外失败。
+
+    仅限白名单局外 UI、切页或读数超时；人工停止、初始化失败、配置或区域缺失、
+    程序异常、非零携带拦截、入场加载超时及任何交易提交后失败均不得产生此标记。
+    """
+
+    stage: str
+    reason: str
+    allow_normal_world: bool = True
+    allow_shop_dialog: bool = False
+
+
+_NON_RETRYABLE_STATUS_EXACT: frozenset[str] = frozenset({
+    '人工结束',
+    '初始化失败',
+    '异常',
+    '当前节点为空',
+    '节点处理函数和指令都没有设置',
+})
+_NON_RETRYABLE_STATUS_PREFIXES: tuple[str, ...] = (
+    '区域未配置',
+    '缺少',
+    '贝果配置无效',
+    '卡包没有',
+)
+
+
+def is_non_retryable_status(status: str | None) -> bool:
+    """人工停止、初始化失败、程序异常及配置/区域缺失一律禁止自动复位。"""
+    if not status:
+        return False
+    return status in _NON_RETRYABLE_STATUS_EXACT or status.startswith(_NON_RETRYABLE_STATUS_PREFIXES)
+
+
+def is_context_stopped(ctx: ZContext) -> bool:
+    """兼容真实上下文与单测 Mock：仅当明确置为停止时返回真。"""
+    run_context = getattr(ctx, 'run_context', None)
+    return getattr(run_context, 'is_context_stop', False) is True
+
+
+def is_context_paused(ctx: ZContext) -> bool:
+    """兼容真实上下文与单测 Mock：仅当明确处于暂停或非运行态时返回真。"""
+    run_context = getattr(ctx, 'run_context', None)
+    if getattr(run_context, 'is_context_pause', False) is True:
+        return True
+    return getattr(run_context, 'is_context_running', True) is False
+
+
 class BagelOperation(ZOperation):
     """贝果操作失败时保存最后画面，便于核对停在哪一步。"""
 
@@ -270,6 +320,25 @@ class BagelOperation(ZOperation):
     def round_recoverable_fail(self, reason: str) -> OperationRoundResult:
         """保留原始状态，并供正式应用区分业务失败与程序错误。"""
         return self.round_fail(reason, data=BagelRecoverableFailure(reason))
+
+    def round_out_of_raid_fail(
+        self,
+        stage: str,
+        reason: str,
+        *,
+        allow_normal_world: bool = True,
+        allow_shop_dialog: bool = False,
+    ) -> OperationRoundResult:
+        """标记白名单内可复位重开的局外失败，保留原始阶段与原因。"""
+        return self.round_fail(
+            reason,
+            data=BagelOutOfRaidRetryableFailure(
+                stage=stage,
+                reason=reason,
+                allow_normal_world=allow_normal_world,
+                allow_shop_dialog=allow_shop_dialog,
+            ),
+        )
 
     def _settle_notice(self) -> str | None:
         """当前截图出现结算提示时返回其画面名，没有则返回 None。"""
