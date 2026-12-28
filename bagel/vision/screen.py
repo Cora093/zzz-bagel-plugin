@@ -33,6 +33,20 @@ def read_area(ctx: ZContext, screen: MatLike, screen_name: str, area_name: str) 
     return ''.join(match.data for match in sorted(matches, key=lambda match: (match.y, match.x)))
 
 
+def disk_button_lit(ctx: ZContext, screen: MatLike, screen_name: str, area_name: str) -> bool:
+    """解算中心与存盘仓库共用黑底白字按钮，只取文字区域，避开边框。"""
+    area = ctx.screen_loader.get_area(screen_name, area_name)
+    if area is None:
+        raise ValueError(f'缺少贝果画面区域：{screen_name}/{area_name}')
+    crop = cv2_utils.crop_image_only(screen, area.pc_rect)
+    if not crop.size:
+        return False
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    # 1080p 录屏：灰度 ≥180 的像素占比，快速选择亮起 27.5%、确认出售亮起 25.5%，
+    # 两者及一键领取暗灰均为 0%。取 15% 避开鼠标尖端，领取亮态沿用快速选择标准。
+    return bool(np.mean(gray >= 180) >= 0.15)
+
+
 def mask_coin_left(crop: MatLike) -> MatLike | None:
     """定位唯一金币并遮挡其左侧区域，保持金额完整和 OCR 输入尺寸。"""
     if crop is None or crop.ndim != 3 or crop.shape[2] != 3 or crop.size == 0:

@@ -147,10 +147,10 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
                 '开房卡或拉力开房卡模式不卖门禁卡；两种模式下自定义范围为空时均无法启动。',
             ),
             (
-                '自动合成高速迷宫存盘',
+                '自动管理迷宫存盘',
                 f'默认关闭，与自动出售独立。开启后，每次运行累计入仓满 {CRAFT_DISK_TRIGGER_COUNT} 张数据存盘时，'
-                '在返回入口后前往解算中心一键合成，会合并仓库存盘并消耗齿轮硬币；'
-                '同局同时需要自动买房卡时，先买房卡再合成。',
+                '返回入口后前往解算中心一键领取、一键合成高速迷宫存盘，再出售用完的红数据存盘。'
+                '合成会合并仓库存盘并消耗齿轮硬币。同局需要自动买房卡时，先买房卡再管理存盘。',
             ),
         ),
     ),
@@ -195,8 +195,8 @@ WARN_FROM_S: tuple[str, ...] = ('蓝图', SELL_DISK, '门禁卡')
 
 CRAFT_DISK_SELL_INLINE_NOTICE: str = '出售范围已勾选 S 级数据存盘，卖掉的存盘不会计入合成计数。'
 CRAFT_DISK_KEYCARD_INLINE_NOTICE: str = '已同时开启自动买房卡：同局优先买房卡再合成，请预留足够齿轮硬币。'
-CRAFT_DISK_SELL_CHECK_NOTICE: str = '提醒：出售范围已勾选 S 级数据存盘，卖掉的存盘不会计入自动合成计数。'
-CRAFT_DISK_KEYCARD_CHECK_NOTICE: str = '提醒：已同时开启自动买房卡与自动合成存盘，同局优先买房卡再合成，请预留足够齿轮硬币。'
+CRAFT_DISK_SELL_CHECK_NOTICE: str = '提醒：出售范围已勾选 S 级数据存盘，卖掉的存盘不计入入仓数量。'
+CRAFT_DISK_KEYCARD_CHECK_NOTICE: str = '提醒：已同时开启自动买房卡与自动管理迷宫存盘，同局优先买房卡再合成，请预留足够齿轮硬币。'
 
 
 def craft_disk_sell_conflict(config: BagelConfig) -> bool:
@@ -368,7 +368,7 @@ def log_start(
     else:
         log.info('自动出售：关闭，只入仓。')
     if getattr(config, 'auto_craft_disk', False) is True:
-        log.info('自动合成高速迷宫存盘：开启，每入仓满 %s 张数据存盘一键合成。', CRAFT_DISK_TRIGGER_COUNT)
+        log.info('自动管理迷宫存盘：每入仓满 %s 张数据存盘，一键领取、合成并出售用完的红数据存盘。', CRAFT_DISK_TRIGGER_COUNT)
         for warning in craft_disk_warnings(config):
             log.warning(warning)
     log.info('首次入场会清空携带物：背包和安全箱里的物品转存到仓库，再卸下装备。')

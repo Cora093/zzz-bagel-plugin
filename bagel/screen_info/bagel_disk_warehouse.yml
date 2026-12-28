@@ -12,6 +12,28 @@ area_list:
   id_mark: true
   text: 迷宫存盘仓库
   lcs_percent: 0.7
+- area_name: 出售
+  pc_rect: [130, 990, 300, 1065]
+  text: 出售
+  lcs_percent: 1.0
+- area_name: 取消出售
+  pc_rect: [130, 990, 300, 1065]
+  text: 取消出售
+  lcs_percent: 0.75
+- area_name: 出售预览
+  pc_rect: [1310, 165, 1560, 255]
+  text: 出售预览
+  lcs_percent: 0.75
+- area_name: 快速选择
+  pc_rect: [1380, 1008, 1520, 1050]
+  text: 快速选择
+  lcs_percent: 0.75
+- area_name: 收益
+  pc_rect: [1510, 820, 1800, 890]
+- area_name: 确认出售
+  pc_rect: [1650, 1008, 1790, 1050]
+  text: 确认出售
+  lcs_percent: 1.0
 - area_name: 合成按钮
   pc_rect:
   - 320

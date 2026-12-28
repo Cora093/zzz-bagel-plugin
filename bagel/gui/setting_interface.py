@@ -318,7 +318,7 @@ _KEY_NAMES: dict[str, str] = {
     'sell_mode': '出售方式',
     'sell_interval': '出售间隔',
     'clean_mode': '出售范围',
-    'auto_craft_disk': '自动合成高速迷宫存盘',
+    'auto_craft_disk': '自动管理迷宫存盘',
     'max_consecutive_failures': '连续失败上限',
 }
 """恢复默认确认框里各配置键的显示名。"""
@@ -1690,12 +1690,13 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         layout = QVBoxLayout(card)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        self.auto_craft_disk: SettingSwitch = SettingSwitch('自动合成高速迷宫存盘', card)
+        title = _KEY_NAMES['auto_craft_disk']
+        self.auto_craft_disk: SettingSwitch = SettingSwitch(title, card)
         self.auto_craft_disk.state_changed.connect(self._refresh_craft_disk_state)
         header = _row_card(
             FluentIcon.TILES,
-            '自动合成高速迷宫存盘',
-            f'每带出 {CRAFT_DISK_TRIGGER_COUNT} 张数据存盘一键合成，会合并仓库存盘并消耗齿轮硬币',
+            title,
+            f'每入仓 {CRAFT_DISK_TRIGGER_COUNT} 张数据存盘，一键领取、一键合成高速盘（消耗齿轮硬币），自动出售用完的红数据存盘',
             card,
             [self.auto_craft_disk],
         )
@@ -1989,7 +1990,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             return
         config = self.config
         enabled = config.auto_clean_warehouse is True
-        craft_tag = f' · 满 {CRAFT_DISK_TRIGGER_COUNT} 盘自动合成' if config.auto_craft_disk is True else ''
+        craft_tag = f' · 满 {CRAFT_DISK_TRIGGER_COUNT} 盘自动管理' if config.auto_craft_disk is True else ''
         if enabled:
             scope = '自定义范围' if config.clean_mode == CLEAN_MODE_CUSTOM else '默认范围'
             if config.is_warehouse_sell:

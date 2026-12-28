@@ -6,10 +6,13 @@ import ast
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 from one_dragon.base.geometry.point import Point
+from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.base.operation.operation_round_result import (
     OperationRoundResult,
@@ -73,6 +76,123 @@ def test_craft_disk_parsers() -> None:
     assert parse_preview_craft_count('共计合成高级存盘数量: 3') == 3
     assert parse_preview_craft_count('共计合成高级存盘数量：12') == 12
     assert parse_preview_craft_count('无数字') is None
+
+
+@pytest.mark.parametrize(('text', 'amount'), [
+    ('0', 0), ('180000', 180000), (' 180,000 ', 180000), ('180 000', 180000), ('180，000', 180000),
+    ('', None), ('18O000', None), ('18,00', None), ('-1', None), ('0/6', None),
+])
+def test_disk_sale_income(text, amount):
+    from bagel.operation.craft_disk import parse_sale_income
+
+    assert parse_sale_income(text) == amount
+
+
+@pytest.mark.parametrize(('claim', 'craft', 'sale', 'income'), [
+    ('弹窗', True, '成功', '180000'),
+    ('无弹窗', False, '成功', '180,000'),
+    ('暗灰', False, '暗灰', '0'),
+    ('暗灰', False, '零收益', '0'),
+    ('暗灰', False, '未知收益', ''),
+    ('暗灰', False, '确认暗灰', '180000'),
+])
+def test_disk_management_flow(monkeypatch, screen_areas, claim, craft, sale, income):
+    """按点击切换画面，使用正式节点、重试和退出边，按 #269 录屏实测比例合成按钮。"""
+    from bagel.operation import craft_disk
+
+    op = craft_disk.BagelCraftDisk(Mock())
+    op.ctx.run_context.is_context_stop = False
+    op.ctx.run_context.is_context_pause = False
+    op.need_check_game_win = False
+    op.after_operation_done = Mock()
+    op.last_screenshot = np.zeros((1080, 1920, 3), np.uint8)
+    op.ctx.screen_loader.get_area.side_effect = lambda s, n: SimpleNamespace(pc_rect=Rect(*screen_areas[s, n]['pc_rect']))
+    clicks = []
+    page = '主页'
+    transitions = {
+        '主页': {'解算中心': '中心'},
+        '中心': {'一键领取': '领取弹窗' if claim == '弹窗' else '中心', '存盘合成出售': '仓库', '返回': '主页'},
+        '领取弹窗': {'获得确认': '中心'},
+        '仓库': {'合成': '合成模式', '出售': '切换中', '返回': '中心'},
+        '切换中': {'出售': '待售'},
+        '合成模式': {'一键合成': '预览', '取消合成': '仓库'},
+        '预览': {'一键合成确认': '合成弹窗'},
+        '合成弹窗': {'获得确认': '合成模式'},
+        '待售': {'快速选择': '已选择', '取消出售': '仓库'},
+        '已选择': {'确认出售': '出售弹窗', '取消出售': '仓库'},
+        '出售弹窗': {'获得确认': '售后'},
+        '售后': {'取消出售': '仓库'},
+    }
+
+    def paint(x, proportion):
+        # 暗灰字灰度约 102，亮字约 253。领取亮态按快速选择构造。
+        roi = op.last_screenshot[1008:1050, x:x + 140]
+        roi[:] = 102
+        roi[:, :round(140 * proportion)] = 253
+
+    def screenshot():
+        if op.screenshot.call_count > 60:
+            pytest.fail(f'流程未退出：{page}，{clicks}')
+        paint(1380, 0.275 if page in ('待售', '已选择') and sale != '暗灰' else 0)
+        if page == '中心':
+            paint(1650, 0.275 if claim != '暗灰' else 0)
+        else:
+            paint(1650, 0.255 if page == '已选择' and sale != '确认暗灰' else 0)
+
+    def find(_frame, _screen, name):
+        nonlocal page
+        if page == '切换中' and name == '出售预览':
+            # 点击出售后仍收到一帧旧仓库画面，等待刷新，不能再点一次出售。
+            page = '待售'
+            return op.round_retry()
+        visible = {
+            '可合成': page == '中心' and craft,
+            '获得标题': page.endswith('弹窗'),
+            '一键合成预览标题': page == '预览',
+            '合成预览': page == '合成模式',
+            '出售预览': page in ('待售', '已选择', '售后'),
+        }
+        return op.round_success() if visible.get(name) or name in transitions[page] else op.round_retry()
+
+    def click(_frame, _screen, name):
+        nonlocal page
+        if name not in transitions[page]:
+            return op.round_retry()
+        clicks.append(name)
+        page = transitions[page][name]
+        op.node_clicked = True
+        return op.round_success()
+
+    op.screenshot = Mock(side_effect=screenshot)
+    op._at_main_page = lambda: page == '主页'
+    op._in_decode_center = lambda: page == '中心'
+    op._in_disk_warehouse = lambda: page in ('仓库', '合成模式', '切换中', '待售', '已选择', '售后')
+    op.round_by_find_area = find
+    op.round_by_find_and_click_area = click
+    fields = {'常规存盘数量': '1', '合成按钮': '合成(3)', '一键合成数量': '共计合成高级存盘数量: 3'}
+    monkeypatch.setattr(craft_disk.screen, 'read_area', lambda *args: fields[args[-1]])
+    monkeypatch.setattr(craft_disk.screen, 'read_coin_value', lambda *_: income)
+    warning = Mock()
+    monkeypatch.setattr(craft_disk.log, 'warning', warning)
+    result = op.execute()
+    assert result.success and page == '主页', (result.status, result.data, page, clicks)
+    expected = ['解算中心']
+    if claim != '暗灰':
+        expected.append('一键领取')
+    if claim == '弹窗':
+        expected.append('获得确认')
+    expected.append('存盘合成出售')
+    if craft:
+        expected.extend(['合成', '一键合成', '一键合成确认', '获得确认', '取消合成'])
+        assert result.status == '已合成高速迷宫存盘 3 个'
+    expected.append('出售')
+    if sale != '暗灰':
+        expected.append('快速选择')
+    if sale == '成功':
+        expected.extend(['确认出售', '获得确认'])
+    elif sale != '暗灰':
+        assert any('退出本次出售' in call.args[0] for call in warning.call_args_list)
+    assert clicks == [*expected, '取消出售', '返回', '返回']
 
 
 def test_craft_disk_skip_and_cancel_paths(monkeypatch: pytest.MonkeyPatch) -> None:

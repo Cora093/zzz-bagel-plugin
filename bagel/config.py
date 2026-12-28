@@ -527,12 +527,12 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def auto_craft_disk(self) -> bool:
-        """是否自动合成高速迷宫存盘：本次运行累计带出并入仓满 3 张数据存盘后一键合成；旧配置缺项默认关闭。"""
+        """自动管理迷宫存盘沿用原合成开关，旧配置缺项默认关闭。"""
         return self.get('auto_craft_disk', STRATEGY_DEFAULTS['auto_craft_disk'])
 
     @auto_craft_disk.setter
     def auto_craft_disk(self, value: bool) -> None:
-        """保存自动合成高速迷宫存盘开关。"""
+        """保存自动管理迷宫存盘开关。"""
         if type(value) is not bool:
             raise ValueError('auto_craft_disk 必须是布尔值')
         self.update('auto_craft_disk', value)

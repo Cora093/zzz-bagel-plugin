@@ -1600,7 +1600,7 @@ class BagelApp(ZApplication):
             if self.disks_since_craft >= CRAFT_DISK_TRIGGER_COUNT:
                 self._craft_pending = True
             log.info(
-                '贝果自动合成高速存盘：本局入仓 %s 张数据存盘，累计 %s/%s%s',
+                '贝果自动管理迷宫存盘：本局入仓 %s 张数据存盘，累计 %s/%s%s',
                 carried_disks,
                 self.disks_since_craft,
                 CRAFT_DISK_TRIGGER_COUNT,
@@ -1609,11 +1609,11 @@ class BagelApp(ZApplication):
         return result
 
     def _auto_craft_disk(self) -> bool:
-        """读取是否开启自动合成高速迷宫存盘；兼容单测未配置该字段的情况。"""
+        """读取是否开启自动管理迷宫存盘；兼容单测未配置该字段的情况。"""
         return getattr(self.config, 'auto_craft_disk', False) is True
 
     def _maybe_craft_disk(self) -> OperationResult | None:
-        """累计入仓数据存盘满 3 张后，从入口前往解算中心一键合成高速迷宫存盘并返回主页面。"""
+        """累计入仓满 3 张数据存盘后，前往解算中心领取、合成、出售并返回主页面。"""
         if self._buy_pending:
             return None
         if not self._craft_pending and self.disks_since_craft < CRAFT_DISK_TRIGGER_COUNT:
@@ -1623,10 +1623,10 @@ class BagelApp(ZApplication):
             self.disks_since_craft = 0
             return None
         if self.ctx.run_context.is_context_stop:
-            log.info('贝果自动合成高速存盘：任务已停止，跳过本次合成')
+            log.info('贝果自动管理迷宫存盘：任务已停止，跳过本次存盘管理')
             return None
         log.info(
-            '贝果自动合成高速存盘：已累计入仓 %s/%s 张数据存盘，前往解算中心一键合成',
+            '贝果自动管理迷宫存盘：已累计入仓 %s/%s 张数据存盘，前往解算中心领取、合成和出售',
             self.disks_since_craft, CRAFT_DISK_TRIGGER_COUNT,
         )
         # 无论成功、硬币不足跳过或意外失败，均立即清零，防止下一局重复切页死循环。
@@ -1639,13 +1639,13 @@ class BagelApp(ZApplication):
                 self.last_screenshot = op.last_screenshot
                 self.last_screenshot_time = op.last_screenshot_time
         except Exception as error:
-            log.error('贝果自动合成高速存盘出现意外异常，已跳过并继续任务：%s', error, exc_info=True)
+            log.error('贝果自动管理迷宫存盘出现意外异常，已跳过并继续任务：%s', error, exc_info=True)
             return None
         if not result.success:
-            log.error('贝果自动合成高速存盘失败：%s (%s)', result.status, result.data)
+            log.error('贝果自动管理迷宫存盘失败：%s (%s)', result.status, result.data)
         else:
             self.last_return_status = '已返回贝果入口'
-            log.info('贝果自动合成高速存盘完成：%s', result.status)
+            log.info('贝果自动管理迷宫存盘完成：%s', result.status)
         return result
 
     def _run_pending_craft(
@@ -1658,8 +1658,8 @@ class BagelApp(ZApplication):
         if craft_result.status == '人工结束':
             return self.round_fail('人工结束')
         if failed_round:
-            return self._finish_failed_round(craft_result, '自动合成高速迷宫存盘')
-        reason = f'自动合成高速迷宫存盘失败：{craft_result.status}'
+            return self._finish_failed_round(craft_result, '自动管理迷宫存盘')
+        reason = f'自动管理迷宫存盘失败：{craft_result.status}'
         if prefix:
             reason = f'{prefix}；{reason}'
         return self.round_fail(reason, data=craft_result.data)

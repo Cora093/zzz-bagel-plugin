@@ -51,30 +51,23 @@ def parse_preview_craft_count(text: str) -> int | None:
     return int(match.group(1))
 
 
+def parse_sale_income(text: str) -> int | None:
+    """只接受完整金额，允许空格和千分位分隔符。"""
+    compact = ''.join(text.split()).replace('，', ',')
+    if not re.fullmatch(r'[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+', compact):
+        return None
+    return int(compact.replace(',', ''))
+
+
 class BagelCraftDisk(BagelOperation):
-    """自动前往解算中心一键合成「高速迷宫存盘」并返回主页面。
-
-    所有按钮均通过 OCR 文字识别或通用返回图标模板匹配定位后再点击，不盲点固定坐标。
-
-    具体流程：
-    1. 确保停在贝果计划-主页面（若在其他子页面则退回，若在大世界则通过快捷手册进入）；
-    2. 识别并点击右侧「解算中心」；
-    3. 核对是否可合成，识别并点击左下角「存盘合成/出售」进入迷宫存盘仓库；
-    4. 识别并点击左下角「合成」进入合成模式；
-    5. 识别并点击右下角「一键合成」弹出预览弹窗；
-    6. 在放宽识别范围的底部确认区域识别并点击「确认」；
-    7. 在「获得」弹窗识别并点击「确认」关闭提示；
-    8. 识别并点击左上角返回按钮，从迷宫存盘仓库退回解算中心，再退回贝果主页面。
-
-    无可合成存盘或齿轮硬币不足时，取消弹窗并安全返回主页面，不中断后续跑图任务。
-    """
+    """解算中心领取、合成高速迷宫存盘、出售用完的红数据存盘，再返回主页面。"""
 
     STATUS_CRAFTED: str = '已合成高速迷宫存盘'
     STATUS_NOTHING_TO_CRAFT: str = '无可合成的高速迷宫存盘'
     STATUS_SKIPPED_COINS: str = '一键合成未完成，可能齿轮硬币不足'
 
     def __init__(self, ctx: ZContext) -> None:
-        super().__init__(ctx, op_name='贝果-自动合成高速迷宫存盘', timeout_seconds=90)
+        super().__init__(ctx, op_name='贝果-自动管理迷宫存盘', timeout_seconds=120)
         self.crafted_count: int | None = None
         """本次从一键合成预览读到的预计合成数量；未读到为 None。"""
         self._no_craft_checks: int = 0
@@ -120,10 +113,15 @@ class BagelCraftDisk(BagelOperation):
         ).is_success
 
     def _gain_open(self) -> bool:
-        """合成后的「获得」弹窗是否开着。"""
+        """领取、合成与出售共用的「获得」弹窗是否开着。"""
         return self.round_by_find_area(
             self.last_screenshot, '贝果-存盘仓库', '获得标题',
         ).is_success
+
+    def _close_gain(self) -> OperationRoundResult:
+        if self.round_by_find_and_click_area(self.last_screenshot, '贝果-存盘仓库', '获得确认').is_success:
+            return self.round_wait('已点击获得弹窗确认，等待关闭', wait=0.6)
+        return self.round_wait('等待识别获得弹窗确认按钮', wait=0.5)
 
     def _click_back(self) -> bool:
         """通过主程序「菜单/返回」模板识别并点击左上角返回图标。"""
@@ -181,9 +179,24 @@ class BagelCraftDisk(BagelOperation):
 
     @node_from(from_name='打开解算中心', status='已打开解算中心')
     @node_from(from_name='准备前往解算中心', status='已在解算中心')
+    @operation_node(name='一键领取', timeout_seconds=12)
+    def claim_rewards(self) -> OperationRoundResult:
+        if self._gain_open():
+            return self._close_gain()
+        if not self._in_decode_center():
+            return self.round_wait('等待返回解算中心', wait=0.4)
+        if self.node_clicked or not screen.disk_button_lit(self.ctx, self.last_screenshot, '贝果-解算中心', '一键领取'):
+            return self.round_success()
+        if self.round_by_find_and_click_area(self.last_screenshot, '贝果-解算中心', '一键领取').is_success:
+            return self.round_wait('已点击一键领取，等待领取结果', wait=1.0)
+        return self.round_retry('等待识别一键领取', wait=0.4)
+
+    @node_from(from_name='一键领取')
     @operation_node(name='打开迷宫存盘仓库', timeout_seconds=15)
     def open_disk_warehouse(self) -> OperationRoundResult:
         """在解算中心确认可合成后，OCR 识别并点击左下角「存盘合成/出售」。"""
+        if self._gain_open():
+            return self._close_gain()
         if self._in_disk_warehouse():
             return self.round_success('已打开存盘仓库')
         if not self._in_decode_center():
@@ -203,13 +216,16 @@ class BagelCraftDisk(BagelOperation):
                     if self._no_craft_checks < 2:
                         return self.round_wait('复核常规迷宫存盘数量', wait=0.4)
                     log.info(
-                        '贝果自动合成：当前常规迷宫存盘 %s 张，不足 %s 张，跳过合成并返回主页面',
+                        '贝果自动合成：当前常规迷宫存盘 %s 张，不足 %s 张，跳过合成',
                         regular_count, MIN_DISKS_TO_CRAFT,
                     )
                     self._outcome_status = self.STATUS_NOTHING_TO_CRAFT
                     return self.round_success('无需合成')
             self._no_craft_checks = 0
 
+        return self._click_warehouse()
+
+    def _click_warehouse(self) -> OperationRoundResult:
         clicked = self.round_by_find_and_click_area(
             self.last_screenshot, '贝果-解算中心', '存盘合成出售',
         ).is_success
@@ -227,6 +243,8 @@ class BagelCraftDisk(BagelOperation):
             return self.round_success('已在预览弹窗')
         if self._in_craft_mode():
             return self.round_success('已进入合成模式')
+        if self._in_sale_mode():
+            return self.round_success('无需合成')
         if not self._in_disk_warehouse():
             return self.round_wait('等待迷宫存盘仓库加载', wait=0.5)
 
@@ -237,7 +255,7 @@ class BagelCraftDisk(BagelOperation):
             return self.round_success('已进入合成模式')
         button_count = parse_craftable_button_count(button_text)
         if button_count == 0:
-            log.info('贝果自动合成：仓库合成按钮显示可合成 0 次，跳过合成并返回主页面')
+            log.info('贝果自动合成：仓库合成按钮显示可合成 0 次，跳过合成')
             self._outcome_status = self.STATUS_NOTHING_TO_CRAFT
             return self.round_success('无需合成')
 
@@ -260,12 +278,12 @@ class BagelCraftDisk(BagelOperation):
         if self.round_by_find_area(
             self.last_screenshot, '贝果-存盘仓库', '缺少迷宫存盘',
         ).is_success:
-            log.info('贝果自动合成：当前缺少迷宫存盘，跳过合成并返回主页面')
+            log.info('贝果自动合成：当前缺少迷宫存盘，跳过合成')
             self._outcome_status = self.STATUS_NOTHING_TO_CRAFT
             return self.round_success('无需合成')
 
         if self._one_key_attempts >= ONE_KEY_CRAFT_MAX_ATTEMPTS:
-            log.info('贝果自动合成：点击一键合成后未弹出预览，可能可合成存盘不足，跳过并返回主页面')
+            log.info('贝果自动合成：点击一键合成后未弹出预览，可能可合成存盘不足，跳过合成')
             self._outcome_status = self.STATUS_NOTHING_TO_CRAFT
             return self.round_success('无需合成')
 
@@ -325,12 +343,7 @@ class BagelCraftDisk(BagelOperation):
         if self._gain_open():
             self._gain_seen = True
             self._outcome_status = self.STATUS_CRAFTED
-            clicked = self.round_by_find_and_click_area(
-                self.last_screenshot, '贝果-存盘仓库', '获得确认',
-            ).is_success
-            if clicked:
-                return self.round_wait('已点击获得弹窗确认，等待关闭', wait=0.6)
-            return self.round_wait('等待识别获得弹窗确认按钮', wait=0.5)
+            return self._close_gain()
 
         if self._preview_open():
             self.round_by_find_and_click_area(
@@ -346,11 +359,100 @@ class BagelCraftDisk(BagelOperation):
             self._outcome_status = self.STATUS_CRAFTED
         return self.round_success('已关闭获得弹窗')
 
+    def _in_sale_mode(self) -> bool:
+        return self.round_by_find_area(self.last_screenshot, '贝果-存盘仓库', '出售预览').is_success
+
+    def _sale_button_lit(self, name: str) -> bool:
+        return screen.disk_button_lit(self.ctx, self.last_screenshot, '贝果-存盘仓库', name)
+
     @node_from(from_name='确认获得存盘', status='已关闭获得弹窗')
     @node_from(from_name='打开迷宫存盘仓库', status='无需合成')
     @node_from(from_name='进入存盘合成模式', status='无需合成')
     @node_from(from_name='点击一键合成', status='无需合成')
     @node_from(from_name='确认一键合成', status='取消合成')
+    @operation_node(name='进入存盘出售模式', timeout_seconds=20)
+    def enter_sale_mode(self) -> OperationRoundResult:
+        if self._gain_open():
+            return self._close_gain()
+        if self._preview_open():
+            self.round_by_find_and_click_area(self.last_screenshot, '贝果-存盘仓库', '一键合成取消')
+            return self.round_wait('取消残留预览弹窗', wait=0.6)
+        # 常规存盘不足时在解算中心就跳过了合成，仍须进仓库出售。
+        if self._in_decode_center():
+            return self._click_warehouse()
+        if not self._in_disk_warehouse():
+            return self.round_wait('等待迷宫存盘仓库加载', wait=0.5)
+        if self._in_craft_mode():
+            self.round_by_find_and_click_area(self.last_screenshot, '贝果-存盘仓库', '取消合成')
+            return self.round_wait('等待退出合成模式', wait=0.6)
+        if self._in_sale_mode():
+            return self.round_success()
+        # 「出售」也能匹配「取消出售」，先排除切换中的画面。
+        if self.round_by_find_area(self.last_screenshot, '贝果-存盘仓库', '取消出售').is_success:
+            return self.round_wait('等待出售预览', wait=0.4)
+        if self.round_by_find_and_click_area(self.last_screenshot, '贝果-存盘仓库', '出售').is_success:
+            return self.round_success('已点击出售', wait=0.6)
+        return self.round_wait('等待识别出售按钮', wait=0.5)
+
+    @node_from(from_name='进入存盘出售模式')
+    @operation_node(name='快速选择存盘', timeout_seconds=10)
+    def select_used_disks(self) -> OperationRoundResult:
+        if not self._in_sale_mode():
+            return self.round_retry('等待出售预览', wait=0.4)
+        if self._sale_button_lit('确认出售'):
+            log.warning('贝果存盘：已有选中的存盘，跳过出售')
+            return self.round_success('跳过出售')
+        if not self._sale_button_lit('快速选择'):
+            return self.round_success('跳过出售')
+        if self.round_by_find_and_click_area(self.last_screenshot, '贝果-存盘仓库', '快速选择').is_success:
+            return self.round_success('已快速选择', wait=0.6)
+        return self.round_retry('等待识别快速选择', wait=0.4)
+
+    @node_from(from_name='快速选择存盘', status='已快速选择')
+    @operation_node(name='确认出售存盘', timeout_seconds=10, node_max_retry_times=5)
+    def confirm_sale(self) -> OperationRoundResult:
+        """每轮重新核对同一帧的预览、收益和按钮，成功点击后只等结果。"""
+        if not self._in_sale_mode():
+            return self.round_retry('等待出售预览刷新', wait=0.4)
+        income = parse_sale_income(screen.read_coin_value(self.ctx, self.last_screenshot, '贝果-存盘仓库', '收益'))
+        if not income:
+            return self.round_retry('出售收益为零或无法识别', wait=0.4)
+        if not self._sale_button_lit('确认出售'):
+            return self.round_retry('确认出售尚未亮起', wait=0.4)
+        if self.round_by_find_and_click_area(self.last_screenshot, '贝果-存盘仓库', '确认出售').is_success:
+            return self.round_success('已点击确认出售', wait=0.6)
+        return self.round_retry('等待识别确认出售', wait=0.4)
+
+    @node_from(from_name='确认出售存盘')
+    @operation_node(name='领取出售收益', timeout_seconds=15)
+    def collect_sale_income(self) -> OperationRoundResult:
+        if self._gain_open():
+            return self._close_gain()
+        if self.node_clicked and self._in_sale_mode() and not any(
+            self._sale_button_lit(name) for name in ('快速选择', '确认出售')
+        ):
+            log.info('贝果存盘：已出售用完的红数据存盘')
+            return self.round_success()
+        return self.round_wait('等待领取出售收益并返回出售预览', wait=0.4)
+
+    @node_from(from_name='快速选择存盘', status='跳过出售')
+    @node_from(from_name='快速选择存盘', success=False)
+    @node_from(from_name='确认出售存盘', success=False)
+    @node_from(from_name='领取出售收益')
+    @node_from(from_name='领取出售收益', success=False)
+    @operation_node(name='退出存盘出售模式', timeout_seconds=15)
+    def leave_sale_mode(self) -> OperationRoundResult:
+        if not self.node_clicked and self.previous_node.is_fail:
+            log.warning('贝果存盘：%s未完成（%s），退出本次出售', self.previous_node.name, self.previous_node.status)
+        if self._gain_open():
+            return self._close_gain()
+        if self.round_by_find_and_click_area(self.last_screenshot, '贝果-存盘仓库', '取消出售').is_success:
+            return self.round_wait('已取消出售，等待返回存盘仓库', wait=0.6)
+        if self._in_disk_warehouse() and not self._in_sale_mode():
+            return self.round_success()
+        return self.round_wait('等待退出出售模式', wait=0.4)
+
+    @node_from(from_name='退出存盘出售模式')
     @operation_node(name='返回贝果主页面', timeout_seconds=25)
     def return_to_hub(self) -> OperationRoundResult:
         """通过识别返回图标连续退回：迷宫存盘仓库 -> 解算中心 -> 贝果主页面。"""
@@ -363,12 +465,7 @@ class BagelCraftDisk(BagelOperation):
             return self.round_success(status)
 
         if self._gain_open():
-            clicked = self.round_by_find_and_click_area(
-                self.last_screenshot, '贝果-存盘仓库', '获得确认',
-            ).is_success
-            if clicked:
-                return self.round_wait('关闭获得弹窗后继续返回', wait=0.6)
-            return self.round_wait('等待识别获得弹窗确认按钮', wait=0.5)
+            return self._close_gain()
 
         if self._preview_open():
             clicked = self.round_by_find_and_click_area(
