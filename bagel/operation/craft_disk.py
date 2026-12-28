@@ -12,6 +12,7 @@ from .open_compendium import BagelOpenCompendium
 from .operation import BagelOperation, is_context_paused, is_context_stopped
 
 if TYPE_CHECKING:
+    from cv2.typing import MatLike
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
 
@@ -68,6 +69,7 @@ class BagelCraftDisk(BagelOperation):
 
     def __init__(self, ctx: ZContext) -> None:
         super().__init__(ctx, op_name='贝果-自动管理迷宫存盘', timeout_seconds=120)
+        self._claim_clicked = False
         self.crafted_count: int | None = None
         """本次从一键合成预览读到的预计合成数量；未读到为 None。"""
         self._no_craft_checks: int = 0
@@ -80,14 +82,27 @@ class BagelCraftDisk(BagelOperation):
 
     def _reset_sale(self) -> None:
         self._pause_gen = 0
-        self._selected_gen: int | None = None
+        self._frame_gen = self._pause_snapshot()
         self._last_sale_stamp: float | None = None
+        self._clear_selection()
+
+    def _clear_selection(self) -> None:
+        self._selected_gen: tuple[int, float, float] | None = None
         self._quick_select_dark = False
         self._last_income: int | None = None
+
+    def _pause_snapshot(self) -> tuple[int, float, float]:
+        # 主仓在恢复回调前先更新操作的累计暂停时间，同时兼容上下文提供的累计值。
+        return self._pause_gen, self.pause_total_time, getattr(self.ctx.run_context, 'total_pause_time', 0)
+
+    def screenshot(self) -> MatLike:
+        self._frame_gen = self._pause_snapshot()
+        return super().screenshot()
 
     def handle_init(self) -> None:
         """每次运行重置计数与状态。"""
         super().handle_init()
+        self._claim_clicked = False
         self.crafted_count = None
         self._no_craft_checks = 0
         self._one_key_attempts = 0
@@ -100,8 +115,13 @@ class BagelCraftDisk(BagelOperation):
     def handle_pause(self) -> None:
         super().handle_pause()
         self._pause_gen += 1
-        self._quick_select_dark = False
-        self._last_income = None
+        self._clear_selection()
+
+    def handle_resume(self) -> None:
+        # 暂停事件可能排队到恢复后才送达，被主仓跳过。
+        self._pause_gen += 1
+        self._clear_selection()
+        super().handle_resume()
 
     @property
     def _craft_submitted(self) -> bool:
@@ -207,11 +227,12 @@ class BagelCraftDisk(BagelOperation):
             return self._close_gain()
         if not self._in_decode_center():
             return self.round_wait('等待返回解算中心', wait=0.4)
-        if self.node_clicked or not screen.disk_button_lit(self.ctx, self.last_screenshot, '贝果-解算中心', '一键领取'):
+        if self._claim_clicked or not screen.disk_button_lit(self.ctx, self.last_screenshot, '贝果-解算中心', '一键领取'):
             return self.round_success()
         try:
             for name in ('一键领取', '一键领取宽框'):
                 if self.round_by_find_and_click_area(self.last_screenshot, '贝果-解算中心', name).is_success:
+                    self._claim_clicked = True
                     return self.round_wait('已点击一键领取，等待领取结果', wait=1.0)
         except Exception:
             return self.round_fail('一键领取异常')
@@ -371,6 +392,16 @@ class BagelCraftDisk(BagelOperation):
             return self.round_wait('已点击一键合成确认，等待合成结果', wait=0.8)
         return self.round_wait('在预览弹窗底部寻找确认按钮', wait=0.5)
 
+    def _cancel_remaining_preview(self) -> OperationRoundResult:
+        clicked = self.round_by_find_and_click_area(self.last_screenshot, '贝果-存盘仓库', '一键合成取消')
+        if not clicked.is_success:
+            return self.round_wait('等待识别预览弹窗取消按钮', wait=0.5)
+        if self._craft_submitted and self._outcome_status != self.STATUS_SKIPPED_COINS:
+            self._confirm_clicks = 0
+            self.crafted_count = None
+            self._outcome_status = '未确认合成结果，已取消预览'
+        return self.round_wait('取消残留预览弹窗', wait=0.6)
+
     @node_from(from_name='确认一键合成', status='已确认合成')
     @operation_node(name='确认获得存盘', timeout_seconds=15)
     def confirm_gain(self) -> OperationRoundResult:
@@ -380,10 +411,7 @@ class BagelCraftDisk(BagelOperation):
             return self._close_gain()
 
         if self._preview_open():
-            self.round_by_find_and_click_area(
-                self.last_screenshot, '贝果-存盘仓库', '一键合成取消',
-            )
-            return self.round_wait('取消残留预览弹窗', wait=0.6)
+            return self._cancel_remaining_preview()
 
         if not self._gain_seen and self._clear_frames < 2:
             self._clear_frames += 1
@@ -409,8 +437,7 @@ class BagelCraftDisk(BagelOperation):
         if self._gain_open():
             return self._close_gain()
         if self._preview_open():
-            self.round_by_find_and_click_area(self.last_screenshot, '贝果-存盘仓库', '一键合成取消')
-            return self.round_wait('取消残留预览弹窗', wait=0.6)
+            return self._cancel_remaining_preview()
         # 常规存盘不足时在解算中心就跳过了合成，仍须进仓库出售。
         if self._in_decode_center():
             return self._click_warehouse()
@@ -439,15 +466,15 @@ class BagelCraftDisk(BagelOperation):
             self.ctx, self.last_screenshot, '贝果-存盘仓库', '收益', single_box=True,
         ))
 
-    def _sale_click_gate(self, generation: int) -> OperationRoundResult | None:
+    def _sale_click_gate(self, generation: tuple[int, float, float]) -> OperationRoundResult | None:
         if is_context_stopped(self.ctx):
             self._selected_gen = None
             return self.round_fail('人工结束')
         if self.operation_usage_time >= self.timeout_seconds:
             self._selected_gen = None
             return self.round_fail(self.STATUS_TIMEOUT)
-        if is_context_paused(self.ctx) or generation != self._pause_gen:
-            self._selected_gen = None
+        if is_context_paused(self.ctx) or generation != self._pause_snapshot():
+            self._clear_selection()
             return self.round_wait('等待恢复后重新核对出售预览', wait=0.4)
         if self.last_screenshot_time != self._last_sale_stamp:
             return self.round_retry('等待重新核对出售预览', wait=0.4)
@@ -457,9 +484,15 @@ class BagelCraftDisk(BagelOperation):
     @node_from(from_name='确认出售存盘', status='重新核对出售预览')
     @operation_node(name='快速选择存盘', timeout_seconds=10, node_max_retry_times=5)
     def select_used_disks(self) -> OperationRoundResult:
-        generation = self._pause_gen
+        generation = self._frame_gen
+        if generation != self._pause_snapshot():
+            self._clear_selection()
+            return self.round_wait('重新核对出售预览', wait=0.4)
         if not self._new_sale_frame():
             return self.round_retry('等待出售预览新画面', wait=0.4)
+        if self._gain_open():
+            self._clear_selection()
+            return self._close_gain()
         was_dark = self._quick_select_dark
         self._quick_select_dark = False
         if not self._in_sale_mode():
@@ -489,10 +522,14 @@ class BagelCraftDisk(BagelOperation):
     def confirm_sale(self) -> OperationRoundResult:
         """仅在本次快速选择后连续两张新图收益一致、确认均亮时提交。"""
         generation = self._selected_gen
-        if generation != self._pause_gen:
+        if generation != self._frame_gen or generation != self._pause_snapshot():
+            self._clear_selection()
             return self.round_success('重新核对出售预览')
         if not self._new_sale_frame():
             return self.round_retry('等待出售预览新画面', wait=0.4)
+        if self._gain_open():
+            self._clear_selection()
+            return self._close_gain()
         previous = self._last_income
         self._last_income = None
         if not self._in_sale_mode():
@@ -557,12 +594,7 @@ class BagelCraftDisk(BagelOperation):
             return self._close_gain()
 
         if self._preview_open():
-            clicked = self.round_by_find_and_click_area(
-                self.last_screenshot, '贝果-存盘仓库', '一键合成取消',
-            ).is_success
-            if clicked:
-                return self.round_wait('取消一键合成预览后继续返回', wait=0.6)
-            return self.round_wait('等待识别预览弹窗取消按钮', wait=0.5)
+            return self._cancel_remaining_preview()
 
         if self._in_disk_warehouse():
             if self._click_back():
