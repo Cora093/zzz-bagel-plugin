@@ -277,6 +277,12 @@ class BagelCraftDisk(BagelOperation):
             self._reset_slot_view_esc()
             return self.round_success('已打开解算中心')
 
+        if self._slot_view_esc > 0 and self._at_main_page():
+            # ESC 已把槽位视图退回主页面，重置恢复计数与点击额度后重新尝试。
+            self._reset_slot_view_esc()
+            self._open_decode_clicks = 0
+            self._open_decode_clicked_at = None
+
         now = time.monotonic()
         cooling = (
             self._open_decode_clicked_at is not None
@@ -295,7 +301,7 @@ class BagelCraftDisk(BagelOperation):
         ).is_success
         if clicked:
             self._open_decode_clicks += 1
-            self._open_decode_clicked_at = now
+            self._open_decode_clicked_at = time.monotonic()
             return self.round_wait('已点击解算中心，等待加载', wait=0.8)
         if self._in_decode_slot_view():
             return self._exit_decode_slot_view()
@@ -376,7 +382,7 @@ class BagelCraftDisk(BagelOperation):
         ).is_success
         if clicked:
             self.node_clicked = True
-            self._warehouse_clicked_at = now
+            self._warehouse_clicked_at = time.monotonic()
             return self.round_wait('已点击存盘合成/出售，等待进入迷宫存盘仓库', wait=0.8)
         return self.round_wait('等待识别存盘合成/出售按钮', wait=0.5)
 
@@ -673,7 +679,7 @@ class BagelCraftDisk(BagelOperation):
         ):
             return self.round_wait('等待退出出售模式', wait=0.4)
         if self.round_by_find_and_click_area(self.last_screenshot, '贝果-存盘仓库', '取消出售').is_success:
-            self._sale_exit_clicked_at = now
+            self._sale_exit_clicked_at = time.monotonic()
             return self.round_wait('已取消出售，等待返回存盘仓库', wait=0.6)
         return self.round_wait('等待退出出售模式', wait=0.4)
 
