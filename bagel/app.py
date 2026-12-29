@@ -1556,6 +1556,9 @@ class BagelApp(ZApplication):
         sell_mode = self.config.sell_mode
         count_disks = self._auto_craft_disk()
         extra_kwargs: dict[str, object] = {'count_carried_disks': True} if count_disks else {}
+        current = self._stats.current if getattr(self.config, 'read_red_names', False) is True else None
+        if current is not None and current.red_names is None:
+            extra_kwargs['red_name_attempt'] = current.attempt
         if sell_mode == SELL_MODE_WAREHOUSE:
             due = self.rounds_since_sell + 1 >= self.config.sell_interval
             log.info('贝果出售计划：批量出售，自动出售 %s，出售间隔 %s/%s，本局到期 %s，结束补卖 %s',
@@ -1579,6 +1582,8 @@ class BagelApp(ZApplication):
                 **extra_kwargs,
             )
         result = op.execute()
+        if current is not None and current.red_names is None:
+            current.set_red_names(op.red_names)
         self._record_auction_settlement(op, result.success)
         if op.pre_deposit_screenshot is not None:
             self._round_settle_screenshot = op.pre_deposit_screenshot

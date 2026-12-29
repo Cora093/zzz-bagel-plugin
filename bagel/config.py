@@ -64,6 +64,7 @@ STRATEGY_DEFAULTS: dict[str, object] = {
     'low_priority_mode': CLEAN_MODE_DEFAULT,
     'skip_low_yield': False,
     'auto_clean_warehouse': True,
+    'read_red_names': False,
     'sell_mode': DEFAULT_SELL_MODE,
     'sell_interval': 5,
     'clean_mode': CLEAN_MODE_DEFAULT,
@@ -497,6 +498,18 @@ class BagelConfig(ApplicationConfig):
         self.update('auto_clean_warehouse', value)
 
     @property
+    def read_red_names(self) -> bool:
+        """是否在入仓前读取红色贵重物品名称，缺项关闭。"""
+        return self.get('read_red_names', STRATEGY_DEFAULTS['read_red_names'])
+
+    @read_red_names.setter
+    def read_red_names(self, value: bool) -> None:
+        """保存红色贵重物品名称读取开关。"""
+        if type(value) is not bool:
+            raise ValueError('read_red_names 必须是布尔值')
+        self.update('read_red_names', value)
+
+    @property
     def sell_mode(self) -> str:
         """出售模式：safe 仅卖本局安全箱物品和撤离奖励，warehouse 保留旧版批量出售。"""
         return self._text_mode('sell_mode', str(STRATEGY_DEFAULTS['sell_mode']))
@@ -714,6 +727,8 @@ class BagelConfig(ApplicationConfig):
             raise ValueError('skip_low_yield 必须是布尔值')
         if type(self.auto_clean_warehouse) is not bool:
             raise ValueError('auto_clean_warehouse 必须是布尔值')
+        if type(self.read_red_names) is not bool:
+            raise ValueError('read_red_names 必须是布尔值')
         if type(self.auto_craft_disk) is not bool:
             raise ValueError('auto_craft_disk 必须是布尔值')
         if self.sell_mode not in SELL_MODES:

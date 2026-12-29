@@ -4,7 +4,7 @@
 游戏只显示到 0.1K 一级，例如「198.5K」记为 198500。失败局的收益也计入合计。
 出售所得齿轮硬币只写日志：出售会连同已有库存一起卖，不能摊到单局。
 
-物品只统计红色（Z 品质），按类型汇总件数，见 ``BagelSafeLedger``。
+红色（Z 品质）物品照常按类型记账。可选的入仓前读名只影响通知和摘要。
 用时按扣除暂停后的时钟计算。
 """
 
@@ -14,6 +14,7 @@ import math
 import re
 import time
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from one_dragon.utils.log_utils import log
@@ -170,6 +171,11 @@ def format_red(counts: dict[str, int]) -> str:
     return '、'.join(f'{item_type} ×{count}' for item_type, count in ordered)
 
 
+def format_red_names(names: Sequence[str]) -> str:
+    """按格列出，保留同名物品，不显示件数。"""
+    return '/'.join(names) or '无'
+
+
 @dataclass
 class BagelContainerStat:
     """路线里一个容器的收益与用时，只用于路线数据记录。"""
@@ -207,6 +213,17 @@ class BagelRound:
     """拉力模式实际识别到的地图，未识别时留空。"""
     strategy: str | None = None
     """实际执行的跑刀或开房卡，未选择路线时留空。"""
+    red_names: tuple[str, ...] | None = None
+    """未开启或未进入结算为 None；确认没有红色贵重物品为空元组。"""
+
+    def set_red_names(self, names: tuple[str, ...] | None) -> None:
+        """以结算页为准。无法确认画面时，只给本局已记账的红色贵重物品占位。"""
+        if names is None:
+            names = tuple(
+                '未识别' for item in self.items
+                if item.quality == QUALITY_RED and item.item_type == '贵重物品'
+            )
+        self.red_names = names
 
 
 class BagelRunStats:
@@ -227,6 +244,7 @@ class BagelRunStats:
         self.income_unknown_rounds: int = 0
         """调查收益没读到的局数，不计入合计。"""
         self.red_totals: dict[str, int] = {}
+        self.red_names: list[str] | None = None
         self.sale_count: int = 0
         self.sale_coins: int = 0
         self.sale_unknown: int = 0
@@ -319,6 +337,10 @@ class BagelRunStats:
         elif current.outcome != OUTCOME_UNFINISHED:
             self.income_unknown_rounds += 1
         red = red_counts(current.items)
+        if current.red_names is not None:
+            if self.red_names is None:
+                self.red_names = []
+            self.red_names.extend(current.red_names)
         for item_type, count in red.items():
             self.red_totals[item_type] = self.red_totals.get(item_type, 0) + count
         room = ''
@@ -356,7 +378,8 @@ class BagelRunStats:
         if (keycard := self._keycard_text()) is not None:
             lines.append(keycard)
         if self.finished_rounds:
-            lines.append(f'红色物品：{format_red(self.red_totals)}')
+            red = format_red_names(self.red_names) if self.red_names is not None else format_red(self.red_totals)
+            lines.append(f'红色物品：{red}')
         if rally and self._map_counts:
             lines.append('分图统计')
             for map_id in (*MAPS, None):
