@@ -15,6 +15,8 @@ from ..defs import (
     SELL_MODE_WAREHOUSE,
     SELL_MODES,
 )
+from ..red_items import inspect_warehouse
+from ..red_items.recognition import card_top
 from ..vision import screen
 from ..vision.sale_preview import (
     PlannedSaleSlot,
@@ -68,6 +70,7 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         sell_due: bool = True,
         filter_groups: tuple[tuple[str, ...], ...] | None = None,
         count_carried_disks: bool = False,
+        red_name_attempt: int | None = None,
     ) -> None:
         """
         Args:
@@ -80,6 +83,7 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
             sell_due: ``warehouse`` 模式下是否已到出售间隔或正常结束补卖；满仓残留允许提前出售。
             filter_groups: ``warehouse`` 模式下每步快速选择筛选区域；None 使用 ``DEFAULT_CLEAN_FILTER_GROUPS``。
             count_carried_disks: 是否在入仓前只读统计本局实际入仓的 S 级数据存盘数（与自动出售解耦）。
+            red_name_attempt: 要读取红色贵重物品名称的入场序号，默认不读取。
         """
         super().__init__(ctx, op_name='贝果-结算仓库', timeout_seconds=180)
         if sell_mode not in SELL_MODES:
@@ -109,6 +113,8 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         """本局出售获得的齿轮硬币；未出售或读不到即为 None，只用于统计日志。"""
         self.pre_deposit_screenshot: MatLike | None = None
         """结算仓库刚就绪、出售和入仓前的整屏截图，只用于每局通知；启动转存不记。"""
+        self.red_name_attempt = None if starting else red_name_attempt
+        self.red_names: tuple[str, ...] | None = None
         self._paused_usage_time: float | None = None
         self._first_pause_start_time: float | None = None
         self._max_seen_frame: float | None = None
@@ -131,6 +137,7 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         self.retry_deposit = False
         self.sale_coins = None
         self.pre_deposit_screenshot = None
+        self.red_names = None
         self.carried_s_disks = 0
         self._disks_counted = False
         self._paused_usage_time = None
@@ -240,8 +247,9 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
 
     @operation_node(name='出售本局物品', is_start_node=True, timeout_seconds=110)
     def sell_new_items(self) -> OperationRoundResult:
-        """仅卖本局模式下，在入仓前先逐格出售两栏命中范围的本局物品。"""
-        if self.sell_mode == SELL_MODE_WAREHOUSE or self.starting:
+        """按需在两种模式的首次出售或入仓前读名。启动转存直接跳过。"""
+        batch = self.sell_mode == SELL_MODE_WAREHOUSE
+        if self.starting or (batch and self.red_name_attempt is None):
             return self.round_success('跳过出售')
         frame = self._observe_frame()
         gated = self._readonly_recheck_gate(frame)
@@ -254,6 +262,17 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
             return self.round_wait('等待结算仓库画面', wait=0.5)
         if self.pre_deposit_screenshot is None:
             self.pre_deposit_screenshot = self.last_screenshot
+            if self.red_name_attempt is not None:
+                try:
+                    self.red_names = inspect_warehouse(self.ctx, self.red_name_attempt)
+                except Exception as exc:
+                    log.warning('贝果未能读取红色贵重物品名称，继续结算：%s', exc)
+                # 读取会开关详情卡，旧画面不能用于出售或入仓。
+                return self.round_wait('重新核对结算仓库', wait=0.2)
+        if self.red_name_attempt is not None and card_top(self.last_screenshot) is not None:
+            return self.round_retry('等待物品详情关闭', wait=0.5)
+        if batch:
+            return self.round_success('跳过出售')
         if not self.auto_clean:
             self._record_carried_disks(self.last_screenshot)
             return self.round_success('跳过出售')
