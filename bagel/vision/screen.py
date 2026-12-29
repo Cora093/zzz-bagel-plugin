@@ -34,17 +34,25 @@ def read_area(ctx: ZContext, screen: MatLike, screen_name: str, area_name: str) 
 
 
 def disk_button_lit(ctx: ZContext, screen: MatLike, screen_name: str, area_name: str) -> bool:
-    """解算中心与存盘仓库共用黑底白字按钮，只取文字区域，避开边框。"""
-    area = ctx.screen_loader.get_area(screen_name, area_name)
+    """只在按钮内部判亮，领取看黄字，存盘仓库看白字。"""
+    claim = area_name == '一键领取'
+    region = '一键领取文字' if claim else area_name
+    area = ctx.screen_loader.get_area(screen_name, region)
     if area is None:
-        raise ValueError(f'缺少贝果画面区域：{screen_name}/{area_name}')
+        raise ValueError(f'缺少贝果画面区域：{screen_name}/{region}')
     crop = cv2_utils.crop_image_only(screen, area.pc_rect)
     if not crop.size:
         return False
-    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
-    # 1080p 录屏：灰度 ≥180 的像素占比，快速选择亮起 27.5%、确认出售亮起 25.5%，
-    # 两者及一键领取暗灰均为 0%。取 15% 避开鼠标尖端，领取亮态沿用快速选择标准。
-    return bool(np.mean(gray >= 180) >= 0.15)
+    if claim:
+        # 含淡入帧的黄字占 19.40%～22.04%，笔画面积缩至约四分之一仍有 4.86%，暗灰为 0%。
+        hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
+        yellow = cv2.inRange(hsv, (15, 100, 120), (40, 255, 255))
+        return bool(np.mean(yellow > 0) >= 0.04)
+
+    # 录屏原图经 3×3 腐蚀后快选最低 2.98%、确认最低 4.90%，暗灰为 0%。细字至少覆盖 69 列，
+    # 要求亮点覆盖至少四分之一框宽（35 列），排除录屏中仅占 25 列的鼠标尖端。
+    bright = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) >= 180
+    return bool(np.mean(bright) >= 0.025 and np.mean(bright.any(axis=0)) >= 0.25)
 
 
 def mask_coin_left(crop: MatLike) -> MatLike | None:

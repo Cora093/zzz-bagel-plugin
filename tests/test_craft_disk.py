@@ -116,6 +116,47 @@ def disk_op(monkeypatch, screen_areas):
     return op
 
 
+@pytest.mark.parametrize(('color', 'count', 'lit'), [
+    ((255, 220, 0), 1296, True),
+    ((155, 170, 0), 1141, True),  # 淡入中的黄绿字，灰度低于 180。
+    ((255, 220, 0), 236, True),   # 140×42 框中达到 4% 的最少像素数。
+    ((255, 220, 0), 235, False),
+    ((102, 102, 102), 1296, False),
+    ((253, 253, 253), 1296, False),
+    ((255, 0, 0), 1296, False),
+])
+def test_claim_button(disk_op, color, count, lit):
+    op = disk_op
+    op._gain_open = lambda: False
+    op._in_decode_center = lambda: True
+    # 扩框边缘即使有黄底也不能计入文字占比。
+    op.last_screenshot[1002:1008, 1638:1790] = (255, 220, 0)
+    roi = op.last_screenshot[1008:1050, 1650:1790]
+    roi.flat[:count * 3] = color
+    op.ctx.ocr_service.get_ocr_result_list.return_value = [SimpleNamespace(data='一键领取', center=Point(1719, 1028))]
+    result = op.claim_rewards()
+    if lit:
+        assert sale_clicks(op) == [(1719, 1028)]
+        rect = op.ctx.ocr_service.get_ocr_result_list.call_args.kwargs['rect']
+        assert (rect.x1, rect.y1, rect.x2, rect.y2) == (1638, 1002, 1790, 1050)
+    else:
+        assert result.is_success
+        op.ctx.ocr_service.get_ocr_result_list.assert_not_called()
+        assert sale_clicks(op) == []
+
+
+@pytest.mark.parametrize(('name', 'x'), [('快速选择', 1380), ('确认出售', 1650)])
+@pytest.mark.parametrize(('count', 'columns', 'lit'), [
+    (0, 140, False), (146, 140, False), (147, 140, True),  # 147/5880 = 2.5%。
+    (175, 35, True), (175, 34, False), (206, 25, False),  # 鼠标遮挡。
+])
+def test_sale_button_thin_text(disk_op, name, x, count, columns, lit):
+    roi = disk_op.last_screenshot[1008:1050, x:x + 140]
+    roi[:] = 102
+    roi[:, :columns].flat[:count * 3] = 180
+    assert disk_op._sale_button_lit(name) is lit
+
+
 @pytest.fixture
 def sale_frame(disk_op):
     """按录屏重建亮度和 OCR 输出，走真实的金币遮挡、文字定位与控制器调用。"""
@@ -353,11 +394,10 @@ def test_disk_management_flow(monkeypatch, disk_op, claim, craft, sale, income):
         transitions['合成弹窗']['获得确认'] = '预览'
         transitions['预览']['一键合成取消'] = '合成模式'
 
-    def paint(x, proportion):
-        # 暗灰字灰度约 102，亮字约 253。领取亮态按快速选择构造。
+    def paint(x, proportion, color=253):
         roi = op.last_screenshot[1008:1050, x:x + 140]
         roi[:] = 102
-        roi[:, :round(140 * proportion)] = 253
+        roi[:round(42 * proportion)] = color
 
     def screenshot():
         nonlocal page
@@ -374,7 +414,7 @@ def test_disk_management_flow(monkeypatch, disk_op, claim, craft, sale, income):
             assert op._last_income is None and op._selected_gen is None
         paint(1380, 0.275 if page in ('待售', '已选择') and sale != '暗灰' else 0)
         if page == '中心':
-            paint(1650, 0.275 if claim != '暗灰' else 0)
+            paint(1650, 0.20 if claim != '暗灰' else 0, (255, 220, 0))
         else:
             paint(1650, 0.255 if page == '已选择' and sale != '确认暗灰' else 0)
         return stamp, op.last_screenshot
@@ -403,7 +443,7 @@ def test_disk_management_flow(monkeypatch, disk_op, claim, craft, sale, income):
             if claim == '领取超时':
                 op._current_node_start_time = time.time() - 13
                 return []
-            if claim == '漏识' or (claim == '宽框' and rect.x1 != 1630):
+            if claim == '漏识' or (claim == '宽框' and rect.x1 != 1636):
                 return []
             return [SimpleNamespace(data='一键领取', center=Point(1720, 1029))]
         if rect.x1 == 1380:
