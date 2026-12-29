@@ -848,6 +848,10 @@ def test_auto_craft_disk_config_upgrade_and_ui(open_settings) -> None:
     assert legacy.auto_craft_disk is False == STRATEGY_DEFAULTS['auto_craft_disk']
     legacy.validate()
 
+    for enabled in (True, False):
+        legacy.update('auto_craft_disk', enabled)
+        assert BagelConfig(0, 'test_legacy_craft').auto_craft_disk is enabled
+
     for bad in (1, 0, 'true'):
         with pytest.raises(ValueError, match='auto_craft_disk'):
             legacy.auto_craft_disk = bad  # type: ignore[assignment]
@@ -865,16 +869,20 @@ def test_auto_craft_disk_config_upgrade_and_ui(open_settings) -> None:
         return [row.findChild(BodyLabel).text() for row in page.start_check._rows]
 
     assert not page.craft_disk_card.isHidden()
+    header = page.craft_disk_card.layout().itemAt(0).widget()
+    assert header.titleLabel.text() == '自动管理迷宫存盘'
+    for action in ('一键领取', '一键合成', '自动出售用完的红数据存盘'):
+        assert action in header.contentLabel.text()
     assert not page.auto_craft_disk.isChecked()
     assert page.craft_disk_sell_notice.isHidden()
     assert page.craft_disk_keycard_notice.isHidden()
-    assert '满 3 盘自动合成' not in page.sale_card.contentLabel.text()
+    assert '满 3 盘自动管理' not in page.sale_card.contentLabel.text()
     assert '默认设置' in page.page_pill.text()
 
     page.auto_craft_disk.setChecked(True)
     app.processEvents()
     assert config.auto_craft_disk is True
-    assert page.sale_card.contentLabel.text() == '仅卖本局 · 默认范围 · 满 3 盘自动合成'
+    assert page.sale_card.contentLabel.text() == '仅卖本局 · 默认范围 · 满 3 盘自动管理'
     assert '已修改 1' in page.sale_section.pill.text()
     assert '已修改 1' in page.advanced_page_pill.text()
     assert '已修改 1 项' in page.page_pill.text()
@@ -886,7 +894,7 @@ def test_auto_craft_disk_config_upgrade_and_ui(open_settings) -> None:
     app.processEvents()
     assert not page.sale_disabled_card.isHidden()
     assert not page.craft_disk_card.isHidden()
-    assert page.sale_card.contentLabel.text() == '只入仓，不出售 · 满 3 盘自动合成'
+    assert page.sale_card.contentLabel.text() == '只入仓，不出售 · 满 3 盘自动管理'
 
     # 3. 冲突 1：safe 模式自定义勾选 S 级数据存盘
     page.auto_clean_switch.setChecked(True)
@@ -938,5 +946,5 @@ def test_auto_craft_disk_config_upgrade_and_ui(open_settings) -> None:
     app.processEvents()
     app.processEvents()
     assert config.auto_craft_disk is False and not page.auto_craft_disk.isChecked()
-    assert '满 3 盘自动合成' not in page.sale_card.contentLabel.text()
+    assert '满 3 盘自动管理' not in page.sale_card.contentLabel.text()
     page.close()

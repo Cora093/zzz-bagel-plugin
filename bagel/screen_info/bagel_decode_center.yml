@@ -34,3 +34,13 @@ area_list:
   - 935
   text: 存盘合成/出售
   lcs_percent: 0.6
+- area_name: 一键领取文字
+  pc_rect: [1650, 1008, 1790, 1050]
+- area_name: 一键领取
+  pc_rect: [1638, 1002, 1790, 1050]
+  text: 一键领取
+  lcs_percent: 0.75
+- area_name: 一键领取宽框
+  pc_rect: [1636, 998, 1810, 1060]
+  text: 一键领取
+  lcs_percent: 0.75

@@ -33,6 +33,28 @@ def read_area(ctx: ZContext, screen: MatLike, screen_name: str, area_name: str) 
     return ''.join(match.data for match in sorted(matches, key=lambda match: (match.y, match.x)))
 
 
+def disk_button_lit(ctx: ZContext, screen: MatLike, screen_name: str, area_name: str) -> bool:
+    """只在按钮内部判亮，领取看黄字，存盘仓库看白字。"""
+    claim = area_name == '一键领取'
+    region = '一键领取文字' if claim else area_name
+    area = ctx.screen_loader.get_area(screen_name, region)
+    if area is None:
+        raise ValueError(f'缺少贝果画面区域：{screen_name}/{region}')
+    crop = cv2_utils.crop_image_only(screen, area.pc_rect)
+    if not crop.size:
+        return False
+    if claim:
+        # 含淡入帧的黄字占 19.40%～22.04%，笔画面积缩至约四分之一仍有 4.86%，暗灰为 0%。
+        hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
+        yellow = cv2.inRange(hsv, (15, 100, 120), (40, 255, 255))
+        return bool(np.mean(yellow > 0) >= 0.04)
+
+    # 录屏原图经 3×3 腐蚀后快选最低 2.98%、确认最低 4.90%，暗灰为 0%。细字至少覆盖 69 列，
+    # 要求亮点覆盖至少四分之一框宽（35 列），排除录屏中仅占 25 列的鼠标尖端。
+    bright = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) >= 180
+    return bool(np.mean(bright) >= 0.025 and np.mean(bright.any(axis=0)) >= 0.25)
+
+
 def mask_coin_left(crop: MatLike) -> MatLike | None:
     """定位唯一金币并遮挡其左侧区域，保持金额完整和 OCR 输入尺寸。"""
     if crop is None or crop.ndim != 3 or crop.shape[2] != 3 or crop.size == 0:
@@ -56,7 +78,9 @@ def mask_coin_left(crop: MatLike) -> MatLike | None:
     return masked
 
 
-def read_coin_value(ctx: ZContext, screen: MatLike, screen_name: str, area_name: str) -> str:
+def read_coin_value(
+    ctx: ZContext, screen: MatLike, screen_name: str, area_name: str, *, single_box: bool = False,
+) -> str:
     """先排除金币再读完整金额；定位失败保留为未知，不返回零。
 
     金币紧贴数字，OCR 会把图标边缘读成多余的字（如「雪258000」）；
@@ -70,6 +94,8 @@ def read_coin_value(ctx: ZContext, screen: MatLike, screen_name: str, area_name:
     if masked is None:
         return ''
     matches = ctx.ocr_service.get_ocr_result_list(masked, color_range=area.color_range)
+    if single_box and len(matches) != 1:
+        return ''
     return ''.join(match.data for match in sorted(matches, key=lambda match: (match.y, match.x)))
 
 

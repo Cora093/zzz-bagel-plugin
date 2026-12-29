@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import ast
 import sys
+import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 from one_dragon.base.geometry.point import Point
+from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.base.operation.operation_round_result import (
     OperationRoundResult,
     OperationRoundResultEnum,
 )
+from one_dragon.base.screen.screen_area import ScreenArea
 from one_dragon.utils import os_utils
 
 from bagel.operation.check_keycard import KeycardStock
@@ -73,6 +79,449 @@ def test_craft_disk_parsers() -> None:
     assert parse_preview_craft_count('共计合成高级存盘数量: 3') == 3
     assert parse_preview_craft_count('共计合成高级存盘数量：12') == 12
     assert parse_preview_craft_count('无数字') is None
+
+
+@pytest.mark.parametrize(('text', 'amount'), [
+    ('0', 0), ('180000', 180000), (' 180,000 ', 180000), ('180 000', 180000), ('180，000', 180000),
+    ('180,000', 180000), ('1 800 000', 1800000), ('1,800,000', 1800000),
+    ('', None), ('18O000', None), ('18,00', None), ('-20', None), ('0/6', None),
+    ('0 1', None), ('0\n8', None), ('1 2 3', None), ('001', None), ('00,001', None),
+    ('0S', None), ('0,01', None), ('0.12', None), ('180k', None), ('0元', None),
+    ('0,000', None), ('0 000', None), ('1 800,000', None), ('180\n000', None),
+])
+def test_disk_sale_income(text, amount):
+    from bagel.operation.craft_disk import parse_sale_income
+
+    assert parse_sale_income(text) == amount
+
+
+@pytest.fixture
+def disk_op(monkeypatch, screen_areas):
+    from bagel.operation.craft_disk import BagelCraftDisk
+
+    def get_area(screen, name):
+        area = screen_areas[screen, name]
+        return ScreenArea(**{**area, 'pc_rect': Rect(*area['pc_rect'])})
+
+    op = BagelCraftDisk(Mock())
+    op.ctx.run_context.is_context_stop = False
+    op.ctx.run_context.is_context_pause = False
+    op.ctx.run_context.total_pause_time = 0
+    op.need_check_game_win = False
+    op.after_operation_done = Mock()
+    op.ctx.screen_loader.get_area.side_effect = get_area
+    op.last_screenshot = np.zeros((1080, 1920, 3), np.uint8)
+    op.operation_start_time = time.time()
+    monkeypatch.setattr(time, 'sleep', lambda _: None)
+    return op
+
+
+@pytest.mark.parametrize(('color', 'count', 'lit'), [
+    ((255, 220, 0), 1296, True),
+    ((155, 170, 0), 1141, True),  # 淡入中的黄绿字，灰度低于 180。
+    ((255, 220, 0), 236, True),   # 140×42 框中达到 4% 的最少像素数。
+    ((255, 220, 0), 235, False),
+    ((102, 102, 102), 1296, False),
+    ((253, 253, 253), 1296, False),
+    ((255, 0, 0), 1296, False),
+])
+def test_claim_button(disk_op, color, count, lit):
+    op = disk_op
+    op._gain_open = lambda: False
+    op._in_decode_center = lambda: True
+    # 扩框边缘即使有黄底也不能计入文字占比。
+    op.last_screenshot[1002:1008, 1638:1790] = (255, 220, 0)
+    roi = op.last_screenshot[1008:1050, 1650:1790]
+    roi.flat[:count * 3] = color
+    op.ctx.ocr_service.get_ocr_result_list.return_value = [SimpleNamespace(data='一键领取', center=Point(1719, 1028))]
+    result = op.claim_rewards()
+    if lit:
+        assert sale_clicks(op) == [(1719, 1028)]
+        rect = op.ctx.ocr_service.get_ocr_result_list.call_args.kwargs['rect']
+        assert (rect.x1, rect.y1, rect.x2, rect.y2) == (1638, 1002, 1790, 1050)
+    else:
+        assert result.is_success
+        op.ctx.ocr_service.get_ocr_result_list.assert_not_called()
+        assert sale_clicks(op) == []
+
+
+@pytest.mark.parametrize(('name', 'x'), [('快速选择', 1380), ('确认出售', 1650)])
+@pytest.mark.parametrize(('count', 'columns', 'lit'), [
+    (0, 140, False), (146, 140, False), (147, 140, True),  # 147/5880 = 2.5%。
+    (175, 35, True), (175, 34, False), (206, 25, False),  # 鼠标遮挡。
+])
+def test_sale_button_thin_text(disk_op, name, x, count, columns, lit):
+    roi = disk_op.last_screenshot[1008:1050, x:x + 140]
+    roi[:] = 102
+    roi[:, :columns].flat[:count * 3] = 180
+    assert disk_op._sale_button_lit(name) is lit
+
+
+@pytest.fixture
+def sale_frame(disk_op):
+    """按录屏重建亮度和 OCR 输出，走真实的金币遮挡、文字定位与控制器调用。"""
+    op = disk_op
+    op._in_sale_mode = lambda: True
+    op._gain_open = lambda: False
+
+    def show(stamp, *amounts, quick=True, confirm=False):
+        frame = np.zeros_like(op.last_screenshot)
+        frame[1008:1050, 1380:1418] = 253 if quick else 102
+        frame[1008:1050, 1650:1686] = 253 if confirm else 102
+        frame[835:863, 1620:1647] = (255, 200, 0)
+        op.ctx.controller.screenshot.return_value = (stamp, frame)
+        op.screenshot()
+
+        def ocr(image, rect=None, **kwargs):
+            if rect is None:
+                return [SimpleNamespace(data=t, x=i, y=0) for i, t in enumerate(amounts)]
+            if rect.x1 == 1380:
+                return [SimpleNamespace(data='快速选择', center=Point(1451, 1029))]
+            return [SimpleNamespace(data='确认出售', center=Point(1729, 1030))]
+
+        op.ctx.ocr_service.get_ocr_result_list.side_effect = ocr
+
+    return show
+
+
+def sale_clicks(op):
+    return [call.args[0].tuple() for call in op.ctx.controller.click.call_args_list]
+
+
+def test_sale_preview_loading(disk_op, sale_frame):
+    sale_frame(322, quick=False)
+    assert disk_op.select_used_disks().result == OperationRoundResultEnum.RETRY
+    sale_frame(323, '0')
+    assert disk_op.select_used_disks().status == '已快速选择'
+    assert sale_clicks(disk_op) == [(1451, 1029)]
+
+
+def test_sale_dark_rechecks_new_frame(disk_op, sale_frame):
+    sale_frame(480, '0', quick=False)
+    assert disk_op.select_used_disks().result == OperationRoundResultEnum.RETRY
+    assert disk_op.select_used_disks().result == OperationRoundResultEnum.RETRY
+    sale_frame(481, '0', quick=False)
+    assert disk_op.select_used_disks().status == '跳过出售'
+    assert sale_clicks(disk_op) == []
+
+
+@pytest.mark.parametrize(('amount', 'confirm'), [('180000', False), ('0', True)])
+def test_sale_preselected(disk_op, sale_frame, amount, confirm):
+    sale_frame(400, amount, confirm=confirm)
+    assert disk_op.select_used_disks().status == '跳过出售'
+    sale_frame(401, '180000', confirm=True)
+    assert disk_op.select_used_disks().status == '跳过出售'
+    assert sale_clicks(disk_op) == []
+
+
+def test_sale_requires_two_matching_fresh_frames(disk_op, sale_frame):
+    sale_frame(335, '0')
+    assert disk_op.select_used_disks().status == '已快速选择'
+    for stamp, text, lit in [(383, '8', True), (384, '0', True), (385, '8', True),
+                             (386, '180000', True), (387, '180000', False), (388, '180000', True)]:
+        sale_frame(stamp, text, confirm=lit)
+        assert disk_op.confirm_sale().result == OperationRoundResultEnum.RETRY
+    assert disk_op.confirm_sale().result == OperationRoundResultEnum.RETRY
+    assert sale_clicks(disk_op) == [(1451, 1029)]
+    sale_frame(389, '180000', confirm=True)
+    assert disk_op.confirm_sale().status == '已点击确认出售'
+    assert sale_clicks(disk_op) == [(1451, 1029), (1729, 1030)]
+
+
+def test_sale_rejects_multiple_boxes(disk_op, sale_frame):
+    sale_frame(334, '0', '0')
+    assert disk_op.select_used_disks().result == OperationRoundResultEnum.RETRY
+    sale_frame(335, '0')
+    assert disk_op.select_used_disks().status == '已快速选择'
+    for stamp in (400, 401):
+        sale_frame(stamp, '180', '000', confirm=True)
+        assert disk_op.confirm_sale().result == OperationRoundResultEnum.RETRY
+    assert sale_clicks(disk_op) == [(1451, 1029)]
+
+
+def test_sale_pause_during_capture(monkeypatch, disk_op, sale_frame):
+    op = disk_op
+    op._init_before_execute()
+    clock = Mock(return_value=time.time())
+    monkeypatch.setattr(time, 'time', clock)
+
+    def pause_before_return():
+        op.ctx.run_context.is_context_running = False
+        op._on_pause()
+        clock.return_value += 1
+        op.ctx.run_context.is_context_running = True
+        op._on_resume()
+        return op.ctx.controller.screenshot.return_value
+
+    op.ctx.controller.screenshot.side_effect = pause_before_return
+    sale_frame(335, '0')
+    op.ctx.controller.screenshot.side_effect = None
+    assert op.select_used_disks().result == OperationRoundResultEnum.WAIT
+    sale_frame(401, '180000', confirm=True)
+    assert op.select_used_disks().status == '跳过出售'
+    assert sale_clicks(op) == []
+
+
+def test_sale_queued_pause(monkeypatch, disk_op, sale_frame):
+    from one_dragon.base.operation import context_event_bus
+    from one_dragon.base.operation.application.application_run_context import (
+        ApplicationRunContext,
+        ApplicationRunContextStateEnum,
+    )
+
+    from bagel.operation.operation import bagel_run_events
+
+    op = disk_op
+    run = op.ctx.run_context = ApplicationRunContext(op.ctx)
+    run._run_state = ApplicationRunContextStateEnum.RUNNING
+    op.handle_pause = Mock(wraps=op.handle_pause)
+    op.handle_resume = Mock(wraps=op.handle_resume)
+
+    def delay_events(seconds):
+        assert seconds == 0.3
+        # 两次切换都完成后才放行真实总线回调，主仓会丢弃已过期的暂停通知。
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            monkeypatch.setattr(context_event_bus, '_od_event_bus_executor', pool)
+            with op._on_pause.__self__.lock:
+                run.switch_context_pause_and_run()
+                run.switch_context_pause_and_run()
+
+    with bagel_run_events(op):
+        op._init_before_execute()
+        sale_frame(335, '0')
+        assert op.select_used_disks().status == '已快速选择'
+        sale_frame(400, '180000', confirm=True)
+        assert op.confirm_sale().result == OperationRoundResultEnum.RETRY
+        sale_frame(401, '180000', confirm=True)
+        monkeypatch.setattr(time, 'sleep', delay_events)
+        assert op.confirm_sale().result == OperationRoundResultEnum.WAIT
+        op.handle_pause.assert_not_called()
+        op.handle_resume.assert_called_once()
+        assert op.confirm_sale().status == '重新核对出售预览'
+        sale_frame(402, '180000', confirm=True)
+        assert op.select_used_disks().status == '跳过出售'
+        assert sale_clicks(op) == [(1451, 1029)]
+
+
+@pytest.mark.parametrize('interruption', ['等待中停止', '定位时超时', '暂停后恢复', '暂停中', '累计暂停增长'])
+def test_sale_interrupt_before_click(monkeypatch, disk_op, sale_frame, interruption):
+    op = disk_op
+    sale_frame(335, '0')
+    assert op.select_used_disks().status == '已快速选择'
+    sale_frame(400, '180000', confirm=True)
+    assert op.confirm_sale().result == OperationRoundResultEnum.RETRY
+    sale_frame(401, '180000', confirm=True)
+    read = op.ctx.ocr_service.get_ocr_result_list.side_effect
+
+    def interrupt_wait(seconds):
+        assert seconds == 0.3
+        if interruption == '等待中停止':
+            op.ctx.run_context.is_context_stop = True
+
+    def interrupt_ocr(*args, **kwargs):
+        matches = read(*args, **kwargs)
+        if kwargs.get('rect') is not None:
+            if interruption == '定位时超时':
+                op.operation_start_time = time.time() - 121
+            elif interruption == '暂停后恢复':
+                op.handle_pause()
+                op.handle_resume()
+            elif interruption == '暂停中':
+                op.ctx.run_context.is_context_pause = True
+            elif interruption == '累计暂停增长':
+                op.ctx.run_context.total_pause_time += 1
+        return matches
+
+    monkeypatch.setattr(time, 'sleep', interrupt_wait)
+    op.ctx.ocr_service.get_ocr_result_list.side_effect = interrupt_ocr
+    result = op.confirm_sale()
+    if interruption == '等待中停止':
+        assert result.is_fail and result.status == '人工结束'
+    elif interruption == '定位时超时':
+        assert result.is_fail and result.status == op.STATUS_TIMEOUT
+    else:
+        assert result.result == OperationRoundResultEnum.WAIT
+        op.ctx.run_context.is_context_pause = False
+        assert op.confirm_sale().status == '重新核对出售预览'
+        sale_frame(402, '180000', confirm=True)
+        assert op.select_used_disks().status == '跳过出售'
+    assert sale_clicks(op).count((1729, 1030)) == 0
+
+
+@pytest.mark.parametrize(('claim', 'craft', 'sale', 'income'), [
+    ('弹窗', True, '成功', '180000'),
+    ('无弹窗', False, '成功', '180,000'),
+    ('暗灰', False, '暗灰', '0'),
+    ('暗灰', False, '零收益', '0'),
+    ('暗灰', False, '未知收益', ''),
+    ('暗灰', False, '确认暗灰', '180000'),
+    ('漏识', True, '成功', '180000'),
+    ('领取超时', True, '成功', '180000'),
+    ('宽框', True, '成功', '180000'),
+    ('异常', True, '成功', '180000'),
+    ('启动弹窗', True, '成功', '180000'),
+    ('进入存盘合成模式', True, '成功', '180000'),
+    ('点击一键合成', True, '成功', '180000'),
+    ('确认一键合成', True, '成功', '180000'),
+    ('一键领取', True, '成功', '180000'),
+    ('快速选择存盘', False, '成功', '180000'),
+    ('确认出售存盘', False, '已有选择', '180000'),
+    ('残留预览', True, '成功', '180000'),
+])
+def test_disk_management_flow(monkeypatch, disk_op, claim, craft, sale, income):
+    """按点击切换画面，使用正式节点、重试和退出边，按 #269 录屏实测比例合成按钮。"""
+    from bagel.operation import craft_disk
+
+    op = disk_op
+    clicks = []
+    page = '启动弹窗' if claim == '启动弹窗' else '主页'
+    transitions = {
+        '启动弹窗': {'获得确认': '主页'},
+        '主页': {'解算中心': '中心'},
+        '中心': {'一键领取': '领取弹窗' if claim == '弹窗' else '中心', '存盘合成出售': '仓库', '返回': '主页'},
+        '领取弹窗': {'获得确认': '中心'},
+        '仓库': {'合成': '合成模式', '出售': '切换中', '返回': '中心'},
+        '切换中': {'出售': '待售'},
+        '合成模式': {'一键合成': '预览', '取消合成': '仓库'},
+        '预览': {'一键合成确认': '合成弹窗'},
+        '合成弹窗': {'获得确认': '合成模式'},
+        '待售': {'快速选择': '已选择', '取消出售': '仓库'},
+        '已选择': {'确认出售': '出售弹窗', '取消出售': '仓库'},
+        '出售弹窗': {'获得确认': '售后'},
+        '售后': {'取消出售': '仓库'},
+    }
+    if claim == '残留预览':
+        transitions['合成弹窗']['获得确认'] = '预览'
+        transitions['预览']['一键合成取消'] = '合成模式'
+
+    def paint(x, proportion, color=253):
+        roi = op.last_screenshot[1008:1050, x:x + 140]
+        roi[:] = 102
+        roi[:round(42 * proportion)] = color
+
+    def screenshot():
+        nonlocal page
+        stamp = op.ctx.controller.screenshot.call_count
+        if stamp > 60:
+            pytest.fail(f'流程未退出：{page}，{clicks}')
+        if '一键合成确认' not in clicks:
+            assert op._outcome_status != op.STATUS_CRAFTED
+        if op._current_node.cn == claim and page != '领取弹窗' and '获得确认' not in clicks:
+            # 第 427 帧的「获得」关闭后回到原页面，中心按提亮的第 45 帧模拟。
+            transitions['领取弹窗']['获得确认'] = page
+            page = '领取弹窗'
+        if claim == '确认出售存盘' and '获得确认' in clicks and op._current_node.cn == '快速选择存盘':
+            assert op._last_income is None and op._selected_gen is None
+        paint(1380, 0.275 if page in ('待售', '已选择') and sale != '暗灰' else 0)
+        if page == '中心':
+            paint(1650, 0.20 if claim != '暗灰' else 0, (255, 220, 0))
+        else:
+            paint(1650, 0.255 if page == '已选择' and sale != '确认暗灰' else 0)
+        return stamp, op.last_screenshot
+
+    def find(_frame, _screen, name):
+        nonlocal page
+        if page == '切换中' and name == '出售预览':
+            # 点击出售后仍收到一帧旧仓库画面，等待刷新，不能再点一次出售。
+            page = '待售'
+            return op.round_retry()
+        visible = {
+            '可合成': page == '中心' and craft,
+            '获得标题': page.endswith('弹窗'),
+            '一键合成预览标题': page == '预览',
+            '合成预览': page == '合成模式',
+            '出售预览': page in ('待售', '已选择', '售后'),
+        }
+        return op.round_success() if visible.get(name) or name in transitions[page] else op.round_retry()
+
+    def ocr(*, rect, **kwargs):
+        if page.endswith('弹窗'):
+            return [SimpleNamespace(data='确认', center=Point(977, 729))]
+        if page == '中心':
+            if claim == '异常':
+                raise RuntimeError('领取识别异常')
+            if claim == '领取超时':
+                op._current_node_start_time = time.time() - 13
+                return []
+            if claim == '漏识' or (claim == '宽框' and rect.x1 != 1636):
+                return []
+            return [SimpleNamespace(data='一键领取', center=Point(1720, 1029))]
+        if rect.x1 == 1380:
+            return [SimpleNamespace(data='快速选择', center=Point(1451, 1029))]
+        return [SimpleNamespace(data='确认出售', center=Point(1729, 1030))]
+
+    def controller_click(point, **kwargs):
+        names = {(1720, 1029): '一键领取', (1451, 1029): '快速选择', (1729, 1030): '确认出售', (977, 729): '获得确认'}
+        return navigate(names[point.tuple()]).is_success
+
+    def click(frame, screen, name):
+        if name.startswith('一键领取') or (name == '获得确认' and page.endswith('弹窗')):
+            return framework_click(frame, screen, name)
+        return navigate(name)
+
+    def navigate(name):
+        nonlocal page
+        if name not in transitions[page]:
+            return op.round_retry()
+        clicks.append(name)
+        page = transitions[page][name]
+        op.node_clicked = True
+        return op.round_success()
+
+    op.ctx.controller.screenshot.side_effect = screenshot
+    op._at_main_page = lambda: page == '主页'
+    op._in_decode_center = lambda: page == '中心'
+    op._in_disk_warehouse = lambda: page in ('仓库', '合成模式', '切换中', '待售', '已选择', '售后')
+    op.round_by_find_area = find
+    framework_click = op.round_by_find_and_click_area
+    op.round_by_find_and_click_area = click
+    op.ctx.ocr_service.get_ocr_result_list.side_effect = ocr
+    op.ctx.controller.click.side_effect = controller_click
+    fields = {'常规存盘数量': '1', '合成按钮': '合成(3)', '一键合成数量': '共计合成高级存盘数量: 3'}
+    monkeypatch.setattr(craft_disk.screen, 'read_area', lambda *args: fields[args[-1]])
+    monkeypatch.setattr(craft_disk.screen, 'read_coin_value', lambda *a, **kw: income if page == '已选择' else '0')
+    warning = Mock()
+    monkeypatch.setattr(craft_disk.log, 'warning', warning)
+    result = op.execute()
+    assert result.success and page == '主页', (result.status, result.data, page, clicks)
+    expected = ['解算中心']
+    if claim == '启动弹窗':
+        expected.insert(0, '获得确认')
+    if claim == '一键领取':
+        expected.append('获得确认')
+        assert sale_clicks(op)[:2] == [(977, 729), (1720, 1029)]
+    if claim in ('漏识', '异常', '领取超时'):
+        assert any('跳过领取' in call.args[0] for call in warning.call_args_list)
+    elif claim != '暗灰':
+        expected.append('一键领取')
+    if claim == '弹窗':
+        expected.append('获得确认')
+    expected.append('存盘合成出售')
+    if craft:
+        for step, button in [('进入存盘合成模式', '合成'), ('点击一键合成', '一键合成'), ('确认一键合成', '一键合成确认')]:
+            if claim == step:
+                expected.append('获得确认')
+            expected.append(button)
+        expected.append('获得确认')
+        if claim == '残留预览':
+            expected.append('一键合成取消')
+            assert result.status == '未确认合成结果，已取消预览'
+        else:
+            assert result.status == '已合成高速迷宫存盘 3 个'
+        expected.append('取消合成')
+    expected.append('出售')
+    if claim == '快速选择存盘':
+        expected.append('获得确认')
+    if sale != '暗灰':
+        expected.append('快速选择')
+    if sale == '成功':
+        expected.extend(['确认出售', '获得确认'])
+    elif sale == '已有选择':
+        expected.append('获得确认')
+        assert any('已有选中的存盘' in call.args[0] for call in warning.call_args_list)
+    elif sale != '暗灰':
+        assert any('退出本次出售' in call.args[0] for call in warning.call_args_list)
+    assert clicks == [*expected, '取消出售', '返回', '返回']
 
 
 def test_craft_disk_skip_and_cancel_paths(monkeypatch: pytest.MonkeyPatch) -> None:
