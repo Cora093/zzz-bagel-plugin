@@ -308,10 +308,11 @@ _STOP_KEYS: tuple[str, ...] = ('max_consecutive_failures',)
 """高级设置里各分组对照 ``STRATEGY_DEFAULTS`` 判断「已修改」的配置键。"""
 _ADVANCED_KEYS: tuple[str, ...] = (*_PICKUP_KEYS, *_SALE_KEYS, *_STOP_KEYS)
 """「高级设置」入口和二级页面统计的配置键：三组合计。"""
-_TRACKED_KEYS: tuple[str, ...] = ('auto_clean_warehouse', *_ADVANCED_KEYS)
-"""页头「已修改 N 项」统计的配置键：高级设置三组，加上平铺在外面的自动出售开关。"""
+_TRACKED_KEYS: tuple[str, ...] = ('auto_clean_warehouse', 'read_red_names', *_ADVANCED_KEYS)
+"""页头「已修改 N 项」统计的配置键：高级设置三组和主页面的运行开关。"""
 _KEY_NAMES: dict[str, str] = {
     'auto_clean_warehouse': '自动出售',
+    'read_red_names': '读取红色贵重物品名称',
     'blueprint_priority': '蓝图优先',
     'low_priority_mode': '低优先级物品',
     'skip_low_yield': '低出货跳过',
@@ -788,7 +789,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         ]
 
     def _make_run_cards(self, parent: QWidget) -> list[QWidget]:
-        """运行：结束条件三选一组合卡（按局数 / 指定时刻 / 运行时长）与自动出售开关。"""
+        """运行：结束条件、自动出售和红色贵重物品名称读取。"""
         self.stop_mode_segment: ChoiceSegment = ChoiceSegment(
             [
                 (STOP_MODE_OFF, '按局数'),
@@ -887,7 +888,14 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.auto_clean_switch: AutoSaleSwitch = AutoSaleSwitch(parent)
         self.auto_clean_switch.state_changed.connect(self._refresh_clean_options)
         self.sale_card: SettingCardBase = _row_card(FluentIcon.TAG, '自动出售', ' ', parent, [self.auto_clean_switch])
-        return [self.stop_condition_card, self.sale_card]
+        title = _KEY_NAMES['read_red_names']
+        self.read_red_names: SettingSwitch = SettingSwitch(title, parent)
+        self.read_red_names.state_changed.connect(self._refresh_summaries)
+        names_card = _row_card(
+            FluentIcon.SEARCH, title, '在单局通知和任务汇总中列出物品名称，入仓前会多花几秒',
+            parent, [self.read_red_names],
+        )
+        return [self.stop_condition_card, self.sale_card, names_card]
 
     def _sync_time_hint_timer(self) -> None:
         """只在页面可见且启用时间条件时启动 30 秒定时器，离开页面时停止以免后台空转。"""
@@ -2134,6 +2142,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             (self.sell_interval, 'sell_interval'),
             (self.auto_craft_disk, 'auto_craft_disk'),
             (self.auto_clean_switch, 'auto_clean_warehouse'),
+            (self.read_red_names, 'read_red_names'),
             (self.clean_mode, 'clean_mode'),
             (self.low_priority_selector, 'low_priority_mode'),
             (self.keycard_reserve, 'keycard_reserve'),
