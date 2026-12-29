@@ -44,3 +44,15 @@ area_list:
   pc_rect: [1636, 998, 1810, 1060]
   text: 一键领取
   lcs_percent: 0.75
+- area_name: 筛选
+  pc_rect: [75, 1000, 340, 1065]
+  text: 筛选
+  lcs_percent: 0.7
+- area_name: 数据金专购
+  pc_rect: [1300, 20, 1560, 90]
+  text: 数据金专购
+  lcs_percent: 0.7
+- area_name: 一键填充
+  pc_rect: [1290, 998, 1560, 1060]
+  text: 一键填充
+  lcs_percent: 0.7

@@ -591,6 +591,328 @@ def test_craft_disk_skip_and_cancel_paths(monkeypatch: pytest.MonkeyPatch) -> No
     assert end4.is_success and end4.status == BagelCraftDisk.STATUS_SKIPPED_COINS
 
 
+def test_open_decode_center_throttles_slow_transition(disk_op, monkeypatch) -> None:
+    """切页慢时首次点击后冷却内绝不连点；过冷却且在主页面才重试，最多点两次。"""
+    op = disk_op
+    clock = [100.0]
+    monkeypatch.setattr('bagel.operation.craft_disk.time.monotonic', lambda: clock[0])
+    state = {'main': True, 'center': False}
+    clicks = []
+    op._gain_open = lambda: False
+    op._in_decode_center = lambda: state['center']
+    op._in_decode_slot_view = lambda: False
+    op._at_main_page = lambda: state['main']
+
+    def click(_frame, screen, name):
+        assert (screen, name) == ('贝果计划-主页面', '解算中心')
+        clicks.append(clock[0])
+        return op.round_success()
+
+    op.round_by_find_and_click_area = click
+
+    assert op.open_decode_center().result == OperationRoundResultEnum.WAIT
+    assert clicks == [100.0]
+    for elapsed in (0.8, 1.6, 2.5, 2.9):
+        clock[0] = 100.0 + elapsed
+        assert op.open_decode_center().result == OperationRoundResultEnum.WAIT
+        assert clicks == [100.0]
+
+    # 过冷却但不在主页面时不盲点。
+    clock[0] = 103.1
+    state['main'] = False
+    assert op.open_decode_center().result == OperationRoundResultEnum.WAIT
+    assert clicks == [100.0]
+
+    # 过冷却且确认在主页面才允许第二次点击。
+    state['main'] = True
+    clock[0] = 103.2
+    assert op.open_decode_center().result == OperationRoundResultEnum.WAIT
+    assert clicks == [100.0, 103.2]
+
+    # 第二次点击后的冷却内不点，超过上限后过冷却也不再点。
+    clock[0] = 104.5
+    assert op.open_decode_center().result == OperationRoundResultEnum.WAIT
+    assert clicks == [100.0, 103.2]
+    clock[0] = 106.3
+    assert op.open_decode_center().result == OperationRoundResultEnum.WAIT
+    assert clicks == [100.0, 103.2]
+
+
+def _slot_view_finder(state: dict[str, bool]):
+    ok = OperationRoundResult(result=OperationRoundResultEnum.SUCCESS)
+    miss = OperationRoundResult(result=OperationRoundResultEnum.RETRY)
+
+    def find(_frame, screen: str, name: str):
+        if state['slot'] and screen == '贝果-解算中心' and name in ('筛选', '数据金专购', '一键填充'):
+            return ok
+        if state['center'] and screen == '贝果-解算中心' and name in ('标题', '存盘合成出售'):
+            return ok
+        if state['warehouse'] and screen == '贝果-存盘仓库' and name == '标题':
+            return ok
+        return miss
+
+    return find, ok, miss
+
+
+@pytest.mark.parametrize(('node', 'after_esc', 'expected'), [
+    ('prepare_navigation', 'center', '已在解算中心'),
+    ('open_decode_center', 'center', '已打开解算中心'),
+    ('return_to_hub', 'main', '无可合成的高速迷宫存盘'),
+])
+def test_slot_view_exits_with_esc_and_resumes(disk_op, monkeypatch, node, after_esc, expected) -> None:
+    """三个入口遇到无标题栏槽位视图时按一次 ESC 退出并接续正常流程。"""
+    op = disk_op
+    clock = [100.0]
+    monkeypatch.setattr('bagel.operation.craft_disk.time.monotonic', lambda: clock[0])
+    state = {'slot': True, 'center': False, 'warehouse': False, 'main': False}
+    find, _, miss = _slot_view_finder(state)
+    op.round_by_find_area = find
+    op._at_main_page = lambda: state['main']
+    op.round_by_find_and_click_area = lambda *_args: miss
+    esc_calls = []
+
+    def press(key, **kwargs):
+        esc_calls.append((key, kwargs))
+        state['slot'] = False
+        if after_esc == 'center':
+            state['center'] = True
+        else:
+            state['main'] = True
+
+    op.ctx.controller.btn_press = Mock(side_effect=press)
+    result = getattr(op, node)()
+    assert result.result == OperationRoundResultEnum.WAIT
+    assert result.status == '已按ESC退出解算槽位视图'
+    assert esc_calls == [('esc', {'press_time': 0.1})]
+
+    result = getattr(op, node)()
+    assert result.is_success and result.status == expected
+    assert op._slot_view_esc == 0 and op._slot_view_esc_at is None
+
+
+def test_slot_view_esc_cooldown_and_limit(disk_op, monkeypatch) -> None:
+    """ESC 冷却内不连按，达到次数上限且过冷却仍停留在槽位视图时明确失败。"""
+    op = disk_op
+    clock = [100.0]
+    monkeypatch.setattr('bagel.operation.craft_disk.time.monotonic', lambda: clock[0])
+    state = {'slot': True, 'center': False, 'warehouse': False, 'main': False}
+    find, _, miss = _slot_view_finder(state)
+    op.round_by_find_area = find
+    op._at_main_page = lambda: state['main']
+    op.round_by_find_and_click_area = lambda *_args: miss
+    presses = []
+    op.ctx.controller.btn_press = Mock(side_effect=lambda *args, **kwargs: presses.append(clock[0]))
+
+    result = op.prepare_navigation()
+    assert result.result == OperationRoundResultEnum.WAIT
+    assert result.status == '已按ESC退出解算槽位视图'
+    assert len(presses) == 1
+
+    clock[0] = 101.0
+    result = op.prepare_navigation()
+    assert result.result == OperationRoundResultEnum.WAIT
+    assert result.status == '等待退出解算槽位视图'
+    assert len(presses) == 1
+
+    clock[0] = 102.1
+    result = op.prepare_navigation()
+    assert result.result == OperationRoundResultEnum.WAIT
+    assert result.status == '已按ESC退出解算槽位视图'
+    assert len(presses) == 2
+
+    clock[0] = 103.0
+    result = op.prepare_navigation()
+    assert result.result == OperationRoundResultEnum.WAIT
+    assert result.status == '等待退出解算槽位视图'
+    assert len(presses) == 2
+
+    clock[0] = 104.2
+    result = op.prepare_navigation()
+    assert result.is_fail and result.status == '无法退出解算中心槽位视图'
+    assert len(presses) == 2
+
+
+def test_slot_view_esc_counter_resets_after_normal_page(disk_op, monkeypatch) -> None:
+    """恢复到正常页面后重置槽位视图 ESC 计数，之后再次误入可立即按 ESC。"""
+    op = disk_op
+    clock = [100.0]
+    monkeypatch.setattr('bagel.operation.craft_disk.time.monotonic', lambda: clock[0])
+    state = {'slot': True, 'center': False, 'warehouse': False, 'main': False}
+    find, _, miss = _slot_view_finder(state)
+    op.round_by_find_area = find
+    op._at_main_page = lambda: state['main']
+    op.round_by_find_and_click_area = lambda *_args: miss
+    op.ctx.controller.btn_press = Mock()
+
+    assert op.prepare_navigation().status == '已按ESC退出解算槽位视图'
+    assert op._slot_view_esc == 1
+    state['slot'] = False
+    state['center'] = True
+    result = op.prepare_navigation()
+    assert result.is_success and result.status == '已在解算中心'
+    assert op._slot_view_esc == 0 and op._slot_view_esc_at is None
+
+    state['slot'] = True
+    state['center'] = False
+    result = op.prepare_navigation()
+    assert result.status == '已按ESC退出解算槽位视图'
+    assert op.ctx.controller.btn_press.call_count == 2
+
+
+def test_decode_slot_view_rejects_normal_pages_and_partial_match(disk_op) -> None:
+    """槽位视图须三项同时命中且排除正常解算中心、仓库、预览与获得弹窗。"""
+    op = disk_op
+    ok = OperationRoundResult(result=OperationRoundResultEnum.SUCCESS)
+    miss = OperationRoundResult(result=OperationRoundResultEnum.RETRY)
+    areas: dict[tuple[str, str], bool] = {}
+    op.round_by_find_area = lambda _frame, screen, name: ok if areas.get((screen, name)) else miss
+
+    # 正常解算中心：三项都在也因标题命中而不算槽位视图。
+    areas.clear()
+    areas.update({
+        ('贝果-解算中心', '标题'): True,
+        ('贝果-解算中心', '筛选'): True,
+        ('贝果-解算中心', '数据金专购'): True,
+        ('贝果-解算中心', '一键填充'): True,
+    })
+    assert not op._in_decode_slot_view()
+
+    # 存盘仓库：仓库标题命中即排除。
+    areas.clear()
+    areas.update({
+        ('贝果-存盘仓库', '标题'): True,
+        ('贝果-解算中心', '筛选'): True,
+        ('贝果-解算中心', '数据金专购'): True,
+        ('贝果-解算中心', '一键填充'): True,
+    })
+    assert not op._in_decode_slot_view()
+
+    # 只有「筛选」「数据金专购」不算。
+    areas.clear()
+    areas.update({('贝果-解算中心', '筛选'): True, ('贝果-解算中心', '数据金专购'): True})
+    assert not op._in_decode_slot_view()
+
+    areas[('贝果-解算中心', '一键填充')] = True
+    assert op._in_decode_slot_view()
+
+
+def test_normal_decode_center_path_has_no_extra_click_or_slot_check(disk_op) -> None:
+    """正常解算中心直接命中总览页，不触发槽位视图检查、不额外点击或按 ESC。"""
+    op = disk_op
+    ok = OperationRoundResult(result=OperationRoundResultEnum.SUCCESS)
+    op._gain_open = lambda: False
+    op._preview_open = lambda: False
+    op._in_disk_warehouse = lambda: False
+    op._in_decode_center = lambda: True
+    op._at_main_page = lambda: False
+    slot_checks = []
+    op._in_decode_slot_view = lambda: slot_checks.append(1) or False
+    op.round_by_find_and_click_area = Mock(return_value=ok)
+    op.ctx.controller.btn_press = Mock()
+
+    result = op.prepare_navigation()
+    assert result.is_success and result.status == '已在解算中心'
+    assert slot_checks == [] and op.round_by_find_and_click_area.call_count == 0
+
+    result = op.open_decode_center()
+    assert result.is_success and result.status == '已打开解算中心'
+    assert slot_checks == [] and op.round_by_find_and_click_area.call_count == 0
+
+    result = op.return_to_hub()
+    assert result.result == OperationRoundResultEnum.WAIT
+    assert result.status == '从解算中心返回主页面'
+    assert slot_checks == []
+    assert op.round_by_find_and_click_area.call_count == 1
+    assert op.ctx.controller.btn_press.call_count == 0
+
+
+def test_leave_sale_mode_throttles_repeated_cancel_clicks(disk_op, monkeypatch) -> None:
+    """退出出售模式时点击「取消出售」后冷却内不连点同坐标按钮。"""
+    op = disk_op
+    clock = [100.0]
+    monkeypatch.setattr('bagel.operation.craft_disk.time.monotonic', lambda: clock[0])
+    op.node_clicked = True
+    state = {'warehouse': True, 'sale': True}
+    op._gain_open = lambda: False
+    op._in_disk_warehouse = lambda: state['warehouse']
+    op._in_sale_mode = lambda: state['sale']
+    clicks = []
+
+    def click(_frame, screen, name):
+        assert (screen, name) == ('贝果-存盘仓库', '取消出售')
+        clicks.append(clock[0])
+        return op.round_success()
+
+    op.round_by_find_and_click_area = click
+
+    result = op.leave_sale_mode()
+    assert result.result == OperationRoundResultEnum.WAIT
+    assert result.status == '已取消出售，等待返回存盘仓库'
+    assert clicks == [100.0]
+    for elapsed in (0.5, 1.5, 2.5):
+        clock[0] = 100.0 + elapsed
+        result = op.leave_sale_mode()
+        assert result.result == OperationRoundResultEnum.WAIT
+        assert result.status == '等待退出出售模式'
+        assert clicks == [100.0]
+
+    # 页切换完成后，即使还在冷却窗口内也直接确认退出。
+    state['sale'] = False
+    clock[0] = 102.0
+    result = op.leave_sale_mode()
+    assert result.is_success
+    assert clicks == [100.0]
+
+    # 冷却结束后若仍在出售模式，可再次点击取消出售。
+    state['sale'] = True
+    clock[0] = 103.1
+    assert op.leave_sale_mode().result == OperationRoundResultEnum.WAIT
+    assert clicks == [100.0, 103.1]
+
+
+def test_click_warehouse_throttles_and_resets_for_new_node(disk_op, monkeypatch) -> None:
+    """点击存盘合成/出售后冷却内不连点；换到复用节点时旧时间戳不阻塞首次点击。"""
+    op = disk_op
+    clock = [100.0]
+    monkeypatch.setattr('bagel.operation.craft_disk.time.monotonic', lambda: clock[0])
+    clicks = []
+
+    def click(_frame, screen, name):
+        assert (screen, name) == ('贝果-解算中心', '存盘合成出售')
+        clicks.append(clock[0])
+        return op.round_success()
+
+    op.round_by_find_and_click_area = click
+    assert not op.node_clicked
+    result = op._click_warehouse()
+    assert result.result == OperationRoundResultEnum.WAIT
+    assert clicks == [100.0] and op.node_clicked
+
+    for elapsed in (0.5, 1.5, 2.9):
+        clock[0] = 100.0 + elapsed
+        result = op._click_warehouse()
+        assert result.result == OperationRoundResultEnum.WAIT
+        assert result.status == '等待进入迷宫存盘仓库'
+        assert clicks == [100.0]
+
+    clock[0] = 103.1
+    result = op._click_warehouse()
+    assert result.result == OperationRoundResultEnum.WAIT
+    assert clicks == [100.0, 103.1]
+
+    # 新节点重置 node_clicked 后，紧接着的首次点击不被上个节点的冷却挡住。
+    op.node_clicked = False
+    clock[0] = 103.2
+    result = op._click_warehouse()
+    assert result.result == OperationRoundResultEnum.WAIT
+    assert clicks == [100.0, 103.1, 103.2]
+
+    clock[0] = 103.3
+    result = op._click_warehouse()
+    assert result.result == OperationRoundResultEnum.WAIT
+    assert clicks == [100.0, 103.1, 103.2]
+
+
 def test_settle_counts_kept_s_disks_across_all_modes(monkeypatch: pytest.MonkeyPatch) -> None:
     """safe 保留计入/售出不计入、关闭自动出售只读计数、warehouse 只读计数及异常安全降级。"""
     from bagel.defs import SELL_DISK, SELL_MODE_SAFE, SELL_MODE_WAREHOUSE
