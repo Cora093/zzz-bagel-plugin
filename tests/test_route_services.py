@@ -77,6 +77,39 @@ def test_invalid_marker_status(store, tmp_path, monkeypatch, marker):
         map_markers(store, '城郊幻境')
 
 
+@pytest.mark.parametrize(
+    ('update', 'message'),
+    [
+        ({'remove': 'y'}, '缺少'),
+        ({'extra': 1}, '多出'),
+        ({'kind': 'unknown'}, 'kind'),
+        ({'x': True}, 'x'),
+        ({'y': '10'}, 'y'),
+        ({'x': 4001}, 'x'),
+        ({'layer': '雅努斯幻境/Custom'}, 'layer'),
+        ({'layer': '城郊幻境/未登记'}, 'layer'),
+    ],
+)
+def test_invalid_marker_fields(store, tmp_path, monkeypatch, update, message):
+    marker = {
+        'kind': 'crates',
+        'layer': '城郊幻境/04_1',
+        'status': 'normal',
+        'x': 561,
+        'y': 479,
+    }
+    if 'remove' in update:
+        marker.pop(update['remove'])
+    else:
+        marker.update(update)
+    monkeypatch.setattr('bagel.route.map_markers.PLUGIN_DIR', tmp_path)
+    path = tmp_path / 'data/map_markers/城郊幻境.json'
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps([marker]), encoding='utf-8')
+    with pytest.raises(ValueError, match=message):
+        map_markers(store, '城郊幻境')
+
+
 def test_official_presets(store):
     config = BagelConfig(0, 'official')
     config.mode = 'rally'

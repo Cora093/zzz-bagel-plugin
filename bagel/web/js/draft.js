@@ -116,7 +116,12 @@ async function saveDraft() {
       const names = result.data.affected.map(item => item.name).join('\n');
       if (!await confirmAction('确认同步修改关联路线？',names,'确认保存')) return false;
       if (state.draft !== draft || draft.revision !== revision) return false;
-      result = await call('save',{...payload,confirm_impact:true});
+      const impactToken = result.data.impact_token;
+      result = await call('save',{...payload,confirm_impact:true,impact_token:impactToken});
+      if (result.ok && result.data?.needs_confirmation) {
+        notify('关联路线已变化，请重新确认保存', true);
+        return false;
+      }
     }
     if (!result.ok || state.draft !== draft) return false;
     if (draft.revision !== revision) {

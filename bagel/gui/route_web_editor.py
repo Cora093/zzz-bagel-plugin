@@ -45,6 +45,7 @@ from ..route.route_recorder import (
     BagelPointRecorder,
     is_foreground,
 )
+from ..route.route_schema import digest
 from ..route.route_store import (
     BagelRouteConfigError,
     BagelRouteStore,
@@ -713,6 +714,25 @@ class BagelRouteEditor(QObject):
                                         BagelRouteRef.from_json(args['segment']))
         return '已改用独立副本', ref
 
+    @staticmethod
+    def _impact_token(
+        route_id: str, points: list[BagelRoutePoint], affected: list[dict]
+    ) -> str:
+        return digest(
+            {
+                'route_id': route_id,
+                'points': [point.to_dict() for point in points],
+                'affected': [
+                    {
+                        'ref': item.get('ref'),
+                        'name': item.get('name'),
+                        'direct': item.get('direct', False),
+                    }
+                    for item in affected
+                ],
+            }
+        )
+
     @serialized
     def _cmd_save(self, args: dict[str, Any]) -> tuple[str, Any]:
         """保存自定义路线的节点草稿；默认路线由存储模块拒绝。"""
@@ -720,12 +740,21 @@ class BagelRouteEditor(QObject):
         if not isinstance(raw, list):
             raise ValueError('点位不是数组')
         points = [BagelRoutePoint.from_dict(item) for item in raw]
-        if args.get('confirm_impact') is not True:
-            ref = BagelRouteRef('custom', str(args['route_id']))
-            affected = route_edit.affected_routes(self.store, ref)
-            if affected:
-                return '', {'needs_confirmation': True, 'affected': affected}
-        route = self.store.save_custom_route(str(args['route_id']), points)
+        route_id = str(args['route_id'])
+        ref = BagelRouteRef('custom', route_id)
+        affected = route_edit.affected_routes(self.store, ref)
+        if affected:
+            token = self._impact_token(route_id, points, affected)
+            if (
+                args.get('confirm_impact') is not True
+                or args.get('impact_token') != token
+            ):
+                return '', {
+                    'needs_confirmation': True,
+                    'affected': affected,
+                    'impact_token': token,
+                }
+        route = self.store.save_custom_route(route_id, points)
         log.info('贝果路线「%s」已保存 %s 点', route.name, len(points))
         return f'已保存「{route.name}」· {len(points)} 点', None
 

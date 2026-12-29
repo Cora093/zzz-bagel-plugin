@@ -12,6 +12,7 @@ from bagel.route.route_pack import (
     MAX_PACK_BYTES,
     export_pack,
     import_pack,
+    preview_pack,
     validate_pack,
 )
 from bagel.route.route_presets import PRIVATE_KEYS, PresetStore
@@ -318,6 +319,170 @@ def test_pack_graph(store, tmp_path):
     assert not set(copies) & set(imported)
     assert len(dest.load_assets().resolve(copies[-1]).points) == 3
     assert not dest.settings_path.exists()
+
+
+def edit_pack(raw, change):
+    data = json.loads(raw)
+    change(data)
+    data['hash'] = digest(data['payload'])
+    return json.dumps(data, ensure_ascii=False)
+
+
+def test_pack_overwrite_rejects_active_route(store, empty_work_dir):
+    default = store.load_route(BagelRouteRef('default', '录像店-默认'))
+    route = store.create_custom_route(
+        '正在使用路线', default.spawn_id, points=list(default.points)
+    )
+    store.set_active_route(route.spawn_id, route.ref)
+    raw = export_pack(store, [route.ref], pack_id='active', name='启用路线')
+    changed = edit_pack(
+        raw,
+        lambda data: data['payload']['routes'][0]['points'][-1].update(x=500),
+    )
+    preview = preview_pack(store, changed)
+    assert any(item['name'] == '正在使用路线' for item in preview['affected_active'])
+    before = store.load_route(route.ref).to_dict()
+    with pytest.raises(ValueError, match='启用.*另存副本'):
+        import_pack(store, changed, conflict='overwrite')
+    assert store.load_route(route.ref).to_dict() == before
+    assert store.load_catalog().is_active(store.load_route(route.ref))
+
+
+def test_pack_overwrite_shared_anchor_keeps_external_route(store, empty_work_dir):
+    anchors, chain, first, last = make_chain(store)
+    external = last.copy()
+    external.route_id, external.name = 'custom_external', '其他共享路线'
+    external.anchors = {'start': 'mid', 'end': 'end'}
+    store.save_chains(anchors, [chain], [external])
+    raw = export_pack(
+        store,
+        [BagelRouteRef('custom', 'chain', 'chain')],
+        pack_id='shared',
+        name='共享锚点',
+    )
+
+    def move_mid(data):
+        for anchor in data['payload']['anchors']:
+            if anchor['id'] == 'mid':
+                anchor['x'] = 942
+        for route in data['payload']['routes']:
+            for point in route['points']:
+                if point['x'] == 842:
+                    point['x'] = 942
+
+    changed = edit_pack(raw, move_mid)
+    preview = preview_pack(store, changed)
+    assert any(
+        item['kind'] == 'route' and item['name'] == '其他共享路线'
+        for item in preview['affected_external_routes']
+    )
+    before_route = store.load_route(external.ref).to_dict()
+    before_anchors = store.load_assets().anchors
+    with pytest.raises(ValueError, match='包外.*另存副本'):
+        import_pack(store, changed, conflict='overwrite')
+    assert store.load_route(external.ref).to_dict() == before_route
+    assert store.load_assets().anchors == before_anchors
+    imported = import_pack(store, changed, conflict='rename')
+    assert imported
+    assert store.load_route(external.ref).to_dict() == before_route
+    assert store.load_route(external.ref).points[0].x == 842
+
+
+def test_pack_skip_does_not_write_orphan_anchor(store, tmp_path, empty_work_dir):
+    make_chain(store)
+    raw = export_pack(
+        store,
+        [BagelRouteRef('custom', 'chain', 'chain')],
+        pack_id='orphan',
+        name='锚点',
+    )
+    dest = BagelRouteStore(None, tmp_path / 'dest')
+    imported = import_pack(dest, raw)
+    assert len(imported) == 3
+    before_chains = dest.chains_path.read_bytes()
+    before_anchors = dest.load_assets().anchors
+
+    def replace_anchor(data):
+        for anchor in data['payload']['anchors']:
+            if anchor['id'] == 'mid':
+                anchor['id'] = 'mid_new'
+                anchor['name'] = 'mid_new'
+        for route in data['payload']['routes']:
+            for side in ('start', 'end'):
+                if route['anchors'][side] == 'mid':
+                    route['anchors'][side] = 'mid_new'
+        for item in data['payload']['chains']:
+            for side in ('start', 'end'):
+                if item['anchors'].get(side) == 'mid':
+                    item['anchors'][side] = 'mid_new'
+
+    changed = edit_pack(raw, replace_anchor)
+    skipped = import_pack(dest, changed, conflict='skip')
+    assert skipped == [] and len(skipped.skipped) == 3
+    assert dest.chains_path.read_bytes() == before_chains
+    assert dest.load_assets().anchors == before_anchors
+    assert 'mid_new' not in dest.load_assets().anchors
+
+
+def test_pack_chain_name_limit_and_cross_type_collision(
+    store, tmp_path, empty_work_dir
+):
+    make_chain(store)
+    raw = export_pack(
+        store,
+        [BagelRouteRef('custom', 'chain', 'chain')],
+        pack_id='names',
+        name='名称',
+    )
+    long_name = edit_pack(
+        raw,
+        lambda data: data['payload']['chains'][0].update(name='长' * 41),
+    )
+    with pytest.raises(ValueError, match='40'):
+        validate_pack(store, long_name)
+    with pytest.raises(ValueError, match='40'):
+        import_pack(store, long_name)
+    cross = edit_pack(
+        raw,
+        lambda data: data['payload']['chains'][0].update(name='重名测试'),
+    )
+    defaults = BagelRouteRef('default', '录像店-默认')
+
+    renamed = BagelRouteStore(None, tmp_path / 'renamed')
+    renamed.copy_route(defaults, '重名测试')
+    result = import_pack(renamed, cross, conflict='rename')
+    chain_ref = next(ref for ref in result.imported if ref.kind == 'chain')
+    chain = next(
+        item for item in renamed.load_assets().chains if item['id'] == chain_ref.route_id
+    )
+    assert chain['name'] != '重名测试' and len(chain['name']) <= 40
+    names = [route.name for route in renamed.load_assets().all_routes()]
+    assert len(names) == len(set(names))
+
+    skipped_store = BagelRouteStore(None, tmp_path / 'skipped')
+    skipped_store.copy_route(defaults, '重名测试')
+    skipped = import_pack(skipped_store, cross, conflict='skip')
+    assert any(ref.kind == 'chain' for ref in skipped.skipped)
+    assert skipped_store.load_assets().chains == []
+
+    rejected = BagelRouteStore(None, tmp_path / 'rejected')
+    rejected.copy_route(defaults, '重名测试')
+    with pytest.raises(ValueError, match='流程链名称'):
+        import_pack(rejected, cross, conflict='overwrite')
+
+
+def test_pack_survives_corrupt_settings(store, empty_work_dir):
+    route = store.load_assets().routes[0]
+    raw = export_pack(store, [route.ref], pack_id='corrupt', name='损坏配置')
+    store.settings_path.parent.mkdir(parents=True, exist_ok=True)
+    store.settings_path.write_text('active_routes: [', encoding='utf-8')
+    exported = export_pack(store, [route.ref], pack_id='corrupt2', name='仍可导出')
+    assert json.loads(exported)['payload']['routes']
+    preview = preview_pack(store, raw)
+    assert preview['affected_active'] == [] and preview['active_error']
+    imported = import_pack(store, raw, conflict='rename')
+    assert imported and imported.imported
+    assert store.settings_path.read_text(encoding='utf-8') == 'active_routes: ['
 
 
 def test_pack_guards(store):

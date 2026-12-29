@@ -6,13 +6,14 @@ from dataclasses import replace
 
 import pytest
 
-from bagel.route import route_store
+from bagel.route import route_edit, route_store
 from bagel.route.route_chains import validate_graph
 from bagel.route.route_model import (
     BagelRoute,
     BagelRoutePoint,
     BagelRouteRef,
     migrate_v2_to_v3,
+    validate_route_name,
 )
 from bagel.route.route_schema import check_id
 from bagel.route.route_store import BagelRouteStore
@@ -65,6 +66,42 @@ def test_upgrade(store, legacy):
     path.write_text(json.dumps(raw))
     store.rename_custom_route('custom_old', '改名')
     assert backup.read_bytes() == original
+
+
+@pytest.mark.parametrize('meta', [None, [], 'text', 12])
+def test_migrate_rejects_non_mapping_meta(legacy, meta):
+    with pytest.raises(ValueError, match='meta 必须为对象'):
+        migrate_v2_to_v3(dict(legacy, meta=meta))
+
+
+def test_corrupt_v2_meta_isolated_with_chinese_error(store, legacy):
+    store.custom_dir.mkdir()
+    path = store.custom_dir / 'custom_old.route.json'
+    path.write_text(json.dumps(dict(legacy, meta=None)), encoding='utf-8')
+    assets = store.load_assets()
+    assert all(route.source == 'default' for route in assets.routes)
+    assert any('旧路线 meta 必须为对象' in error for error in assets.errors)
+    assert not any('NoneType' in error for error in assets.errors)
+
+
+@pytest.mark.parametrize('name', [None, 123, {'name': 'bad'}, []])
+def test_validate_route_name_rejects_non_string(name):
+    with pytest.raises(ValueError, match='字符串'):
+        validate_route_name(name)
+
+
+@pytest.mark.parametrize('name', [None, 123])
+def test_save_chain_rejects_non_string_name(store, name):
+    _, chain, _, _ = make_chain(store)
+    with pytest.raises(ValueError, match='字符串'):
+        route_edit.save_chain(
+            store,
+            {
+                'ref': BagelRouteRef('custom', 'chain', 'chain').to_dict(),
+                'name': name,
+                'segments': chain['segments'],
+            },
+        )
 
 
 @pytest.mark.parametrize('damage', ['empty', 'json', 'version', 'id', 'points'])

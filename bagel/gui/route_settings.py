@@ -243,10 +243,22 @@ class PackDialog(MessageBoxBase):
         scroll.setFixedHeight(min(390, max(180, parent.height() - 270)))
         contents = QWidget()
         column = QVBoxLayout(contents)
-        catalog = store.load_catalog(read_only=True)
+        catalog = store.load_assets()
+        try:
+            active_catalog = store.load_catalog(read_only=True)
+        except _ERRORS as error:
+            active_catalog = None
+            warning = CaptionLabel(
+                f'无法读取已启用路线：{error}。已默认不勾选，仍可导出或导入路线包。',
+                self,
+            )
+            warning.setWordWrap(True)
+            self.viewLayout.addWidget(warning)
         for route in catalog.all_routes():
             check = CheckBox(f'{route.map_id} · {route.name}', contents)
-            check.setChecked(catalog.is_active(route))
+            check.setChecked(
+                bool(active_catalog is not None and active_catalog.is_active(route))
+            )
             column.addWidget(check)
             self.entries.append((check, route.ref))
         scroll.setWidget(contents)
@@ -285,33 +297,71 @@ class PackDialog(MessageBoxBase):
                 raw = stream.read(4 * 1024 * 1024 + 1)
             pack = preview_pack(self.store, raw)
             preview = MessageBoxBase(self)
-            preview.widget.setMinimumWidth(460)
+            preview.widget.setMinimumWidth(480)
             preview.viewLayout.addWidget(StrongBodyLabel('路线包预览', preview))
             details = BodyLabel(preview)
             details.setTextFormat(Qt.TextFormat.PlainText)
             details.setWordWrap(True)
-            details.setText(f'{pack["name"]} · {pack["version"]}\n{"、".join(pack["map_ids"])}\n{pack["meta"].get("summary", "")}')
+            active_affected = pack.get('affected_active') or []
+            external_affected = pack.get('affected_external_routes') or []
+            protected_overwrite = bool(active_affected or external_affected)
+            conflicts = pack['conflicts']
+            lines = [
+                f'{pack["name"]} · {pack["version"]}',
+                '、'.join(pack['map_ids']),
+                pack['meta'].get('summary', ''),
+            ]
+            if pack.get('active_error'):
+                lines.append(f'提示：{pack["active_error"]}')
+            if active_affected:
+                lines.append(
+                    '覆盖会影响当前已启用的路线：'
+                    + '、'.join(item['name'] for item in active_affected)
+                )
+            if external_affected:
+                lines.append(
+                    '覆盖会影响包外共享路线：'
+                    + '、'.join(item['name'] for item in external_affected)
+                )
+            if protected_overwrite:
+                lines.append('请改选「另存副本」或「跳过」。')
+            if conflicts:
+                lines.append(f'发现 {len(conflicts)} 项冲突')
+                lines.extend(
+                    f'{item["name"]} → {item["existing_name"]}'
+                    for item in conflicts
+                )
+            details.setText('\n'.join(lines))
             scroll = ScrollArea(preview)
             scroll.setWidgetResizable(True)
-            scroll.setFixedHeight(220 if pack['conflicts'] else 100)
+            scroll.setFixedHeight(220 if conflicts else 100)
             scroll.setWidget(details)
             preview.viewLayout.addWidget(scroll)
-            strategy = ComboBox(preview)
-            if pack['conflicts']:
-                conflicts = pack['conflicts']
-                preview.viewLayout.addWidget(BodyLabel(f'发现 {len(conflicts)} 项冲突', preview))
-                names = '\n'.join(f'{item["name"]} → {item["existing_name"]}' for item in conflicts)
-                details.setText(f'{details.text()}\n{names}')
-                strategy.addItems(['另存副本', '覆盖自定义', '跳过'])
+            strategy = None
+            options = ['rename']
+            if conflicts:
+                preview.viewLayout.addWidget(
+                    BodyLabel(f'发现 {len(conflicts)} 项冲突', preview)
+                )
+                strategy = ComboBox(preview)
+                if protected_overwrite:
+                    options = ['rename', 'skip']
+                    strategy.addItems(['另存副本', '跳过'])
+                else:
+                    options = ['rename', 'overwrite', 'skip']
+                    strategy.addItems(['另存副本', '覆盖自定义', '跳过'])
                 strategy.setCurrentIndex(-1)
                 strategy.setPlaceholderText('请选择冲突处理方式')
                 preview.yesButton.setEnabled(False)
-                strategy.currentIndexChanged.connect(lambda index: preview.yesButton.setEnabled(index >= 0))
+                strategy.currentIndexChanged.connect(
+                    lambda index: preview.yesButton.setEnabled(index >= 0)
+                )
                 preview.viewLayout.addWidget(strategy)
             preview.yesButton.setText('确认导入')
             if not preview.exec():
                 return
-            conflict = ('rename', 'overwrite', 'skip')[max(0, strategy.currentIndex())]
+            index = strategy.currentIndex() if strategy is not None else -1
+            conflict = options[index] if index >= 0 else 'rename'
             import_pack(self.store, raw, conflict=conflict)
             self.imported = True
             self.accept()

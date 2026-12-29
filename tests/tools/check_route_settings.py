@@ -1,25 +1,36 @@
 """在独立事件循环中点击真实设置页和确认按钮。"""
 
+import json
 import sys
 from copy import deepcopy
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from one_dragon.utils import os_utils
 
 from bagel.config import BagelConfig
 from bagel.route.route_model import BagelRouteRef
+from bagel.route.route_pack import export_pack, import_pack, preview_pack
 from bagel.route.route_presets import PRIVATE_KEYS
+from bagel.route.route_schema import digest
+from bagel.route.route_store import BagelRouteStore
 
 
 def check(work: Path, theme: str) -> None:
     os_utils.set_work_dir(work)
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication
-    from qfluentwidgets import MessageBox, Theme, setTheme
+    from PySide6.QtWidgets import QApplication, QFileDialog
+    from qfluentwidgets import (
+        CaptionLabel,
+        ComboBox,
+        MessageBox,
+        MessageBoxBase,
+        Theme,
+        setTheme,
+    )
 
-    from bagel.gui.route_settings import BuyConfirmation
+    from bagel.gui.route_settings import BuyConfirmation, PackDialog
     from bagel.gui.setting_interface import BagelSettingInterface
 
     a = BagelConfig(0, 'alpha')
@@ -125,6 +136,72 @@ def check(work: Path, theme: str) -> None:
         assert page._page_stack.isEnabled() and page.blueprint_priority.isEnabled()
         assert not settings.isEnabled() and '损坏' in settings.description.text()
         assert path.read_bytes() == b'presets: ['
+
+        # route_settings.yml 损坏时路线包对话框仍能打开并提示，导出/预览可用。
+        corrupt_store = BagelRouteStore(None, work / 'pack-corrupt')
+        corrupt_store.settings_path.parent.mkdir(parents=True, exist_ok=True)
+        corrupt_store.settings_path.write_text('active_routes: [', encoding='utf-8')
+        exported = export_pack(
+            corrupt_store,
+            [BagelRouteRef('default', '录像店-默认')],
+            pack_id='corrupt',
+            name='损坏配置',
+        )
+        assert preview_pack(corrupt_store, exported)['active_error']
+        pack_dialog = PackDialog(corrupt_store, page)
+        assert pack_dialog.entries
+        assert not any(check.isChecked() for check, _ in pack_dialog.entries)
+        warnings = [label.text() for label in pack_dialog.findChildren(CaptionLabel)]
+        assert any('无法读取已启用路线' in text for text in warnings)
+        pack_dialog.close()
+        pack_dialog.deleteLater()
+        drain()
+
+        # 覆盖已启用路线时服务端拒绝，Qt 预览不提供「覆盖自定义」选项。
+        impact_store = BagelRouteStore(None, work / 'pack-impact')
+        source = impact_store.load_route(BagelRouteRef('default', '录像店-默认'))
+        custom = impact_store.copy_route(source.ref, '启用自定义路线')
+        impact_store.set_active_route(custom.spawn_id, custom.ref)
+        raw = export_pack(
+            impact_store, [custom.ref], pack_id='impact', name='覆盖影响'
+        )
+        data = json.loads(raw)
+        data['payload']['routes'][0]['points'][-1]['x'] = 500
+        data['hash'] = digest(data['payload'])
+        raw = json.dumps(data, ensure_ascii=False)
+        pack_file = work / 'impact.bagelpack.json'
+        pack_file.write_text(raw, encoding='utf-8')
+        assert preview_pack(impact_store, raw)['affected_active']
+        try:
+            import_pack(impact_store, raw, conflict='overwrite')
+        except ValueError as error:
+            assert '启用' in str(error) and '另存副本' in str(error)
+        else:
+            raise AssertionError('覆盖已启用路线应被拒绝')
+        impact_dialog = PackDialog(impact_store, page)
+        seen = []
+
+        def fake_exec(box):
+            combos = box.findChildren(ComboBox)
+            if combos:
+                seen.append(
+                    [combos[0].itemText(i) for i in range(combos[0].count())]
+                )
+            return 0
+
+        with (
+            patch.object(
+                QFileDialog,
+                'getOpenFileName',
+                return_value=(str(pack_file), ''),
+            ),
+            patch.object(MessageBoxBase, 'exec', fake_exec),
+        ):
+            impact_dialog._import()
+        assert seen == [['另存副本', '跳过']]
+        impact_dialog.close()
+        impact_dialog.deleteLater()
+        drain()
     finally:
         page.hide()
         page.close()

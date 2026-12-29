@@ -800,6 +800,8 @@ def migrate_v2_to_v3(raw_dict: dict) -> dict:
     else:
         check_id(spawn_id)
     meta = data.get('meta', {})
+    if not isinstance(meta, dict):
+        raise ValueError('旧路线 meta 必须为对象')
     for old, new in [('started_at', 'created_at'), ('ended_at', 'updated_at')]:
         if data.get(old):
             meta[new] = data[old]
@@ -820,8 +822,10 @@ def validate_route_name(name: str) -> str:
     """校验路线显示名称并去掉首尾空白。
 
     Raises:
-        ValueError: 名称为空或过长。
+        ValueError: 名称不是字符串、为空或过长。
     """
+    if not isinstance(name, str):
+        raise ValueError('路线名称必须为字符串')
     name = name.strip()
     if not name:
         raise ValueError('路线名称不能为空')

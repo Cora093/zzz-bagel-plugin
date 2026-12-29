@@ -867,10 +867,19 @@ def test_editor_asset_services(qt_app, isolated_ctx):
         segment = next(r for r in request('state')['routes'] if r['ref'] == result['ref'])
         segment['points'][1]['note'] = '联动测试'
         save = {'route_id': segment['route_id'], 'points': segment['points']}
-        assert post('routes/save', save)['needs_confirmation']
+        first = request('routes/save', save)
+        assert first['ok'] and first['data']['needs_confirmation']
+        token = first['data']['impact_token']
+        assert token
         before = next(r for r in request('state')['routes'] if r['ref'] == result['ref'])
         assert before['points'][1].get('note') != '联动测试'
-        post('routes/save', dict(save, confirm_impact=True))
+        forged = request('routes/save', dict(save, confirm_impact=True))
+        assert forged['ok'] and forged['data']['needs_confirmation']
+        wrong = request('routes/save', dict(save, confirm_impact=True, impact_token='bad'))
+        assert wrong['ok'] and wrong['data']['needs_confirmation']
+        still = next(r for r in request('state')['routes'] if r['ref'] == result['ref'])
+        assert still['points'][1].get('note') != '联动测试'
+        post('routes/save', dict(save, confirm_impact=True, impact_token=token))
         after = next(r for r in request('state')['routes'] if r['ref'] == result['chain'])
         assert after['points'][2]['note'] == '联动测试'
         edit = {'name': '分段路线', 'ref': result['chain'], 'segments': chain['segments']}

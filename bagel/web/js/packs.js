@@ -32,13 +32,27 @@ export function packs() {
 }
 
 function preview(raw,pack) {
-  const conflicts = pack.conflicts.map(c => `<p>${esc(c.name)} → ${esc(c.existing_name)}</p>`).join('');
+  const conflicts = (pack.conflicts || []).map(c => `<p>${esc(c.name)} → ${esc(c.existing_name)}</p>`).join('');
+  const affectedActive = pack.affected_active || [];
+  const affectedExternal = pack.affected_external_routes || [];
+  const protectedOverwrite = affectedActive.length > 0 || affectedExternal.length > 0;
+  const impact = [
+    pack.active_error ? `<p>无法读取已启用路线：${esc(pack.active_error)}</p>` : '',
+    affectedActive.length ? `<p><strong>覆盖会影响当前已启用的路线：</strong>${affectedActive.map(item => esc(item.name)).join('、')}</p>` : '',
+    affectedExternal.length ? `<p><strong>覆盖会影响包外共享路线：</strong>${affectedExternal.map(item => esc(item.name)).join('、')}</p>` : '',
+    protectedOverwrite ? '<p>请改选「另存副本」或「跳过」。</p>' : ''
+  ].join('');
+  const needsChoice = !!(pack.needs_choice || (pack.conflicts && pack.conflicts.length));
+  const policies = protectedOverwrite
+    ? '<option value="rename">另存副本</option><option value="skip">跳过</option>'
+    : '<option value="rename">另存副本</option><option value="overwrite">覆盖自定义</option><option value="skip">跳过</option>';
   form('路线包预览', `<h3>${esc(pack.name)} · ${esc(pack.version)}</h3>
     <p>${esc(pack.map_ids.join('、'))} · ${esc(pack.meta.author || '')}</p><p>${esc(pack.meta.summary || '')}</p>
+    ${impact}
     ${conflicts ? `<strong>发现 ${pack.conflicts.length} 项冲突</strong><section class="choices">${conflicts}</section>` : ''}
-    ${pack.needs_choice ? `<label>应用到以上冲突<select required name="conflict"><option value="">请选择</option>
-      <option value="rename">另存副本</option><option value="overwrite">覆盖自定义</option><option value="skip">跳过</option></select></label>` : ''}`,
-    pack.needs_choice ? '确认导入' : '继续导入', async values => {
+    ${needsChoice ? `<label>应用到以上冲突<select required name="conflict"><option value="">请选择</option>
+      ${policies}</select></label>` : ''}`,
+    needsChoice ? '确认导入' : '继续导入', async values => {
       const result = await call('import',{raw,conflict:values.get('conflict') || undefined});
       if (!result.ok) return false;
       const data = result.data;

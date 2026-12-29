@@ -265,9 +265,10 @@ $('locate').onclick = async () => {
   bar.hidden = false;
   bar.innerHTML = '<strong></strong><button id="place">插入新点</button><button id="move">移动选中点</button><button>取消</button>';
   bar.firstChild.textContent = shortLayer(p.layer) + ' · ' + p.x + ', ' + p.y;
-  $('place').disabled = !canEdit();
+  $('place').disabled = !canEdit() || !draft;
   if (!draft?.points.length) $('place').textContent = '落第 1 起点';
   $('place').onclick = () => {
+    if (!canEdit() || !draft) return;
     const index = draft.points[state.selectedPoint] ? state.selectedPoint : draft.points.length-1;
     insertPointAfter(index,p.x,p.y,p.layer);
     bar.hidden = true;
