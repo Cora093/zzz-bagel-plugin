@@ -17,6 +17,7 @@ from ..defs import (
 )
 from ..red_items import inspect_warehouse
 from ..red_items.recognition import card_top
+from ..red_items.warehouse import WarehouseNotRestored
 from ..vision import screen
 from ..vision.sale_preview import (
     PlannedSaleSlot,
@@ -265,12 +266,21 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
             if self.red_name_attempt is not None:
                 try:
                     self.red_names = inspect_warehouse(self.ctx, self.red_name_attempt)
+                except WarehouseNotRestored as exc:
+                    self.red_names = exc.rows
+                    return self.round_fail(str(exc))
                 except Exception as exc:
                     log.warning('贝果未能读取红色贵重物品名称，继续结算：%s', exc)
                 # 读取会开关详情卡，旧画面不能用于出售或入仓。
                 return self.round_wait('重新核对结算仓库', wait=0.2)
-        if self.red_name_attempt is not None and card_top(self.last_screenshot) is not None:
-            return self.round_retry('等待物品详情关闭', wait=0.5)
+        if self.red_name_attempt is not None:
+            if card_top(self.last_screenshot) is not None:
+                return self.round_retry('等待物品详情关闭', wait=0.5)
+            if self.red_names:
+                # 入仓会直接读取这个区域，详情卡关闭动画结束前不能把旧帧当作基线。
+                header = screen.read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量')
+                if screen.parse_capacity_pair(header) is None:
+                    return self.round_retry('读名后等待仓库数量恢复', wait=0.5)
         if batch:
             return self.round_success('跳过出售')
         if not self.auto_clean:
