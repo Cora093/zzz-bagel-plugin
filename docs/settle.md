@@ -79,9 +79,9 @@
 
 仅正式入场且开启读名时，`BagelSettleWarehouse` 在首次出售或入仓前保存通知截图。两种出售模式都先等待结算提示消失并确认仓库就绪，启动转存和仓满重试不重复读名。读名后重新截屏，详情卡仍在时不执行出售或搬运。
 
-`bagel/red_items/` 在通知开启、游戏前台且任务运行时检查左栏。底色为 Z 且角标为贵重物品的完整格才会单击。通过选中框确认格位，按红色详情卡上沿定位类别和标题。两帧简中 OCR 读数一致且匹配唯一全名才采用，骸影和蓝图跳过。物品名参考[物品目录](https://github.com/dotty77/dukezzz-pages-test/blob/codex/pages-test/docs/item-catalog.json)和[红色藏品表](https://github.com/R0smontis/ok-zzz/blob/bcad673fa2b3e4cf82fdf18fba5575c9afb57124/assets/game_data/bagel/red_collection.yml)。
+`bagel/red_items/` 在通知开启、游戏前台且任务运行时检查左栏。底色为 Z 且角标为贵重物品的完整格才会单击。通过选中框确认格位，按红色详情卡上沿定位类别和标题。选框兼容亮黄与黄绿色，四边必须完整且只有一个格子被选中。低置信度的唯一完整名称会对原图放大补读，补读与首读同名且置信度达 0.90 才保留。两帧简中 OCR 读数一致且匹配唯一全名才采用，骸影和蓝图跳过。物品名参考[物品目录](https://github.com/dotty77/dukezzz-pages-test/blob/codex/pages-test/docs/item-catalog.json)和[红色藏品表](https://github.com/R0smontis/ok-zzz/blob/bcad673fa2b3e4cf82fdf18fba5575c9afb57124/assets/game_data/bagel/red_collection.yml)。
 
-首次打开等待 0.45 秒。读不到时关闭详情，确认页面和候选格未改变后再打开一次，等待 0.60 秒。失焦、暂停或画面改变时中断交互。仍未识别的格保留「未识别」，仅在本机保存诊断 JSON 和可用的详情区域截图。不会自动翻页或点击右侧库存。
+首次打开等待 0.45 秒。读不到时关闭详情，确认页面和候选格未改变后再打开一次，等待 0.60 秒。失焦、暂停或画面改变时中断交互。仍未识别的格保留「未识别」，仅在本机保存诊断 JSON 和可用的详情区域截图。不会自动翻页或点击右侧库存。关闭详情后若复核失败或遇到异常，保留本局已读名称，停止结算，防止沿用旧画面出售或入仓。
 
 ## 入仓核验
 
