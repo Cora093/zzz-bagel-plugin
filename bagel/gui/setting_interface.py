@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
+    CheckBox,
     FluentIcon,
     FluentIconBase,
     HyperlinkButton,
@@ -40,6 +41,7 @@ from qfluentwidgets import (
     InfoBar,
     InfoBarIcon,
     InfoBarPosition,
+    LineEdit,
     MessageBox,
     MessageBoxBase,
     PopUpAniStackedWidget,
@@ -110,6 +112,7 @@ from ..defs import (
     STOP_MODE_DURATION,
     STOP_MODE_OFF,
 )
+from ..red_items.names import NAMES
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
 from .setting_widgets import (
     WARN_TEXT_COLORS,
@@ -187,6 +190,94 @@ def _confirm_feedback(parent: QWidget) -> None:
     dialog.deleteLater()
     if accepted:
         QDesktopServices.openUrl(QUrl(usage.ISSUES_URL))
+
+
+class _WatchDialog(MessageBoxBase):
+    """搜索仅改变显示范围，保存时提交全部勾选项。"""
+
+    def __init__(self, parent: QWidget, names: list[str]) -> None:
+        """沿用读名用的物品表，按窗口宽度排成一到三列。"""
+        super().__init__(parent)
+        width = min(790, max(350, parent.width() - 64))
+        self.widget.setFixedWidth(width)
+        self._columns = max(1, (width - 70) // 235)
+        heading = QHBoxLayout()
+        heading.addWidget(SubtitleLabel('关注 Z 级贵重物品', self))
+        self.count = BodyLabel(self)
+        heading.addStretch(1)
+        heading.addWidget(self.count)
+        self.viewLayout.addLayout(heading)
+
+        tools = QHBoxLayout()
+        self.search = LineEdit(self)
+        self.search.setPlaceholderText('搜索物品名称')
+        self.search.setClearButtonEnabled(True)
+        tools.addWidget(self.search, 1)
+        for label, state in (('全选', True), ('全不选', False)):
+            button = PushButton(label, self)
+            button.setToolTip(f'{label}对全部物品生效，包括搜索隐藏的物品')
+            button.clicked.connect(lambda _checked=False, checked=state: self._select_all(checked))
+            tools.addWidget(button)
+        self.viewLayout.addLayout(tools)
+
+        self.scroll = ScrollArea(self)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setFixedHeight(max(160, min(460, parent.height() - 260)))
+        body = QWidget(self.scroll)
+        self.grid = QGridLayout(body)
+        self.grid.setContentsMargins(0, 4, 14, 4)
+        self.grid.setSpacing(10)
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        for col in range(self._columns):
+            self.grid.setColumnStretch(col, 1)
+        self.boxes: dict[str, CheckBox] = {}
+        for name in NAMES:
+            box = CheckBox(name, body)
+            box.setChecked(name in names)
+            box.toggled.connect(self._update_count)
+            self.boxes[name] = box
+        self.empty = CaptionLabel('没有匹配的物品', body)
+        self.scroll.setWidget(body)
+        self.scroll.enableTransparentBackground()
+        self.viewLayout.addWidget(self.scroll)
+        self.yesButton.setText('保存')
+        self.cancelButton.setText('取消')
+        self.search.textChanged.connect(self._filter)
+        self._filter('')
+        self._update_count()
+
+    def selected_names(self) -> list[str]:
+        """获取勾选项，含搜索暂时隐藏的物品。"""
+        return [name for name, box in self.boxes.items() if box.isChecked()]
+
+    def _update_count(self) -> None:
+        self.count.setText(f'已关注 {len(self.selected_names())} / {len(NAMES)}')
+
+    def _select_all(self, checked: bool) -> None:
+        for box in self.boxes.values():
+            with QSignalBlocker(box):
+                box.setChecked(checked)
+        self._update_count()
+
+    def _filter(self, query: str) -> None:
+        """略过间隔号、括号和书名号；空格分隔的关键词同时匹配。"""
+        terms = [re.sub(r'\W', '', term).casefold() for term in query.split()]
+        while self.grid.count():
+            self.grid.takeAt(0).widget().hide()
+        index = 0
+        for name, box in self.boxes.items():
+            key = re.sub(r'\W', '', name).casefold()
+            if all(term in key for term in terms):
+                self.grid.addWidget(box, index // self._columns, index % self._columns)
+                box.show()
+                index += 1
+            else:
+                box.hide()
+        if not index:
+            self.grid.addWidget(self.empty, 0, 0, 1, self._columns)
+        self.empty.setVisible(not index)
+        self.scroll.verticalScrollBar().setValue(0)
 
 
 class _UsageDialog(MessageBoxBase):
@@ -891,9 +982,11 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         title = _KEY_NAMES['read_red_names']
         self.read_red_names: SettingSwitch = SettingSwitch(title, parent)
         self.read_red_names.state_changed.connect(self._refresh_summaries)
+        self.watch_button = PushButton('关注物品', parent)
+        self.watch_button.clicked.connect(self._edit_watched_names)
         names_card = _row_card(
-            FluentIcon.SEARCH, title, '在单局通知和任务汇总中列出物品名称，入仓前会多花几秒',
-            parent, [self.read_red_names],
+            FluentIcon.SEARCH, title, '列出红色贵重物品，命中关注时单独提醒，结束时一并汇总。读名需几秒',
+            parent, [self.watch_button, self.read_red_names],
         )
         return [self.stop_condition_card, self.sale_card, names_card]
 
@@ -1997,6 +2090,8 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         if self.config is None:
             return
         config = self.config
+        count = len(config.watched_red_names)
+        self.watch_button.setText(f'关注物品（{count}）' if count else '关注物品')
         enabled = config.auto_clean_warehouse is True
         craft_tag = f' · 满 {CRAFT_DISK_TRIGGER_COUNT} 盘自动管理' if config.auto_craft_disk is True else ''
         if enabled:
@@ -2073,6 +2168,19 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         for key in changed:
             setattr(config, key, STRATEGY_DEFAULTS[key])
         self.init_config()
+
+    def _edit_watched_names(self) -> None:
+        """仅在确认后写回打开弹窗时的账号与应用组。"""
+        config = self.config
+        if not self._config_loaded or config is None:
+            return
+        dialog = _WatchDialog(self.window(), config.watched_red_names)
+        try:
+            if dialog.exec() and self._config_loaded and self.config is config:
+                config.watched_red_names = dialog.selected_names()
+                self._refresh_summaries()
+        finally:
+            dialog.deleteLater()
 
     def _show_usage(self) -> None:
         """在主窗口内打开说明，不启动任何游戏操作。"""
