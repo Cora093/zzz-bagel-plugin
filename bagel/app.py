@@ -137,6 +137,7 @@ class BagelApp(ZApplication):
         )
         self.config: BagelConfig = config
         self.attempts: int = 0
+        self._last_watch_attempt: int = -1
         self.success_rounds: int = 0
         self.defeat_rounds: int = 0
         self.rounds_since_sell: int = 0
@@ -401,6 +402,23 @@ class BagelApp(ZApplication):
                 self.ctx.push_service.push_async(title=self.ctx.notify_config.title, content=content, image=image)
         except Exception:
             log.error('发送贝果每局通知失败', exc_info=True)
+            return
+        self._notify_watched_red_names(finished)
+
+    def _notify_watched_red_names(self, finished: BagelRound) -> None:
+        """沿用本局通知的发送资格，额外发送一条即时文字提醒，不附图、不入池。"""
+        try:
+            if finished.attempt <= self._last_watch_attempt or not finished.red_names:
+                return
+            if getattr(self.config, 'read_red_names', False) is not True:
+                return
+            content = notify.watched_text(finished)
+            if not content:
+                return
+            self._last_watch_attempt = finished.attempt
+            self.ctx.push_service.push_async(title=self.ctx.notify_config.title, content=content)
+        except Exception:
+            log.error('发送贝果关注物品提醒失败', exc_info=True)
 
     def _push_summary(self, summary: str) -> None:
         """任务结束推送收益摘要，按本应用的「应用」通知设置发送。
@@ -448,6 +466,7 @@ class BagelApp(ZApplication):
         super().handle_init()
         ensure_screens(self.ctx.screen_loader)
         self.attempts = 0
+        self._last_watch_attempt = -1
         self.success_rounds = 0
         self.rounds_since_sell = 0
         self.disks_since_craft = 0
@@ -1581,9 +1600,13 @@ class BagelApp(ZApplication):
                 sell_items=sell_items,
                 **extra_kwargs,
             )
-        result = op.execute()
-        if current is not None and current.red_names is None:
-            current.set_red_names(op.red_names)
+        try:
+            result = op.execute()
+        finally:
+            # 只开结束通知、手动停止和异常收尾时也要保留本局读数。
+            if current is not None and current.red_names is None:
+                watched = getattr(self.config, 'watched_red_names', ())
+                current.set_red_names(op.red_names, watched if isinstance(watched, (list, tuple)) else ())
         self._record_auction_settlement(op, result.success)
         if op.pre_deposit_screenshot is not None:
             self._round_settle_screenshot = op.pre_deposit_screenshot

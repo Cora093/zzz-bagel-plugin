@@ -114,6 +114,13 @@ def round_text(
     return '\n'.join(lines)
 
 
+def watched_text(finished: BagelRound) -> str:
+    """单局提醒与任务汇总使用同一份逐格命中记录。"""
+    if not finished.watch_hits:
+        return ''
+    return '🎉 获得关注物品！\n\n' + format_red_names(finished.watch_hits)
+
+
 def is_notified_outcome(outcome: str) -> bool:
     """只有成功局和失败局发每局通知；直接重开和未完成的局不发。"""
     return outcome in (OUTCOME_SUCCESS, OUTCOME_FAILED)

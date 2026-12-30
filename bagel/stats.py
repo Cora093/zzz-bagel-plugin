@@ -173,7 +173,7 @@ def format_red(counts: dict[str, int]) -> str:
 
 def format_red_names(names: Sequence[str]) -> str:
     """按格列出，保留同名物品，不显示件数。"""
-    return '/'.join(names) or '无'
+    return ' / '.join(names) or '无'
 
 
 @dataclass
@@ -216,7 +216,10 @@ class BagelRound:
     red_names: tuple[str, ...] | None = None
     """未开启或未进入结算为 None；确认没有红色贵重物品为空元组。"""
 
-    def set_red_names(self, names: tuple[str, ...] | None) -> None:
+    watch_hits: tuple[str, ...] = ()
+    """本局结算时命中的关注物品，不随以后修改名单而变化。"""
+
+    def set_red_names(self, names: tuple[str, ...] | None, watched: Sequence[str] = ()) -> None:
         """以结算页为准。无法确认画面时，只给本局已记账的红色贵重物品占位。"""
         if names is None:
             names = tuple(
@@ -224,6 +227,10 @@ class BagelRound:
                 if item.quality == QUALITY_RED and item.item_type == '贵重物品'
             )
         self.red_names = names
+        from .red_items.names import NAMES
+
+        chosen = set(NAMES).intersection(watched)
+        self.watch_hits = tuple(name for name in names if name in chosen)
 
 
 class BagelRunStats:
@@ -245,6 +252,7 @@ class BagelRunStats:
         """调查收益没读到的局数，不计入合计。"""
         self.red_totals: dict[str, int] = {}
         self.red_names: list[str] | None = None
+        self.watch_hits: list[str] = []
         self.sale_count: int = 0
         self.sale_coins: int = 0
         self.sale_unknown: int = 0
@@ -341,6 +349,7 @@ class BagelRunStats:
             if self.red_names is None:
                 self.red_names = []
             self.red_names.extend(current.red_names)
+            self.watch_hits.extend(current.watch_hits)
         for item_type, count in red.items():
             self.red_totals[item_type] = self.red_totals.get(item_type, 0) + count
         room = ''
@@ -380,6 +389,8 @@ class BagelRunStats:
         if self.finished_rounds:
             red = format_red_names(self.red_names) if self.red_names is not None else format_red(self.red_totals)
             lines.append(f'红色物品：{red}')
+            if self.red_names is not None:
+                lines.append(f'关注物品：{format_red_names(self.watch_hits)}')
         if rally and self._map_counts:
             lines.append('分图统计')
             for map_id in (*MAPS, None):

@@ -510,6 +510,27 @@ class BagelConfig(ApplicationConfig):
         self.update('read_red_names', value)
 
     @property
+    def watched_red_names(self) -> list[str]:
+        """按名称表顺序读取关注项。空列表不影响原有红色物品读名。"""
+        value = self.get('watched_red_names', [])
+        if not isinstance(value, list) or not value:
+            return []
+        from .red_items.names import NAMES
+
+        chosen = {name for name in value if isinstance(name, str)}
+        return [name for name in NAMES if name in chosen]
+
+    @watched_red_names.setter
+    def watched_red_names(self, value: list[str]) -> None:
+        """只保存可识别的 Z 级贵重物品，不改读名开关。"""
+        from .red_items.names import NAMES
+
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError('watched_red_names 必须是物品名称列表')
+        self._set_names_checked(value, NAMES, '关注物品')
+        self.update('watched_red_names', [name for name in NAMES if name in value])
+
+    @property
     def sell_mode(self) -> str:
         """出售模式：safe 仅卖本局安全箱物品和撤离奖励，warehouse 保留旧版批量出售。"""
         return self._text_mode('sell_mode', str(STRATEGY_DEFAULTS['sell_mode']))
