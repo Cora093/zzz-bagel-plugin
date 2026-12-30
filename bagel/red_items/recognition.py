@@ -37,19 +37,23 @@ def _build_index(names):
 _INDEX = _build_index(NAMES)
 
 
-def full_name(matches) -> str | None:
+def _match_title(matches, min_confidence, *, scale=1) -> str | None:
     pieces = []
     for result in sorted(matches, key=lambda result: result.x):
         text = result.data
         if not isinstance(text, str) or not text.strip():
             continue
         confidence = float(getattr(result, "confidence", 0))
-        if not math.isfinite(confidence) or confidence < MIN_CONFIDENCE:
+        if not math.isfinite(confidence) or confidence < min_confidence:
             return None
-        if pieces and abs(result.y + result.h / 2 - pieces[0][0]) > 12:
+        if pieces and abs(result.y + result.h / 2 - pieces[0][0]) > 12 * scale:
             return None
         pieces.append((result.y + result.h / 2, text))
     return _INDEX.get(_key("".join(text for _, text in pieces)))
+
+
+def full_name(matches) -> str | None:
+    return _match_title(matches, MIN_CONFIDENCE)
 
 
 EXCLUDED = "_excluded_"
@@ -69,17 +73,23 @@ def card_top(frame: MatLike) -> int | None:
     return tops[0] if len(tops) == 1 else None
 
 
-def selected(frame: MatLike, centers: tuple[Point, ...]) -> int | None:
-    """只接受一个完整的黄色选框。格心之外取样，忽略物品自身的颜色。"""
+def selection_hits(frame: MatLike, centers: tuple[Point, ...]) -> tuple[int, ...]:
+    """框色随动画在亮黄和黄绿间变化。四边分别取样，忽略格心和相邻格的单边。"""
     hits = []
     for i, p in enumerate(centers):
         x, y = p.x, p.y
         r, g, b = np.moveaxis(frame[y-65:y+64, x-55:x+54], 2, 0)
-        mask = (r > 170) & (g > 162) & (b < 100)
-        mask[10:-10, 9:-9] = False
-        if (mask.sum() > 1000 and mask[:, :9].sum() > 135
-                and mask[:, -9:].sum() > 135):
+        mask = (r > 120) & (g > 140) & (b < 100)
+        sides = (mask[10:-10, :9], mask[10:-10, -9:],
+                 mask[:10, 9:-9], mask[-10:, 9:-9])
+        counts = [side.sum() for side in sides]
+        if min(counts) > 135 and sum(counts) > 1000:
             hits.append(i)
+    return tuple(hits)
+
+
+def selected(frame: MatLike, centers: tuple[Point, ...]) -> int | None:
+    hits = selection_hits(frame, centers)
     return hits[0] if len(hits) == 1 else None
 
 
@@ -92,8 +102,11 @@ def read_card(ctx: ZContext, frame: MatLike, top: int, trace: dict | None = None
         return [{"文字": str(m.data or "")[:64], "置信度": round(float(m.confidence), 4)}
                 for m in parts]
 
-    def read(x1, y1, x2, y2):
-        return ctx.ocr_service.get_ocr_result_list(frame[top+y1:top+y2, x1:x2].copy())
+    def read(x1, y1, x2, y2, *, scale=1):
+        crop = frame[top+y1:top+y2, x1:x2].copy()
+        if scale > 1:
+            crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
+        return ctx.ocr_service.get_ocr_result_list(crop)
 
     tags = sorted(read(943, 48, 1073, 80), key=lambda m: m.x)
     trace["类别"] = record(tags)
@@ -101,7 +114,7 @@ def read_card(ctx: ZContext, frame: MatLike, top: int, trace: dict | None = None
     if not tags or not all(float(m.confidence) >= MIN_CONFIDENCE for m in tags):
         trace["原因"] = "类别置信度不足" if tags else "未读到类别"
         return None
-    if tag in ("骸影", "蓝图", "战术道具", "战术棱镜"):
+    if tag in ("骸影", "蓝图", "战术道具", "战术棱镜", "迷宫存盘", "数据存盘", "高速合成盘", "高速存盘"):
         trace["原因"] = "排除类别"
         return EXCLUDED
     if tag != "贵重物品":
@@ -110,13 +123,21 @@ def read_card(ctx: ZContext, frame: MatLike, top: int, trace: dict | None = None
     title = read(913, 5, 1171, 49)
     trace["名称"] = record(title)
     raw = "".join((m.data or "") for m in sorted(title, key=lambda m: m.x))
-    if _key(raw).startswith(("骸影", "蓝图")):
+    if _key(raw).startswith(("骸影", "蓝图", "高速迷宫存盘", "常规迷宫存盘", "高速存盘", "高速合成盘")):
         trace["原因"] = "排除标题"
         return EXCLUDED
     value = full_name(title)
     if not raw.strip():
         trace["原因"] = "未读到名称"
-    elif not all(float(m.confidence) >= MIN_CONFIDENCE for m in title):
+    elif any(not float(m.confidence) >= MIN_CONFIDENCE for m in title):
+        # 只有首读全文已经唯一命中标准名称，才允许核验同一帧的放大图。
+        candidate = _match_title(title, 0.0)
+        if candidate is not None:
+            reread = read(913, 5, 1171, 49, scale=2)
+            trace["名称放大补读"] = record(reread)
+            if _match_title(reread, MIN_CONFIDENCE, scale=2) == candidate:
+                trace["候选"] = candidate
+                return candidate
         trace["原因"] = "名称置信度不足"
     elif not value:
         trace["原因"] = "标题未匹配唯一完整名称"

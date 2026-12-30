@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 import cv2
@@ -14,7 +15,7 @@ from ..const import APP_ID
 from ..vision import item_vision, screen
 from ..vision.slots import WAREHOUSE_SAFE_CENTERS, safe_occupied_indices
 from .diagnostics import ReadTrace
-from .recognition import EXCLUDED, card_top, read_card, selected
+from .recognition import EXCLUDED, card_top, read_card, selected, selection_hits
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
@@ -25,6 +26,20 @@ _COLUMNS = tuple(p.x for p in WAREHOUSE_SAFE_CENTERS) + (787,)
 _UNKNOWN = '未识别'
 # 仓库与背包都有「安全箱」。用 F 放入仓库、ESC 返回研究站和未进入出售的底栏共同确认。
 _ANCHORS = ((190, 990, 445, 1060), (1600, 991, 1855, 1060), (1080, 890, 1220, 950))
+
+
+class WarehouseNotRestored(RuntimeError):
+    """已打开详情但无法确认仓库恢复。保留本局读数，禁止继续出售和入仓。"""
+
+    def __init__(self, rows: tuple[str, ...]) -> None:
+        super().__init__('读名后未确认仓库恢复，停止并保留现场')
+        self.rows = rows
+
+
+class _ReadStatus(Enum):
+    CONTINUE = auto()
+    STOP_READING = auto()
+    BLOCK_SETTLEMENT = auto()
 
 
 def _enabled(ctx: ZContext) -> bool:
@@ -138,86 +153,99 @@ def _observe(ctx, base, points, index, stamp, deadline, trace, attempt):
     return stamp, None, True
 
 
+def _capacity_ready(ctx: ZContext, frame: MatLike) -> bool:
+    text = screen.read_area(ctx, frame, '贝果-仓库', '仓库数量')
+    return screen.parse_capacity_pair(''.join(text.split())) is not None
+
+
 def _restore(ctx, base, points, index, stamp, deadline, attempt):
-    """最多点击一次空白处。未恢复原页面、黄框残留或格子改变时，禁止再点物品。"""
-    sample = _fresh(ctx, stamp, deadline)
-    if not sample:
-        attempt["复核"] = "无法获得新帧"
-        return None
-    stamp, frame = sample
-    if not _same_page(base, frame, opened=True):
-        attempt["复核"] = "界面变化"
-        return None
-    top, focus = card_top(frame), selected(frame, points)
-    if top is not None:
-        if focus != index or not _ready(ctx, deadline):
-            attempt["复核"] = "未确认目标卡片，停止点击"
-            return None
-        if ctx.controller.click(Point(800, 898), press_time=.08) is not True:
-            attempt["复核"] = "未能关闭详情"
-            return None
-        time.sleep(.26)
-    for n in range(3):
-        if n:
-            time.sleep(.12)
+    """只关闭本次打开的详情。连续两帧恢复容量读数后，才允许继续入仓或出售。"""
+    closes = 0
+    clear_frames = 0
+    for _ in range(8):
         sample = _fresh(ctx, stamp, deadline)
         if not sample:
-            break
+            attempt["复核"] = "无法获得新帧"
+            return None
         stamp, frame = sample
         if not _same_page(base, frame, opened=True):
-            break
-        if (_same_page(base, frame) and card_top(frame) is None
-                and selected(frame, points) is None and _target(frame, points[index])):
-            attempt["复核"] = "已恢复"
-            return sample
-    attempt["复核"] = "卡片未关闭、格位或界面不稳定"
+            attempt["复核"] = "界面变化"
+            return None
+        top, hits = card_top(frame), selection_hits(frame, points)
+        if hits and hits != (index,):
+            attempt["复核"] = "选框与目标不符，停止点击"
+            return None
+        if (top is None and not hits and _same_page(base, frame)
+                and _target(frame, points[index]) and _capacity_ready(ctx, frame)):
+            clear_frames += 1
+            if clear_frames >= 2 and _ready(ctx, deadline):
+                attempt["复核"] = "已恢复"
+                return sample
+        else:
+            clear_frames = 0
+        if top is not None and hits == (index,) and closes < 2 and _ready(ctx, deadline):
+            closes += 1
+            attempt["关闭次数"] = closes
+            if ctx.controller.click(Point(800, 898), press_time=.08) is not True:
+                attempt["复核"] = "未能关闭详情"
+                return None
+            time.sleep(.5)
+        else:
+            time.sleep(.12)
+    attempt["复核"] = "未连续确认详情关闭、格位恢复和仓库数量"
     return None
 
 
-def _read_one(ctx, sample, points, index, deadline, round_no: int) -> tuple[bool, str | None]:
+def _read_one(ctx, sample, points, index, deadline, round_no: int) -> tuple[_ReadStatus, str | None]:
     """只对读名失败的格子重开一次。成功或明确排除的格子不再点击。"""
     stamp, base = sample
     trace = ReadTrace(round_no, points[index], index)
     name = None
+    blocked = False
     try:
         for turn, delay in enumerate(_OPEN_WAITS):
             if turn:
                 # 再次核对仓库按钮、目标格和黄框。两次读取不共用候选名称。
                 if not _idle(ctx, sample[1]) or not _enabled(ctx):
                     trace.attempts[-1]["重试"] = "未确认空闲结算界面"
-                    return False, None
+                    return _ReadStatus.STOP_READING, None
                 sample = _fresh(ctx, stamp, deadline)
                 if (not sample or not _same_page(base, sample[1])
-                        or card_top(sample[1]) is not None or selected(sample[1], points) is not None
+                        or card_top(sample[1]) is not None or selection_hits(sample[1], points)
                         or _targets(sample[1], points) != _targets(base, points)):
                     trace.attempts[-1]["重试"] = "格子或界面改变，取消重试"
-                    return False, None
+                    return _ReadStatus.STOP_READING, None
                 stamp, base = sample
                 log.info("贝果红色物品：第 %s 次入场，%s 首次未识别，重新打开详情",
                          trace.round_no, trace.slot)
             if not _ready(ctx, deadline) or not _enabled(ctx):
-                return False, None
+                return _ReadStatus.STOP_READING, None
             attempt = {"次数": turn + 1, "等待秒数": delay, "读数": []}
             trace.attempts.append(attempt)
             if ctx.controller.click(points[index], press_time=.08) is not True:
                 attempt["结果"] = "未确认单击"
-                return False, None
+                return _ReadStatus.STOP_READING, None
+            # 截图或 OCR 异常也不能绕过恢复检查。
+            blocked = True
             try:
                 time.sleep(delay)
                 stamp, name, stable = _observe(ctx, base, points, index, stamp, deadline, trace, attempt)
             finally:
-                sample = _restore(ctx, base, points, index, stamp, deadline + 1.5, attempt)
-            if not stable or sample is None:
-                return False, name
+                sample = _restore(ctx, base, points, index, stamp, deadline + 2.5, attempt)
+                blocked = sample is None
+            if blocked:
+                return _ReadStatus.BLOCK_SETTLEMENT, name
+            if not stable:
+                return _ReadStatus.STOP_READING, name
             if name is not None:
-                return True, name
+                return _ReadStatus.CONTINUE, name
             stamp = sample[0]
-        return True, None
+        return _ReadStatus.CONTINUE, None
     except Exception as exc:
         if trace.attempts:
             trace.attempts[-1]["异常"] = str(exc)[:250]
         log.warning("贝果红色物品：%s 读取中断，%s", trace.slot, exc)
-        return False, name
+        return (_ReadStatus.BLOCK_SETTLEMENT if blocked else _ReadStatus.STOP_READING), name
     finally:
         if name is None and trace.attempts:
             trace.save(ctx)
@@ -228,6 +256,7 @@ def inspect_warehouse(ctx: ZContext, attempt: int) -> tuple[str, ...] | None:
 
     未能确认页面时返回 None，由调用方按本局账本回退。确认无目标时返回空元组。
     遇到中断保留已识别的名称和剩余目标的「未识别」占位。
+    关闭详情后未确认恢复时，通过 WarehouseNotRestored 将读数交给结算节点。
     """
     deadline = time.monotonic() + 10
     if not _enabled(ctx):
@@ -240,6 +269,8 @@ def inspect_warehouse(ctx: ZContext, attempt: int) -> tuple[str, ...] | None:
         log.info('贝果红色物品：未确认入仓前主界面，跳过本次读取')
         return None
     points = _left_slots(original)
+    if selection_hits(original, points):
+        return None
     pending = _targets(original, points)
     # 为多格重试预留时间，仍给结算操作留出超时余量。
     deadline += min(8, max(0, len(pending) - 2) * 2.5)
@@ -247,6 +278,7 @@ def inspect_warehouse(ctx: ZContext, attempt: int) -> tuple[str, ...] | None:
         return None
     second = _fresh(ctx, stamp, deadline)
     if (not second or not _same_page(original, second[1])
+            or card_top(second[1]) is not None or selection_hits(second[1], points)
             or _targets(second[1], points) != pending):
         return None
     stamp = second[0]
@@ -259,13 +291,15 @@ def inspect_warehouse(ctx: ZContext, attempt: int) -> tuple[str, ...] | None:
             break
         stamp, before = sample
         if (not _same_page(original, before) or card_top(before) is not None
-                or pending != _targets(before, points)):
+                or selection_hits(before, points) or pending != _targets(before, points)):
             break
-        ok, name = _read_one(ctx, sample, points, i, deadline, attempt)
+        status, name = _read_one(ctx, sample, points, i, deadline, attempt)
         if name:
             rows[j] = name
         log.info('贝果红色物品：第 %s 次入场，%s，%s', attempt, points[i].tuple(),
                  '已排除' if name == EXCLUDED else rows[j])
-        if not ok:
+        if status is _ReadStatus.BLOCK_SETTLEMENT:
+            raise WarehouseNotRestored(tuple(n for n in rows if n != EXCLUDED))
+        if status is _ReadStatus.STOP_READING:
             break
     return tuple(name for name in rows if name != EXCLUDED)
