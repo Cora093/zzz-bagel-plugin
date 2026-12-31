@@ -130,6 +130,8 @@ def create_route(store: BagelRouteStore, args: dict) -> dict:
 @serialized
 def affected_routes(store: BagelRouteStore, ref: BagelRouteRef) -> list[dict]:
     catalog = store.load_assets()
+    if catalog.unresolved_dependencies:
+        raise ValueError('无法核实流程链关联，无法保存路线')
     route = catalog.resolve(ref)
     if not route:
         raise ValueError('路线不存在')
@@ -140,14 +142,13 @@ def affected_routes(store: BagelRouteStore, ref: BagelRouteRef) -> list[dict]:
         if r.ref == ref or keys.intersection(r.anchors.values())
     }
     result = []
-    for chain in catalog.chains:
-        refs = {BagelRouteRef.from_dict(raw) for raw in chain['segments']}
-        if linked & refs:
+    for chain_ref, deps in catalog.chain_dependencies.items():
+        if linked & deps.segments or keys & deps.anchors:
             result.append(
                 {
-                    'name': chain['name'],
-                    'ref': _chain_ref(chain).to_dict(),
-                    'direct': ref in refs,
+                    'name': deps.name,
+                    'ref': chain_ref.to_dict(),
+                    'direct': ref in deps.segments,
                 }
             )
     result.extend(

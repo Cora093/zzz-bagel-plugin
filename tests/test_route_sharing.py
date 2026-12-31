@@ -640,6 +640,89 @@ def test_profile_legacy_name(store, old, new):
     assert [c['name'] for c in store.load_assets().chains] == [old, '带空格链_1']
 
 
+def test_broken_chain_overwrite(store, empty_work_dir):
+    owner = store.for_config(BagelConfig(0, 'alpha'))
+    other = store.for_config(BagelConfig(1, 'beta'))
+    _, _, first, last = make_chain(owner)
+    ref = BagelRouteRef('custom', 'chain', 'chain')
+    owner.set_active_route(first.spawn_id, ref)
+    raw = export_pack(other, [first.ref], pack_id='share', name='共享')
+    changed = edit_pack(raw, lambda d: d['payload']['routes'][0]['points'][0].update(x=823))
+    intact = preview_pack(other, changed)
+    assert intact['affected_active'] and intact['affected_external_routes']
+    path = owner._route_path(last.ref)
+    original = path.read_bytes()
+    path.write_bytes(b'{')
+    paths = [owner.settings_path, owner.chains_path, owner._route_path(first.ref), path]
+    before = [p.read_bytes() for p in paths]
+    preview = preview_pack(other, changed)
+    with pytest.raises(ValueError, match='启用'):
+        import_pack(other, changed, conflict='overwrite')
+    for key in ('affected_active', 'affected_external_routes'):
+        assert ref.to_dict() in [item['ref'] for item in preview[key]]
+    assert [p.read_bytes() for p in paths] == before
+    path.write_bytes(original)
+    assert owner.load_catalog().active_ref(first.spawn_id) == ref
+    assert owner.active_route(first.spawn_id).points[0] == first.points[0]
+
+
+def test_unresolved_chain_dependencies(store):
+    from bagel.route.route_edit import affected_routes
+
+    _, _, first, _ = make_chain(store)
+    raw = export_pack(store, [first.ref], pack_id='share', name='共享')
+    data = yaml.safe_load(store.chains_path.read_bytes())
+    data['chains'][0]['segments'][1] = {'future': 'custom_b'}
+    store.chains_path.write_text(yaml.safe_dump(data), encoding='utf-8')
+    paths = [store.chains_path, store._route_path(first.ref)]
+    before = [p.read_bytes() for p in paths]
+    preview = preview_pack(store, raw)
+    assert preview['active_error'] and preview['affected_external_routes']
+    with pytest.raises(ValueError, match='无法检查'):
+        import_pack(store, raw, conflict='overwrite')
+    with pytest.raises(ValueError, match='无法核实'):
+        affected_routes(store, first.ref)
+    assert [p.read_bytes() for p in paths] == before
+
+
+@pytest.mark.parametrize('same_id', [False, True])
+def test_broken_chain_name(store, tmp_path, same_id):
+    anchors, chain, _, last = make_chain(store)
+    store.save_chains(anchors, [dict(chain, name='  旧链  ')])
+    ref = BagelRouteRef('custom', 'chain', 'chain')
+    source = BagelRouteStore(None, tmp_path / 'source')
+    make_chain(source)
+    raw = export_pack(source, [ref], pack_id='backup', name='备份')
+
+    def rename(data):
+        payload = data['payload']
+        payload['chains'][0].update(id='chain' if same_id else 'backup', name='旧链')
+        if same_id:
+            return
+        for route in payload['routes']:
+            route['id'] += '2'
+        for segment in payload['chains'][0]['segments']:
+            segment['id'] += '2'
+
+    raw = edit_pack(raw, rename)
+    path = store._route_path(last.ref)
+    original = path.read_bytes()
+    path.write_bytes(b'{')
+    before = store.chains_path.read_bytes()
+    conflicts = [c for c in preview_pack(store, raw)['conflicts'] if c['kind'] == 'chain']
+    assert [item['keys'] for item in conflicts] == [['id', 'name'] if same_id else ['name']]
+    assert any(item.kind == 'chain' for item in import_pack(store, raw, conflict='skip').skipped)
+    with pytest.raises(ValueError):
+        import_pack(store, raw, conflict='overwrite')
+    assert store.chains_path.read_bytes() == before
+    import_pack(store, raw, conflict='rename')
+    assert path.read_bytes() == b'{'
+    path.write_bytes(original)
+    restored = store.load_assets().chains
+    assert sorted(c['name'] for c in restored) == ['  旧链  ', '旧链_1']
+    assert {c['id'] for c in restored} == {'chain', 'chain_1' if same_id else 'backup'}
+
+
 def test_pack_guards(store):
     original = store.load_assets().routes[0]
     raw = export_pack(store, [original.ref], pack_id='test', name='测试')

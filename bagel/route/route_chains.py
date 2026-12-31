@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from graphlib import CycleError, TopologicalSorter
 from math import hypot
 from typing import TYPE_CHECKING
@@ -118,6 +118,53 @@ def _chain_refs(chain: dict) -> list[BagelRouteRef]:
     return [BagelRouteRef.from_dict(item) for item in chain['segments']]
 
 
+@dataclass
+class ChainDependencies:
+    """只读目录保留的原始依赖，路段被隔离后仍可检查影响范围。"""
+
+    name: str
+    segments: set[BagelRouteRef]
+    anchors: set[str]
+    unresolved: bool = False
+
+
+def index_chains(catalog: BagelRouteCatalog, chains: list[dict], routes: list[BagelRoute]) -> None:
+    by_ref = {route.ref: route for route in routes}
+    for chain in chains:
+        if not isinstance(chain, dict):
+            raise ValueError('流程链必须为对象')
+        key = check_id(chain.get('id'))
+        ref = BagelRouteRef('custom', key, 'chain')
+        if ref in catalog.chain_dependencies:
+            raise ValueError('流程链标识重复')
+        name = chain.get('name')
+        deps = ChainDependencies(name if isinstance(name, str) else key, set(), set())
+        catalog.chain_dependencies[ref] = deps
+        try:
+            refs = _chain_refs(chain)
+        except (ValueError, TypeError) as error:
+            # 未知能力或引用格式不能证明依赖完整，保留可识别的名称和引用。
+            deps.unresolved = True
+            catalog.errors.append(f'流程链 {key}：{error}')
+            catalog.unavailable_chains.append(chain)
+            refs = []
+            if isinstance(chain.get('segments'), list):
+                for raw in chain['segments']:
+                    try:
+                        refs.append(BagelRouteRef.from_dict(raw))
+                    except (ValueError, TypeError):
+                        continue
+        else:
+            catalog.chains.append(chain)
+        deps.segments.update(refs)
+        deps.unresolved |= any(item.kind != 'route' for item in refs)
+        if isinstance(chain.get('anchors'), dict):
+            deps.anchors.update(k for k in chain['anchors'].values() if isinstance(k, str))
+        for item in refs:
+            if item in by_ref:
+                deps.anchors.update(k for k in by_ref[item].anchors.values() if k)
+
+
 def chain_routes(
     chain: dict, routes: dict[BagelRouteRef, BagelRoute]
 ) -> list[BagelRoute]:
@@ -161,6 +208,39 @@ def _joined_points(parts: list[BagelRoute]) -> list[BagelRoutePoint]:
     return points
 
 
+def _check_cycles(routes: dict[BagelRouteRef, BagelRoute], errors: list[str] | None) -> None:
+    edges = {}
+    graph = TopologicalSorter()
+    for ref, route in routes.items():
+        start, end = route.anchors['start'], route.anchors['end']
+        if start and end:
+            edges[ref] = start, end
+            graph.add(end, start)
+    try:
+        graph.prepare()
+        return
+    except CycleError as error:
+        if errors is None:
+            raise ValueError('锚点连接形成环路') from error
+
+    # 仅当终点能回到起点时，这条边才在环上。保留接入环或从环引出的支路。
+    outgoing = {}
+    for start, end in edges.values():
+        outgoing.setdefault(start, set()).add(end)
+    for ref, (start, end) in edges.items():
+        pending = [end]
+        seen = set()
+        while pending:
+            node = pending.pop()
+            if node == start:
+                errors.append(f'{ref.route_id}：锚点连接形成环路')
+                del routes[ref]
+                break
+            if node not in seen:
+                seen.add(node)
+                pending.extend(outgoing.get(node, ()))
+
+
 def validate_graph(
     catalog: BagelRouteCatalog, *, include_all: bool = False, isolate: bool = False
 ) -> None:
@@ -169,7 +249,6 @@ def validate_graph(
         check_anchor(key, anchor, layers)
     routes = {r.ref: r for r in catalog.routes}
     required = {ref for chain in catalog.chains for ref in _chain_refs(chain)}
-    graph = TopologicalSorter()
     for route in catalog.routes:
         start, end = route.anchors['start'], route.anchors['end']
         if (
@@ -187,8 +266,7 @@ def validate_graph(
                 catalog.errors.append(f'{route.route_id}：{error}')
                 del routes[route.ref]
                 continue
-        if start and end:
-            graph.add(end, start)
+    _check_cycles(routes, catalog.errors if isolate else None)
     ids = set()
     valid = []
     for chain in catalog.chains:
@@ -209,10 +287,6 @@ def validate_graph(
     if isolate:
         catalog.routes = list(routes.values())
         catalog.chains = valid
-    try:
-        graph.prepare()
-    except CycleError as error:
-        raise ValueError('锚点连接形成环路') from error
 
 
 def sync_endpoints(catalog: BagelRouteCatalog, keys: set[str]) -> list[BagelRoute]:

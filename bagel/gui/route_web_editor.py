@@ -38,7 +38,6 @@ from ..route.route_model import (
     SEGMENT_ROOM,
     BagelKeycardRoom,
     BagelKeycardTag,
-    BagelRoute,
     BagelRoutePoint,
     BagelRouteRef,
     BagelSpawnPoint,
@@ -197,7 +196,7 @@ class BagelRouteEditor(QObject):
     @store.setter
     @serialized
     def store(self, store: BagelRouteStore) -> None:
-        if store is self._store:
+        if store.settings_path == self._store.settings_path:
             return
         self._store = store
         self._generation += 1
@@ -747,20 +746,18 @@ class BagelRouteEditor(QObject):
         self, ref: BagelRouteRef, points: list[BagelRoutePoint], affected: list[dict], session: str
     ) -> str:
         refs = {ref}
-        chains = set()
+        dependencies = self.store.load_assets().chain_dependencies
         for item in affected:
             other = BagelRouteRef.from_dict(item['ref'])
             if other.kind == 'chain':
-                chains.add(other.route_id)
+                refs.update(dependencies[other].segments)
             else:
                 refs.add(other)
-        for chain in self.store.load_assets().chains:
-            if chain['id'] in chains:
-                refs.update(BagelRouteRef.from_dict(raw) for raw in chain['segments'])
         paths = {self.store._route_path(item) for item in refs}
         paths.add(self.store.chains_path)
         revisions = {
             str(path): [path.stat().st_mtime_ns, sha256(path.read_bytes()).hexdigest()]
+            if path.exists() else None
             for path in paths
         }
         return digest({
@@ -905,7 +902,7 @@ class BagelRouteEditor(QObject):
         ref = BagelRouteRef.from_json(args['ref'])
         # 先按试跑方式读一遍：入口段要接得上房间段，问题在这里直接报给网页。
         route = self.store.trial_route(ref)
-        self._start_test(self.store.load_route(ref))
+        self._start_test(ref)
         return f'正在切到游戏，准备试跑「{route.name}」', self._trial.snapshot()
 
     def _cmd_track_start(self, args: dict[str, Any]) -> tuple[str, Any]:
@@ -1008,12 +1005,12 @@ class BagelRouteEditor(QObject):
 
     # ---------- 试跑 ----------
 
-    def _start_test(self, route: BagelRoute) -> None:
+    def _start_test(self, ref: BagelRouteRef) -> None:
         """在游戏里试跑一条路线：角色站在绑定出生点附近，按节点顺序走一遍。"""
         from .route_test_thread import BagelRouteTestThread
 
-        thread = BagelRouteTestThread(self.ctx, route.ref, self)
-        self._trial = TrialSession(self._publish, route.ref.to_dict())
+        thread = BagelRouteTestThread(self.ctx, ref, self)
+        self._trial = TrialSession(self._publish, ref.to_dict())
         thread.session = self._trial
         thread.store = self.store
         self._trial_timer.start()

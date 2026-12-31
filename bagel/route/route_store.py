@@ -31,9 +31,11 @@ from one_dragon.utils.log_utils import log
 
 from ..defs import DIFFICULTIES, PLUGIN_DIR, get_plugin_data_dir
 from .route_chains import (
+    ChainDependencies,
     check_anchor,
     check_bindings,
     check_route,
+    index_chains,
     join_chain,
     registered_layers,
     sync_endpoints,
@@ -60,7 +62,7 @@ from .route_model import (
     now_iso,
     validate_route_name,
 )
-from .route_schema import CAPABILITIES, CUSTOM_ID_PATTERN, fields, strings
+from .route_schema import CUSTOM_ID_PATTERN, fields
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -168,6 +170,25 @@ class BagelRouteCatalog:
     anchors: dict = field(default_factory=dict)
     chains: list[dict] = field(default_factory=list)
     unavailable_chains: list[dict] = field(default_factory=list)
+    chain_dependencies: dict[BagelRouteRef, ChainDependencies] = field(default_factory=dict)
+
+    @property
+    def chain_index(self) -> list[dict]:
+        """含不可用链的只读冲突索引，保留磁盘原名。"""
+        return [
+            {'id': ref.route_id, 'name': deps.name}
+            for ref, deps in self.chain_dependencies.items()
+        ]
+
+    @property
+    def unresolved_dependencies(self) -> bool:
+        return any(deps.unresolved for deps in self.chain_dependencies.values())
+
+    @property
+    def unavailable_segments(self) -> set[BagelRouteRef]:
+        """缺失和损坏的段仍占用原标识，不能重用或覆盖。"""
+        referenced = {item for deps in self.chain_dependencies.values() for item in deps.segments}
+        return referenced - {route.ref for route in self.routes}
 
     def resolve(self, ref: BagelRouteRef) -> BagelRoute | None:
         if ref.kind == 'route':
@@ -609,6 +630,8 @@ class BagelRouteStore:
     def load_assets(self) -> BagelRouteCatalog:
         """只读资产，不初始化或改写玩家的开启选择。"""
         catalog = BagelRouteCatalog(self.load_spawns(), [], {}, rooms=self.load_rooms())
+        routes, errors = self._read_routes()
+        catalog.errors.extend(errors)
         if self.chains_path.exists():
             data = yaml.safe_load(self.chains_path.read_text(encoding='utf-8'))
             fields(data, {'schema_version', 'anchors', 'chains'})
@@ -620,15 +643,7 @@ class BagelRouteStore:
             ):
                 raise ValueError('流程链文件格式错误')
             catalog.anchors = data['anchors']
-            for chain in data['chains']:
-                requires = chain.get('requires', []) if isinstance(chain, dict) else []
-                if strings(requires) and set(requires) - CAPABILITIES:
-                    catalog.errors.append(f'流程链 {chain.get("id")} 不支持的能力：{requires}')
-                    catalog.unavailable_chains.append(chain)
-                    continue
-                catalog.chains.append(chain)
-        routes, errors = self._read_routes()
-        catalog.errors.extend(errors)
+            index_chains(catalog, data['chains'], routes)
         system = system_anchors(catalog)
         for route in routes:
             try:
@@ -654,18 +669,16 @@ class BagelRouteStore:
         protected_refs = set()
         if unavailable:
             # 未知能力可能使用新版引用格式，无法判断依赖时保留原文件。
-            if any(set(c.get('requires', [])) - CAPABILITIES for c in unavailable):
+            if assets.unresolved_dependencies:
                 raise BagelRouteConfigError('；'.join(assets.errors))
             protected_ids = {chain['id'] for chain in unavailable}
             if any(c['id'] in protected_ids for c in chains):
                 raise BagelRouteConfigError('无法覆盖不可用的流程链')
-            protected_refs = {
-                BagelRouteRef.from_dict(raw) for chain in unavailable for raw in chain['segments']
-            }
-            protected_keys = {key for chain in unavailable for key in chain['anchors'].values()}
-            for route in assets.routes:
-                if route.ref in protected_refs:
-                    protected_keys.update(route.anchors.values())
+            protected_keys = set()
+            for ref, deps in assets.chain_dependencies.items():
+                if ref.route_id in protected_ids:
+                    protected_refs.update(deps.segments)
+                    protected_keys.update(deps.anchors)
             if any(anchors.get(k) != assets.anchors[k] for k in protected_keys & assets.anchors.keys()):
                 raise BagelRouteConfigError('无法更改不可用流程链的锚点')
         changed_keys = {
@@ -836,7 +849,14 @@ class BagelRouteStore:
         Raises:
             BagelRouteConfigError: 路线不存在，或入口段所属房间没有可用房间段。
         """
-        route = self.load_route(ref)
+        assets = self.load_assets()
+        route = assets.resolve(ref)
+        if route is None:
+            prefixes = (f'流程链 {ref.route_id}：',) if ref.kind == 'chain' else (
+                f'{ref.route_id}：', f'{self._route_path(ref).name}：',
+            )
+            detail = next((error for error in assets.errors if error.startswith(prefixes)), ref.route_id)
+            raise BagelRouteConfigError(f'路线或流程链不可用，无法试跑：{detail}')
         problem = check_route_map(route, self._start_anchor(route).map_id) or check_run_points(route)
         if problem is not None:
             raise BagelRouteConfigError(f'路线「{route.name}」无法试跑：{problem}')
@@ -1001,6 +1021,8 @@ class BagelRouteStore:
         """
         ref = self._custom_ref(route_id)
         assets = self.load_assets()
+        if assets.unresolved_dependencies:
+            raise BagelRouteConfigError('无法核实流程链关联，无法保存路线')
         route = assets.route(ref)
         if route is None:
             raise BagelRouteConfigError(f'路线不存在：{ref}')
@@ -1013,7 +1035,7 @@ class BagelRouteStore:
         if (
             route.role == 'segment'
             or any(key in assets.anchors for key in route.anchors.values())
-            or any(ref.to_dict() in c['segments'] for c in assets.chains)
+            or any(ref in deps.segments for deps in assets.chain_dependencies.values())
         ):
             for side, point in [('start', points[0]), ('end', points[-1])]:
                 key = route.anchors[side]
@@ -1061,7 +1083,9 @@ class BagelRouteStore:
             raise BagelRouteConfigError(f'路线不存在：{ref}')
         self._check_saved_references(ref)
         catalog = self.load_catalog()
-        if any(ref.to_dict() in chain.get('segments', []) for chain in catalog.chains + catalog.unavailable_chains):
+        if catalog.unresolved_dependencies or any(
+            ref in deps.segments for deps in catalog.chain_dependencies.values()
+        ):
             raise BagelRouteConfigError('路线仍被流程链引用')
         changed = False
         for spawn_id, active in catalog.active.items():

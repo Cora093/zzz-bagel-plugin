@@ -300,7 +300,7 @@ def _cross_type_conflicts(
     routes = {route.name.strip(): route.ref for route in catalog.routes}
     chains = {
         chain['name'].strip(): BagelRouteRef('custom', chain['id'], 'chain')
-        for chain in catalog.chains
+        for chain in catalog.chain_index
     }
     conflicts = {}
 
@@ -336,16 +336,21 @@ def _pack_impact(
     store: BagelRouteStore,
 ) -> dict:
     """评估按覆盖方式导入时会改动的包外资产和所有配置的启用选择。"""
+    unavailable_segments = catalog.unavailable_segments
     matched_route_refs = set()
     for route in incoming.routes:
+        if route.ref in unavailable_segments:
+            matched_route_refs.add(route.ref)
+            continue
         match = _route_match(route, catalog)
         if match is not None:
             if match.source == 'custom':
                 matched_route_refs.add(match.ref)
     matched_chain_refs = set()
+    chain_index = catalog.chain_index
     for chain in incoming.chains:
-        match = _chain_by_id(catalog.chains, chain['id']) or _chain_by_name(
-            catalog.chains, chain['name']
+        match = _chain_by_id(chain_index, chain['id']) or _chain_by_name(
+            chain_index, chain['name']
         )
         if match is not None:
             matched_chain_refs.add(BagelRouteRef('custom', match['id'], 'chain'))
@@ -375,18 +380,16 @@ def _pack_impact(
                 }
             )
             external_route_refs.add(route.ref)
-    for chain in catalog.chains:
-        ref = BagelRouteRef('custom', chain['id'], 'chain')
-        if ref in matched_chain_refs:
+    unavailable = {chain['id'] for chain in catalog.unavailable_chains}
+    for ref, deps in catalog.chain_dependencies.items():
+        if ref in matched_chain_refs and ref.route_id not in unavailable:
             continue
-        segments = {
-            BagelRouteRef.from_dict(item)
-            for item in chain.get('segments', [])
-            if isinstance(item, dict)
-        }
-        shared = set(chain.get('anchors', {}).values()) & overwritten_anchors.keys()
-        if segments & (matched_route_refs | external_route_refs) or shared:
+        segments = deps.segments
+        shared = deps.anchors & overwritten_anchors.keys()
+        if ref in matched_chain_refs or segments & (matched_route_refs | external_route_refs) or shared:
             reasons = []
+            if ref in matched_chain_refs:
+                reasons.append('无法覆盖不可用的流程链')
             if segments & matched_route_refs:
                 reasons.append('引用的路线会被覆盖')
             if segments & external_route_refs:
@@ -397,8 +400,8 @@ def _pack_impact(
             affected_external_routes.append(
                 {
                     'kind': 'chain',
-                    'id': chain['id'],
-                    'name': chain['name'],
+                    'id': ref.route_id,
+                    'name': deps.name,
                     'ref': ref.to_dict(),
                     'reason': '，'.join(reasons),
                 }
@@ -406,7 +409,7 @@ def _pack_impact(
     affected_refs = matched_route_refs | matched_chain_refs | {
         BagelRouteRef.from_dict(item['ref']) for item in affected_external_routes
     }
-    active_error = ''
+    active_error = '无法核实流程链关联' if catalog.unresolved_dependencies else ''
     try:
         active_places = store.active_references()
     except (BagelRouteConfigError, OSError, ValueError) as error:
@@ -416,11 +419,16 @@ def _pack_impact(
     for ref, where in active_places.items():
         if ref not in affected_refs:
             continue
-        route = catalog.resolve(ref)
+        if ref.kind == 'chain':
+            name = catalog.chain_dependencies[ref].name
+        elif ref in unavailable_segments:
+            name = ref.route_id
+        else:
+            name = catalog.route(ref).name
         affected_active.append({
             'kind': ref.kind,
             'id': ref.route_id,
-            'name': route.name,
+            'name': name,
             'ref': ref.to_dict(),
             'reason': '覆盖会改动已启用的路线或流程链',
             'where': where,
@@ -459,13 +467,21 @@ def preview_pack(store: BagelRouteStore, raw: bytes | str) -> dict:
     catalog = store.load_assets()
     impact = _pack_impact(incoming, catalog, store)
     conflicts = list(_cross_type_conflicts(incoming, catalog).values())
+    unavailable_segments = catalog.unavailable_segments
+    for route in incoming.routes:
+        if route.ref in unavailable_segments:
+            conflicts.append({
+                'kind': 'route', 'id': route.route_id, 'name': route.name,
+                'existing_id': route.route_id, 'existing_name': route.route_id, 'keys': ['id'],
+                'reason': f'无法覆盖不可用的路段「{route.route_id}」',
+            })
     for kind, new, old in (
         (
             'route',
             [r.to_dict() for r in incoming.routes],
             [r.to_dict() for r in catalog.routes],
         ),
-        ('chain', incoming.chains, catalog.chains),
+        ('chain', incoming.chains, catalog.chain_index),
         (
             'anchor',
             [dict(v, id=k) for k, v in incoming.anchors.items()],
@@ -558,16 +574,18 @@ def import_pack(
     used_names: dict[str, tuple[str, BagelRouteRef]] = {}
     for r in catalog.routes:
         used_names[r.name.strip()] = ('route', r.ref)
-    for c in catalog.chains:
+    chain_index = catalog.chain_index
+    for c in chain_index:
         used_names[c['name'].strip()] = (
             'chain',
             BagelRouteRef('custom', c['id'], 'chain'),
         )
     pending = []
+    unavailable_segments = catalog.unavailable_segments
     for route in incoming.routes:
         original = route.ref
-        if conflict == 'skip' and original in cross_type:
-            # 跨类型重名没有可复用的同类引用，不能把流程链当作路段。
+        if conflict == 'skip' and (original in cross_type or original in unavailable_segments):
+            # 跨类型重名或原段不可用时，没有可复用的同类引用。
             result.skipped.append(original)
             continue
         route_anchor_keys = set(route.anchors.values()) & set(incoming.anchors)
@@ -589,7 +607,7 @@ def import_pack(
             ):
                 del used_names[match.name.strip()]
         else:
-            if match is not None or route.source == 'default':
+            if match is not None or route.source == 'default' or original in unavailable_segments:
                 route.route_id = store._new_custom_id()
             if route.name in used_names:
                 route.name = _new_name(route.name, set(used_names), ROUTE_NAME_LIMIT)
@@ -604,6 +622,7 @@ def import_pack(
         result.record(original, route.ref, overwrite=overwrite)
         pending.append(route)
     chains = {c['id']: c for c in catalog.chains}
+    reserved_ids = {c['id'] for c in chain_index}
     for chain in incoming.chains:
         key = chain['id']
         original = BagelRouteRef('custom', key, 'chain')
@@ -614,8 +633,8 @@ def import_pack(
             result.skipped.append(original)
             continue
         chain_anchor_keys = set(chain['anchors'].values()) & set(incoming.anchors)
-        match = _chain_by_id(catalog.chains, key) or _chain_by_name(
-            catalog.chains, chain['name']
+        match = _chain_by_id(chain_index, key) or _chain_by_name(
+            chain_index, chain['name']
         )
         if conflict == 'skip':
             if match is not None or chain['name'] in used_names:
@@ -633,8 +652,8 @@ def import_pack(
                 continue
             overwrite = False
         elif conflict == 'rename':
-            if key in chains:
-                key = _new_name(key, set(chains))
+            if key in reserved_ids:
+                key = _new_name(key, reserved_ids)
             if chain['name'] in used_names:
                 chain['name'] = _new_name(
                     chain['name'], set(used_names), ROUTE_NAME_LIMIT
@@ -643,6 +662,7 @@ def import_pack(
         else:
             if match is not None:
                 key = match['id']
+                match = chains[key]
                 if (chain['map_id'], chain['mode'], chain['anchors']['start']) != (
                     match['map_id'],
                     match['mode'],
@@ -674,6 +694,7 @@ def import_pack(
             original, BagelRouteRef('custom', key, 'chain'), overwrite=overwrite
         )
         chains[key] = chain
+        reserved_ids.add(key)
         used_names[chain['name']] = (
             'chain',
             BagelRouteRef('custom', key, 'chain'),
