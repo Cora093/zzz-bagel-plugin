@@ -176,6 +176,8 @@ def env(monkeypatch: pytest.MonkeyPatch) -> Env:
     monkeypatch.setattr(route_walker, 'BagelInputWorker', Mock(return_value=worker))
     focus.install(monkeypatch)
     walker = BagelRouteWalker(ctx)
+    # DEBUG 下截图统计会查询游戏进程，避免把模拟窗口句柄传给系统。
+    monkeypatch.setattr(walker.capture_stats, '_cpu_times', Mock(return_value=(0.0, None)))
     walker.last_screenshot = np.zeros((1, 1, 3), np.uint8)
     walker.last_screenshot_time = 99.0
     return Env(walker, worker, ctx, clock, focus, fake_log)
