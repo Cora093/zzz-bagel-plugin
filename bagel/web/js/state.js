@@ -5,7 +5,7 @@ const KIND_LABELS = {
   mechanical_safe: '机械保险箱',
   mechanical_safe_optional: '机械保险箱（概率出现）',
   data_chassis: '数据机箱',
-  box: '普通箱子',
+  box: '普通箱柜',
   cardboard_box: '纸箱',
   crate: '板条箱',
   trash_can: '垃圾桶',
@@ -22,18 +22,7 @@ const KIND_LABELS = {
   elevator: '电梯',
   keycard_door: '房卡门'
 };
-// 路线内容的类型下拉按组排列；具体容器类别归在所属容器分组下面。
-const KIND_GROUPS = [
-  { label: '', kinds: ['beacon'] },
-  { label: '电子保险箱', kinds: ['electronic_safe', 'electronic_safe_optional'] },
-  { label: '机械保险箱', kinds: ['mechanical_safe', 'mechanical_safe_optional', 'data_chassis'] },
-  { label: '普通箱子', kinds: ['box', 'cardboard_box', 'crate', 'trash_can', 'medical_station', 'suitcase', 'handbag', 'cabinet',
-    'briefcase', 'weapon_box', 'toolbox', 'file_cabinet', 'locker'] },
-  { label: '', kinds: ['door', 'elevator', 'keycard_door'] }
-];
-// 漏进分组的类型追加在末尾：新增类型时忘了改这里，下拉框也不会丢掉当前类型。
-const GROUPED_KINDS = new Set(KIND_GROUPS.flatMap(group => group.kinds));
-const UNGROUPED_KINDS = Object.keys(KIND_LABELS).filter(kind => !GROUPED_KINDS.has(kind));
+export const BOX_SUBTYPES = ['crate', 'cardboard_box', 'toolbox', 'locker', 'cabinet', 'file_cabinet'];
 
 // 网页只负责显示和收集操作；路线文件与开启选择都由 Python 校验后写入。
 const state = {
@@ -238,4 +227,4 @@ function resetDraft(keepHistory) {
   state.lastNudge = null;
 }
 
-export { KIND_LABELS, KIND_GROUPS, UNGROUPED_KINDS, state, POINT_HIT_RADIUS, LINE_HIT_RADIUS, SPAWN_HIT_RADIUS, MAX_SCALE, DRAG_THRESHOLD, HISTORY_LIMIT, NUDGE_MERGE_MS, canvas, ctx, wrap, hud, escapeHtml, clone, routeKey, routeByKey, ROOM_PREFIX, isRoomAnchor, getRoom, getSpawn, spawnsOnMap, realSpawnsOnMap, isRoomSegment, groupIdOf, routesForSpawn, activeRouteOf, slotPeers, slotName, segmentBadge, savedRoute, shownRoute, isCustom, busyReason, canEdit, hasUnsavedEdits, resetDraft };
+export { KIND_LABELS, state, POINT_HIT_RADIUS, LINE_HIT_RADIUS, SPAWN_HIT_RADIUS, MAX_SCALE, DRAG_THRESHOLD, HISTORY_LIMIT, NUDGE_MERGE_MS, canvas, ctx, wrap, hud, escapeHtml, clone, routeKey, routeByKey, ROOM_PREFIX, isRoomAnchor, getRoom, getSpawn, spawnsOnMap, realSpawnsOnMap, isRoomSegment, groupIdOf, routesForSpawn, activeRouteOf, slotPeers, slotName, segmentBadge, savedRoute, shownRoute, isCustom, busyReason, canEdit, hasUnsavedEdits, resetDraft };

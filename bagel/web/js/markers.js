@@ -6,10 +6,26 @@ let insertPointAfter, draw, globalToScreen;
 
 const actions = {electronic:'electronic_safe',mechanical:'mechanical_safe',gear:'weapon_box',briefcase:'briefcase',
   data_chassis:'data_chassis',server_rack:'box',workstation:'box',trash:'trash_can',medical:'medical_station',
-  luggage:'suitcase',cabinet:'file_cabinet',crates:'crate'};
+  luggage:'suitcase',crates:'box'};
 const images = new Map();
 let data, selected, loading, visible = true, quiet = false;
 let hits = [];
+
+const filterKey = 'bagel.route.markerKinds';
+// 只归并旧地图标记。路线动作中的 cabinet 仍指单斗柜。
+const markerKind = kind => kind === 'cabinet' ? 'crates' : kind;
+
+function readSelection(defaults) {
+  let saved;
+  try {
+    saved = JSON.parse(sessionStorage.getItem(filterKey));
+  } catch {
+    return new Set(defaults);
+  }
+  if (!Array.isArray(saved)) return new Set(defaults);
+  const kinds = saved.map(markerKind);
+  return new Set(kinds.filter(k => Object.hasOwn(actions,k)));
+}
 
 function icon(kind) {
   if (!images.has(kind)) {
@@ -32,7 +48,13 @@ export async function refreshMarkers() {
     const result = await read('map-markers?map=' + encodeURIComponent(map));
     if (map !== state.activeMap) return;
     data = result.data;
-    selected ??= new Set(data.default_kinds);
+    for (const group of data.groups) {
+      group.kinds = group.kinds.filter(k => k.id !== 'cabinet');
+      const crates = group.kinds.find(k => k.id === 'crates');
+      if (crates) crates.name = KIND_LABELS.box;
+    }
+    for (const marker of data.markers) marker.kind = markerKind(marker.kind);
+    selected ??= readSelection(data.default_kinds);
     update();
   } catch (error) {
     notify(error.message,true);
@@ -50,12 +72,17 @@ function update() {
   $('filters').textContent = `参考标记 ${total}/${data.markers.length}`;
   $('markerEye').classList.toggle('on',visible);
   panel.innerHTML = `<div class="strip"><strong>地图参考标记 · ${selected.size} 类</strong><button id="dismiss">×</button></div>
-    <div class="strip"><button id="defaults">默认高价值</button><button id="allKinds">全选 12 类</button><button id="none">清空</button></div>
+    <div class="strip"><button id="defaults">默认高价值</button><button id="allKinds">全选 ${kinds.length} 类</button><button id="none">清空</button></div>
     <label><input type="checkbox" id="quiet" ${quiet ? 'checked':''}>普通杂箱降噪</label>`;
   $('dismiss').onclick = () => { panel.hidden = $('markerCard').hidden = true; };
   $('quiet').onchange = e => { quiet = e.target.checked; draw(); };
   function select(ids) {
     selected = new Set(ids);
+    try {
+      sessionStorage.setItem(filterKey, JSON.stringify([...selected]));
+    } catch {
+      // 浏览器禁用存储时仅在当前页面生效。
+    }
     visible = true;
     update();
   }
@@ -92,7 +119,7 @@ export function drawMarkers() {
   for (const p of data.markers) {
     if (!selected.has(p.kind) || !onShownFloor(p.layer) || !onFocusedLayer(p.layer)) continue;
     const [x,y] = globalToScreen(p.x,p.y);
-    const dot = quiet && ['luggage','cabinet','crates'].includes(p.kind);
+    const dot = quiet && ['luggage','crates'].includes(p.kind);
     const r = dot ? 4 : size / 2;
     ctx.save();
     ctx.globalAlpha = state.scale < 1.6 ? 0.64 : 0.94;
@@ -131,6 +158,7 @@ export function hitMarker(mx,my) {
 }
 
 export function markerCard(p) {
+  $('markerPanel').hidden = true;
   const card = $('markerCard');
   const kind = data.groups.flatMap(g => g.kinds).find(k => k.id === p.kind);
   let action = actions[p.kind];
@@ -158,6 +186,7 @@ export function bindMarkers(callbacks) {
   ({insertPointAfter, draw, globalToScreen} = callbacks);
   $('markerEye').onclick = () => { visible = !visible; update(); };
   $('filters').onclick = () => {
+    $('markerCard').hidden = true;
     $('markerPanel').hidden = !$('markerPanel').hidden;
     $('markerCard').hidden = true;
     refreshMarkers();

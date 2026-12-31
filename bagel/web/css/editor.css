@@ -114,6 +114,7 @@
   .route button:focus-visible { outline:0; }
   .route:has(button:focus-visible), .route.selected, .point.selected { background:var(--selected); box-shadow:inset 3px 0 var(--accent); }
   .route.selected button { color:var(--accent); }
+  .point.selected { color:var(--text); }
   .route.replaced { animation:flash 2s; }
   @keyframes flash { from { background:var(--warning-bg); } }
   small { color:var(--muted); font-size:11px; }

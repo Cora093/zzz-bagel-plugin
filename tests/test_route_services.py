@@ -30,21 +30,40 @@ def store(empty_work_dir, route_yaml):
     return BagelRouteStore(None, empty_work_dir / 'data')
 
 
-def test_reference_points(store):
+def test_reference_points(store, map_layers):
+    layers = {layer.name: layer for layer in map_layers}
     rows = []
     for name in MAPS:
         data = map_markers(store, name)
         assert len(data['spawns']) == 18
         assert (
             len(data['markers'])
-            == {'雅努斯幻境': 264, '黑水基地': 327, '城郊幻境': 204}[name]
+            == {'雅努斯幻境': 255, '黑水基地': 325, '城郊幻境': 186}[name]
         )
+        positions = set()
+        for point in data['markers']:
+            layer = layers[point['layer']]
+            assert layer.map_id == name
+            left, top = layer.origin
+            assert left <= point['x'] < left + layer.width
+            assert top <= point['y'] < top + layer.height
+            positions.add((point['layer'], point['x'], point['y']))
+        assert len(positions) == len(data['markers'])
         high, other = data['groups']
-        assert len(other['kinds']) == 5
+        assert [item['id'] for item in other['kinds']] == ['trash', 'medical', 'luggage', 'crates']
+        assert other['kinds'][-1]['name'] == '普通箱柜'
+        assert sum(row['kind'] == 'crates' for row in data['markers']) == {
+            '城郊幻境': 70, '雅努斯幻境': 78, '黑水基地': 68,
+        }[name]
         assert data['default_kinds'] == [item['id'] for item in high['kinds']]
         assert len(data['default_kinds']) == 7
         assert sum(row['kind'] in data['default_kinds'] for row in data['markers']) == {
-            '雅努斯幻境': 141, '黑水基地': 214, '城郊幻境': 101,
+            '雅努斯幻境': 135, '黑水基地': 212, '城郊幻境': 86,
+        }[name]
+        assert Counter(row['status'] for row in data['markers']) == {
+            '雅努斯幻境': {'normal': 166, 'rotating': 89},
+            '黑水基地': {'normal': 234, 'rotating': 91},
+            '城郊幻境': {'normal': 154, 'rotating': 32},
         }[name]
         allowed = set(data['default_kinds']) | {item['id'] for item in other['kinds']}
         assert all(row['kind'] in allowed for row in data['markers'])
@@ -54,15 +73,15 @@ def test_reference_points(store):
             'workstation',
         ]
         rows.extend(data['markers'])
-    assert len(rows) == 795
+    assert len(rows) == 766
     assert all(row.keys() == {'layer', 'kind', 'status', 'x', 'y'} for row in rows)
-    assert sum(row['kind'] in data['default_kinds'] for row in rows) == 456
-    assert Counter(row['status'] for row in rows) == {'normal': 593, 'rotating': 202}
+    assert sum(row['kind'] in data['default_kinds'] for row in rows) == 433
+    assert Counter(row['status'] for row in rows) == {'normal': 554, 'rotating': 212}
     assert Counter(
         row['layer'].split('_')[0]
         for row in rows
         if row['layer'].startswith('黑水基地/')
-    ) == {'黑水基地/Layer01': 144, '黑水基地/Layer02': 152, '黑水基地/Layer03': 31}
+    ) == {'黑水基地/Layer01': 142, '黑水基地/Layer02': 152, '黑水基地/Layer03': 31}
     with pytest.raises(ValueError):
         map_markers(store, '../')
 

@@ -57,6 +57,24 @@ def test_point_round_trip_and_interaction_kind() -> None:
         assert interaction_kind(kind) == expected, kind
 
 
+def test_box_subtypes_round_trip_through_editor() -> None:
+    common = {
+        'layer': '雅努斯幻境/Custom', 'x': 800, 'y': 320, 'note': '保留',
+        'extensions': {'tag': 42},
+    }
+    for kind in ('crate', 'cardboard_box', 'toolbox', 'locker', 'cabinet', 'file_cabinet'):
+        direct = dict(common, kind=kind)
+        legacy = dict(common, kind='box', box_category=kind)
+        current = dict(common, kind='box', params={'category': kind})
+        for raw in (direct, legacy, current):
+            point = BagelRoutePoint.from_dict(raw, v3=raw is current)
+            assert point.to_editor() == direct
+            assert BagelRoutePoint.from_dict(point.to_editor()).to_dict() == current
+            assert interaction_kind(point.kind) == 'box'
+            assert point.topology()['kind'] == kind
+    assert BagelRoutePoint.from_dict(dict(common, kind='box')).to_dict()['params'] == {}
+
+
 def _js_object_keys(html: str, name: str) -> set[str]:
     """取网页脚本里 ``const NAME = { ... };`` 的键。"""
     body = re.search(rf'const {name} = \{{(.*?)\n\}};', html, re.S)

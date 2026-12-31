@@ -52,7 +52,7 @@ POINT_KINDS: dict[str, tuple[str, str]] = {
     '1': (BEACON, '途径点'),
     '2': ('electronic_safe', '电子保险箱'),
     '3': ('mechanical_safe', '机械保险箱'),
-    '4': ('box', '普通箱子'),
+    '4': ('box', '普通箱柜'),
     '5': ('door', '门'),
     '6': (ELEVATOR, '电梯'),
     '7': (KEYCARD_DOOR, '房卡门'),

@@ -19,8 +19,7 @@ CONTAINERS = (
     ('trash', '垃圾桶'),
     ('medical', '医疗站'),
     ('luggage', '行李箱与提包'),
-    ('cabinet', '文件柜'),
-    ('crates', '箱柜容器'),
+    ('crates', '普通箱柜'),
 )
 
 

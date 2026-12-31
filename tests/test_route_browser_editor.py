@@ -1136,7 +1136,10 @@ def test_editor_asset_services(qt_app, isolated_ctx):
     try:
         assert request('trial/status')['data']['phase'] == 'idle'
         points = request('map-markers?map=' + quote('雅努斯幻境'))['data']
-        assert len(points['markers']) == 264 and len(points['spawns']) == 18
+        assert len(points['markers']) == 255 and len(points['spawns']) == 18
+        assert sum(p['kind'] == 'crates' for p in points['markers']) == 78
+        assert len(points['default_kinds']) == 7
+        assert [len(group['kinds']) for group in points['groups']] == [7, 4]
         assert not request('map-markers?map=unknown')['ok']
         state = request('state')
         source = next(r for r in state['routes'] if r['route_id'] == '录像店-默认')

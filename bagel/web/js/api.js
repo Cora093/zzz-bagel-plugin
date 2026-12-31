@@ -34,7 +34,7 @@ const DEFAULT_KEY_HINTS = [
   { key: '1', kind: 'beacon', label: '途径点' },
   { key: '2', kind: 'electronic_safe', label: '电子保险箱' },
   { key: '3', kind: 'mechanical_safe', label: '机械保险箱' },
-  { key: '4', kind: 'box', label: '普通箱子' },
+  { key: '4', kind: 'box', label: '普通箱柜' },
   { key: '5', kind: 'door', label: '门' },
   { key: '6', kind: 'elevator', label: '电梯' },
   { key: '7', kind: 'keycard_door', label: '房卡门' },

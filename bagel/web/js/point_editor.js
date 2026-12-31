@@ -1,4 +1,4 @@
-import { $, KIND_LABELS, NUDGE_MERGE_MS, canEdit, escapeHtml as esc, hasUnsavedEdits, state,
+import { $, BOX_SUBTYPES, KIND_LABELS, NUDGE_MERGE_MS, canEdit, escapeHtml as esc, hasUnsavedEdits, state,
   routeKey, savedRoute, shownRoute, partsOf, viewPoints, isCustom } from './state.js';
 import { notify, syncTopBar } from './api.js';
 import { draw, clampToMap } from './canvas.js';
@@ -100,13 +100,17 @@ function renderNodeForm(route) {
   const p = route.points[i];
   const form = $('nodeForm');
   form.hidden = false;
-  const kinds = Object.entries(KIND_LABELS).filter(([k]) => k !== 'keycard_door' || route.role === 'room');
+  const kinds = Object.entries(KIND_LABELS).filter(([k]) =>
+    !BOX_SUBTYPES.includes(k) && (k !== 'keycard_door' || route.role === 'room'));
+  const action = BOX_SUBTYPES.includes(p.kind) ? 'box' : p.kind;
+  const subtypes = [['box','不限'], ...BOX_SUBTYPES.map(k => [k,KIND_LABELS[k]])];
   const layers = layersOfMap(route.map_id).map(l => [layerKey(l),shortLayer(layerKey(l))]);
   form.innerHTML = `<div class="strip"><strong>点位 ${i+1}</strong><button id="up">↑</button><button id="down">↓</button>
     <button id="before">前插</button><button id="after">后插</button><button id="pointDelete" class="danger">删除</button></div>
     <div class="line"><label>X<input id="pointX" type="number" value="${p.x}"></label><label>Y<input id="pointY" type="number" value="${p.y}"></label></div>
     <label>所在区域<select id="pointLayer">${options(layers,p.layer)}</select></label>
-    <label>点位动作<select id="kind">${options(kinds,p.kind)}</select></label>
+    <label>点位动作<select id="kind">${options(kinds,action)}</select></label>
+    ${action === 'box' ? `<label>具体类型<select id="boxSubtype">${options(subtypes,p.kind)}</select></label>` : ''}
     ${p.kind === 'elevator' ? `<div class="line"><input id="elevOption" placeholder="目标楼层" value="${esc(p.elevator_option || '')}">
       <select id="elevExit">${options([['forward','出梯向前'],['backward','出梯向后']],p.elevator_exit)}</select></div>` : ''}
     <label>备注<input id="note" value="${esc(p.note || '')}"></label>`;
@@ -119,6 +123,7 @@ function renderNodeForm(route) {
       if (key === 'kind' && value !== 'elevator') {
         delete p.elevator_exit;
         delete p.elevator_option;
+        delete p.transfer;
       }
       if (event.target.tagName === 'SELECT') afterEdit();
       else {
@@ -135,6 +140,7 @@ function renderNodeForm(route) {
   change('pointY','y',true);
   change('pointLayer','layer');
   change('kind','kind');
+  if (action === 'box') change('boxSubtype','kind');
   change('note','note');
   if (p.kind === 'elevator') {
     change('elevOption','elevator_option');

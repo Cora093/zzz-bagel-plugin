@@ -342,23 +342,6 @@ export function drawMarkerV2(g, kind, size) {
       break;
     }
 
-    case 'cabinet': {
-      // 文件柜：青灰色立式双抽屉铁皮柜 + 抽屉缝与浅色拉手
-      drawShell(() => v2RoundRect(g, -7.6, -9.6, 15.2, 19.2, 2.0), '#7a9ab0');
-      g.strokeStyle = '#1f3140';
-      g.lineWidth = 1.8;
-      g.beginPath();
-      g.moveTo(-7.0, 0);
-      g.lineTo(7.0, 0);
-      g.stroke();
-      g.strokeRect(-5.4, -7.4, 10.8, 5.8);
-      g.strokeRect(-5.4, 1.6, 10.8, 5.8);
-      g.fillStyle = hi;
-      g.fillRect(-3.2, -5.2, 6.4, 1.8);
-      g.fillRect(-3.2, 3.8, 6.4, 1.8);
-      break;
-    }
-
     case 'crates': {
       // 箱柜容器：经典暖木棕板条箱 + 框边与对角斜撑
       drawShell(() => v2RoundRect(g, -8.4, -8.4, 16.8, 16.8, 1.8), '#c49258');
