@@ -111,7 +111,7 @@ def _validate(data: dict, catalog: BagelRouteCatalog) -> BagelRouteCatalog:
     for chain in payload['chains']:
         if not isinstance(chain, dict):
             raise ValueError('路线包流程链必须为对象')
-        validate_route_name(chain.get('name'))
+        chain['name'] = validate_route_name(chain.get('name'))
     assets = BagelRouteCatalog(
         catalog.spawns, [], {}, rooms=catalog.rooms, chains=payload['chains']
     )
@@ -301,6 +301,42 @@ def _chain_by_name(chains: list[dict], name: str) -> dict | None:
         (chain for chain in reversed(chains) if chain['name'] == name),
         None,
     )
+
+
+def _cross_type_conflicts(
+    incoming: BagelRouteCatalog, catalog: BagelRouteCatalog
+) -> dict[BagelRouteRef, dict]:
+    routes = {route.name: route.ref for route in catalog.routes}
+    chains = {
+        chain['name']: BagelRouteRef('custom', chain['id'], 'chain')
+        for chain in catalog.chains
+    }
+    conflicts = {}
+
+    def add(ref: BagelRouteRef, name: str, existing: BagelRouteRef, reason: str) -> None:
+        conflicts[ref] = {
+            'kind': ref.kind,
+            'id': ref.route_id,
+            'name': name,
+            'existing_kind': existing.kind,
+            'existing_id': existing.route_id,
+            'existing_name': name,
+            'keys': ['name'],
+            'reason': reason,
+        }
+
+    for route in incoming.routes:
+        if route.name in chains:
+            add(
+                route.ref, route.name, chains[route.name],
+                f'路线名称「{route.name}」与已有流程链重名，无法覆盖',
+            )
+    for chain in incoming.chains:
+        name = chain['name']
+        if name in routes:
+            ref = BagelRouteRef('custom', chain['id'], 'chain')
+            add(ref, name, routes[name], f'流程链名称「{name}」与已有路线重名，无法覆盖')
+    return conflicts
 
 
 def _pack_impact(
@@ -519,7 +555,7 @@ def preview_pack(store: BagelRouteStore, raw: bytes | str) -> dict:
     catalog = store.load_assets()
     active_catalog, active_error = _load_active_catalog(store)
     impact = _pack_impact(incoming, catalog, active_catalog)
-    conflicts = []
+    conflicts = list(_cross_type_conflicts(incoming, catalog).values())
     for kind, new, old in (
         (
             'route',
@@ -596,24 +632,20 @@ def import_pack(
     incoming, source = _read_pack(store, raw)
     result = ImportResult()
     catalog = store.load_assets()
-    active_catalog, _ = _load_active_catalog(store)
+    cross_type = _cross_type_conflicts(incoming, catalog)
     if conflict == 'overwrite':
+        if cross_type:
+            raise ValueError(next(iter(cross_type.values()))['reason'])
+        active_catalog, _ = _load_active_catalog(store)
         _check_overwrite_allowed(_pack_impact(incoming, catalog, active_catalog))
     anchors = deepcopy(catalog.anchors)
     existing_anchor_keys = set(catalog.anchors)
     anchors_plan = {}
     for key in incoming.anchors:
-        if key in existing_anchor_keys:
-            if conflict == 'skip':
-                if incoming.anchors[key] != catalog.anchors[key]:
-                    raise ValueError('同名锚点位置或内容不同，无法复用')
-                anchors_plan[key] = key
-            elif conflict == 'rename':
-                anchors_plan[key] = _new_name(
-                    key, existing_anchor_keys | set(incoming.anchors)
-                )
-            else:
-                anchors_plan[key] = key
+        if key in existing_anchor_keys and conflict == 'rename':
+            anchors_plan[key] = _new_name(
+                key, existing_anchor_keys | set(incoming.anchors)
+            )
         else:
             anchors_plan[key] = key
     result.anchor_id_map.update(anchors_plan)
@@ -630,6 +662,10 @@ def import_pack(
     pending = []
     for route in incoming.routes:
         original = route.ref
+        if conflict == 'skip' and original in cross_type:
+            # 跨类型重名没有可复用的同类引用，不能把流程链当作路段。
+            result.skipped.append(original)
+            continue
         route_anchor_keys = set(route.anchors.values()) & set(incoming.anchors)
         match = _route_match(route, catalog)
         if match is not None and conflict == 'skip':
@@ -667,6 +703,12 @@ def import_pack(
     for chain in incoming.chains:
         key = chain['id']
         original = BagelRouteRef('custom', key, 'chain')
+        segments = [BagelRouteRef.from_dict(item) for item in chain['segments']]
+        if conflict == 'skip' and (
+            original in cross_type or any(ref not in result.id_map for ref in segments)
+        ):
+            result.skipped.append(original)
+            continue
         chain_anchor_keys = set(chain['anchors'].values()) & set(incoming.anchors)
         match = _chain_by_id(catalog.chains, key) or _chain_by_name(
             catalog.chains, chain['name']
@@ -723,10 +765,7 @@ def import_pack(
             side: anchors_plan.get(item, item)
             for side, item in chain['anchors'].items()
         }
-        chain['segments'] = [
-            result.id_map[BagelRouteRef.from_dict(item)].to_dict()
-            for item in chain['segments']
-        ]
+        chain['segments'] = [result.id_map[ref].to_dict() for ref in segments]
         result.record(
             original, BagelRouteRef('custom', key, 'chain'), overwrite=overwrite
         )
@@ -741,5 +780,7 @@ def import_pack(
             target = anchors_plan.get(key, key)
             if key not in existing_anchor_keys or conflict in ('rename', 'overwrite'):
                 anchors[target] = deepcopy(incoming.anchors[key])
+            elif incoming.anchors[key] != catalog.anchors[key]:
+                raise ValueError('同名锚点位置或内容不同，无法复用')
         store.save_chains(anchors, list(chains.values()), pending)
     return result

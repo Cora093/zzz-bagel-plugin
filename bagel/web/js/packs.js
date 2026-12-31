@@ -32,10 +32,12 @@ export function packs() {
 }
 
 function preview(raw,pack) {
-  const conflicts = (pack.conflicts || []).map(c => `<p>${esc(c.name)} → ${esc(c.existing_name)}</p>`).join('');
+  const items = pack.conflicts || [];
+  const conflicts = items.map(c => `<p>${esc(c.reason || (c.name + ' → ' + c.existing_name))}</p>`).join('');
   const affectedActive = pack.affected_active || [];
   const affectedExternal = pack.affected_external_routes || [];
-  const protectedOverwrite = affectedActive.length > 0 || affectedExternal.length > 0;
+  const protectedOverwrite = affectedActive.length > 0 || affectedExternal.length > 0
+    || items.some(c => c.existing_kind && c.existing_kind !== c.kind);
   const impact = [
     pack.active_error ? `<p>无法读取已启用路线：${esc(pack.active_error)}</p>` : '',
     affectedActive.length ? `<p><strong>覆盖会影响当前已启用的路线：</strong>${affectedActive.map(item => esc(item.name)).join('、')}</p>` : '',

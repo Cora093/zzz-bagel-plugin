@@ -304,8 +304,10 @@ class PackDialog(MessageBoxBase):
             details.setWordWrap(True)
             active_affected = pack.get('affected_active') or []
             external_affected = pack.get('affected_external_routes') or []
-            protected_overwrite = bool(active_affected or external_affected)
             conflicts = pack['conflicts']
+            protected_overwrite = bool(active_affected or external_affected) or any(
+                item.get('existing_kind', item['kind']) != item['kind'] for item in conflicts
+            )
             lines = [
                 f'{pack["name"]} · {pack["version"]}',
                 '、'.join(pack['map_ids']),
@@ -328,7 +330,7 @@ class PackDialog(MessageBoxBase):
             if conflicts:
                 lines.append(f'发现 {len(conflicts)} 项冲突')
                 lines.extend(
-                    f'{item["name"]} → {item["existing_name"]}'
+                    item.get('reason') or f'{item["name"]} → {item["existing_name"]}'
                     for item in conflicts
                 )
             details.setText('\n'.join(lines))

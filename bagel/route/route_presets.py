@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -208,7 +209,7 @@ class PresetStore:
     @serialized
     def load(self, *, restoring: bool = False) -> dict:
         if not self.path.exists():
-            presets = yaml.safe_load((PLUGIN_DIR / 'data/presets.yml').read_bytes())
+            presets = json.loads((PLUGIN_DIR / 'data/presets.json').read_bytes())
             for preset in presets:
                 preset['base_preset_hash'] = preset_hash(preset)
             data = {

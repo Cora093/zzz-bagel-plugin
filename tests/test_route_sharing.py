@@ -471,6 +471,94 @@ def test_pack_chain_name_limit_and_cross_type_collision(
         import_pack(rejected, cross, conflict='overwrite')
 
 
+def test_pack_chain_whitespace(store, tmp_path):
+    make_chain(store)
+    raw = export_pack(
+        store, [BagelRouteRef('custom', 'chain', 'chain')], pack_id='trim', name='空白'
+    )
+    padded = edit_pack(
+        raw, lambda d: d['payload']['chains'][0].update(name='  带空格链  ')
+    )
+    dest = BagelRouteStore(None, tmp_path / 'dest')
+    assert validate_pack(dest, padded).chains[0]['name'] == '带空格链'
+    import_pack(dest, padded)
+    assert dest.load_assets().chains[0]['name'] == '带空格链'
+    other = edit_pack(padded, lambda d: d['payload']['chains'][0].update(id='other'))
+    conflicts = [c for c in preview_pack(dest, other)['conflicts'] if c['kind'] == 'chain']
+    assert [(c['name'], c['keys']) for c in conflicts] == [('带空格链', ['name'])]
+    assert not import_pack(dest, other, conflict='skip')
+    import_pack(dest, other, conflict='rename')
+    assert {c['name'] for c in dest.load_assets().chains} == {'带空格链', '带空格链_1'}
+
+
+@pytest.mark.parametrize('kind', ['route', 'chain'])
+@pytest.mark.parametrize('policy', ['preview', 'rename', 'skip', 'overwrite'])
+def test_pack_cross_type_name(store, tmp_path, kind, policy):
+    dest = BagelRouteStore(None, tmp_path / 'dest')
+    name = '名' * 40
+    chain_store, route_store = (dest, store) if kind == 'route' else (store, dest)
+    anchors, chain, first, last = make_chain(chain_store)
+    chain['name'] = name
+    chain_store.save_chains(anchors, [chain])
+    route = route_store.copy_route(BagelRouteRef('default', '录像店-默认'), name)
+    chain_ref = BagelRouteRef('custom', chain['id'], 'chain')
+    incoming, local = (route.ref, chain_ref) if kind == 'route' else (chain_ref, route.ref)
+    raw = export_pack(store, [incoming], pack_id='cross', name='重名')
+    if kind == 'chain':
+        raw = edit_pack(raw, lambda d: d['payload']['chains'][0].update(name=f'  {name}  '))
+    before = dest.load_assets()
+    if policy == 'preview':
+        preview = preview_pack(dest, raw)
+        assert preview['needs_choice']
+        conflict, = preview['conflicts']
+        assert (conflict['kind'], conflict['existing_kind']) == (kind, local.kind)
+        assert (conflict['id'], conflict['existing_id']) == (incoming.route_id, local.route_id)
+        assert conflict['keys'] == ['name'] and conflict['name'] == name
+        assert '流程链' in conflict['reason'] and '路线' in conflict['reason']
+    elif policy == 'overwrite':
+        with pytest.raises(ValueError, match='路线名称.*流程链|流程链名称.*路线'):
+            import_pack(dest, raw, conflict=policy)
+    elif policy == 'skip':
+        result = import_pack(dest, raw, conflict=policy)
+        assert result.skipped == [incoming]
+        assert set(result.imported) == ({first.ref, last.ref} if kind == 'chain' else set())
+    else:
+        result = import_pack(dest, raw, conflict=policy)
+        assert dest.load_assets().resolve(result.id_map[incoming]).name == '名' * 38 + '_1'
+    after = dest.load_assets()
+    assert after.resolve(local).to_dict() == before.resolve(local).to_dict()
+    names = [item.name for item in after.all_routes()]
+    assert len(set(names)) == len(names)
+    if policy in ('preview', 'overwrite') or (policy == 'skip' and kind == 'route'):
+        assert after.anchors == before.anchors and after.chains == before.chains
+        assert [r.to_dict() for r in after.routes] == [r.to_dict() for r in before.routes]
+
+
+def test_pack_skip_cross_type_segment_and_dependent_chain(store):
+    make_chain(store)
+    raw = export_pack(
+        store, [BagelRouteRef('custom', 'chain', 'chain')], pack_id='dep', name='依赖'
+    )
+
+    def change(data):
+        payload = data['payload']
+        last = next(r for r in payload['routes'] if r['id'] == 'custom_b')
+        last.update(id='custom_new', name='链')
+        last['anchors']['end'] = 'solo'
+        end = next(a for a in payload['anchors'] if a['id'] == 'end')
+        end.update(id='solo', name='独占')
+        chain = payload['chains'][0]
+        chain.update(id='new_chain', name='新链')
+        chain['segments'][-1]['id'] = 'custom_new'
+        chain['anchors']['end'] = 'solo'
+
+    before = store.chains_path.read_bytes()
+    result = import_pack(store, edit_pack(raw, change), conflict='skip')
+    assert not result and len(result.skipped) == 3
+    assert store.chains_path.read_bytes() == before
+    assert 'solo' not in store.load_assets().anchors
+
+
 def test_pack_survives_corrupt_settings(store, empty_work_dir):
     route = store.load_assets().routes[0]
     raw = export_pack(store, [route.ref], pack_id='corrupt', name='损坏配置')

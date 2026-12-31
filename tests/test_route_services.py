@@ -83,6 +83,11 @@ def test_invalid_marker_status(store, tmp_path, monkeypatch, marker):
         ({'remove': 'y'}, '缺少'),
         ({'extra': 1}, '多出'),
         ({'kind': 'unknown'}, 'kind'),
+        *[
+            ({field: value}, field)
+            for field in ('kind', 'status', 'layer')
+            for value in ([], {}, 1, None)
+        ],
         ({'x': True}, 'x'),
         ({'y': '10'}, 'y'),
         ({'x': 4001}, 'x'),

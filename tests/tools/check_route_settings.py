@@ -22,6 +22,7 @@ def check(work: Path, theme: str) -> None:
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QFileDialog
     from qfluentwidgets import (
+        BodyLabel,
         CaptionLabel,
         ComboBox,
         MessageBox,
@@ -180,10 +181,12 @@ def check(work: Path, theme: str) -> None:
             raise AssertionError('覆盖已启用路线应被拒绝')
         impact_dialog = PackDialog(impact_store, page)
         seen = []
+        details = []
 
         def fake_exec(box):
             combos = box.findChildren(ComboBox)
             if combos:
+                details.append('\n'.join(label.text() for label in box.findChildren(BodyLabel)))
                 seen.append(
                     [combos[0].itemText(i) for i in range(combos[0].count())]
                 )
@@ -198,7 +201,20 @@ def check(work: Path, theme: str) -> None:
             patch.object(MessageBoxBase, 'exec', fake_exec),
         ):
             impact_dialog._import()
-        assert seen == [['另存副本', '跳过']]
+            for kind, existing_kind, reason in (
+                ('route', 'chain', '路线名称「测试」与已有流程链重名，无法覆盖'),
+                ('chain', 'route', '流程链名称「测试」与已有路线重名，无法覆盖'),
+            ):
+                preview = preview_pack(impact_store, raw)
+                preview['affected_active'] = []
+                preview['conflicts'] = [{
+                    'name': '测试', 'existing_name': '测试', 'kind': kind,
+                    'existing_kind': existing_kind, 'reason': reason,
+                }]
+                with patch('bagel.gui.route_settings.preview_pack', return_value=preview):
+                    impact_dialog._import()
+                assert reason in details[-1]
+        assert seen == [['另存副本', '跳过']] * 3
         impact_dialog.close()
         impact_dialog.deleteLater()
         drain()

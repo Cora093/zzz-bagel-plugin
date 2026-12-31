@@ -25,7 +25,7 @@ CONTAINERS = (
 
 
 def map_markers(store: BagelRouteStore, map_id: str) -> dict:
-    if map_id not in MAPS:
+    if not isinstance(map_id, str) or map_id not in MAPS:
         raise ValueError('请选择已支持的地图')
     path = PLUGIN_DIR / 'data' / 'map_markers' / f'{map_id}.json'
     markers = json.loads(path.read_bytes())
@@ -35,7 +35,11 @@ def map_markers(store: BagelRouteStore, map_id: str) -> dict:
     kinds = {kind for kind, _ in (*CHESTS, *CONTAINERS)}
     expected = {'kind', 'layer', 'status', 'x', 'y'}
     for index, marker in enumerate(markers, 1):
-        if not isinstance(marker, dict) or marker.get('status') not in ('normal', 'rotating'):
+        if (
+            not isinstance(marker, dict)
+            or not isinstance(marker.get('status'), str)
+            or marker['status'] not in ('normal', 'rotating')
+        ):
             raise ValueError(f'{map_id}第 {index} 个参考点的 status 必须为 normal 或 rotating')
         if set(marker) != expected:
             missing = sorted(expected - set(marker))
@@ -44,7 +48,7 @@ def map_markers(store: BagelRouteStore, map_id: str) -> dict:
                 f'{map_id}第 {index} 个参考点字段必须是 kind、layer、status、x、y，'
                 f'缺少 {missing} 或多出 {extra}'
             )
-        if marker['kind'] not in kinds:
+        if not isinstance(marker['kind'], str) or marker['kind'] not in kinds:
             raise ValueError(f'{map_id}第 {index} 个参考点的 kind 未登记：{marker["kind"]}')
         for axis in ('x', 'y'):
             value = marker[axis]

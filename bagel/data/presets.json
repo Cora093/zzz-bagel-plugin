@@ -1,0 +1,322 @@
+[
+  {
+    "id": "official_janus_run",
+    "name": "雅努斯 · 高危跑刀",
+    "schema_version": 1,
+    "version": "1.0.0",
+    "scope": "single_map",
+    "origin": "official",
+    "meta": {
+      "summary": "雅努斯图鉴收集（高危默认 3 条）",
+      "tags": [
+        "跑刀",
+        "零消耗"
+      ]
+    },
+    "map_id": "雅努斯幻境",
+    "difficulty": "高危",
+    "mode": "run",
+    "keycard_rooms": [],
+    "strategy_defaults": {
+      "blueprint_priority": true,
+      "low_priority_mode": "default",
+      "skip_low_yield": false
+    },
+    "enabled_refs": [
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "录像店-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "白鸽工地站-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "六昏街南站-默认"
+      }
+    ]
+  },
+  {
+    "id": "official_janus_run_hard",
+    "name": "雅努斯 · 困难跑刀",
+    "schema_version": 1,
+    "version": "1.0.0",
+    "scope": "single_map",
+    "origin": "official",
+    "meta": {
+      "summary": "未解锁高危时使用（非高危 3 条）",
+      "tags": [
+        "跑刀",
+        "非高危"
+      ]
+    },
+    "map_id": "雅努斯幻境",
+    "difficulty": "困难",
+    "mode": "run",
+    "keycard_rooms": [],
+    "strategy_defaults": {
+      "blueprint_priority": true,
+      "low_priority_mode": "default",
+      "skip_low_yield": false
+    },
+    "enabled_refs": [
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "录像店-非高危"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "白鸽工地站-非高危"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "六昏街南站-默认"
+      }
+    ]
+  },
+  {
+    "id": "official_blackwater_run",
+    "name": "黑水 · 高危跑刀",
+    "schema_version": 1,
+    "version": "1.0.0",
+    "scope": "single_map",
+    "origin": "official",
+    "meta": {
+      "summary": "黑水基地图鉴收集（高危默认 4 条）",
+      "tags": [
+        "跑刀",
+        "零消耗"
+      ]
+    },
+    "map_id": "黑水基地",
+    "difficulty": "高危",
+    "mode": "run",
+    "keycard_rooms": [],
+    "strategy_defaults": {
+      "blueprint_priority": true,
+      "low_priority_mode": "default",
+      "skip_low_yield": false
+    },
+    "enabled_refs": [
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "设备检修站下水道-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "设备检修站 D23-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "仓储区右上角-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "仓储区左下角-默认"
+      }
+    ]
+  },
+  {
+    "id": "official_suburb_keycard_safe",
+    "name": "城郊 · 开房卡（用完即停）",
+    "schema_version": 1,
+    "version": "1.0.0",
+    "scope": "single_map",
+    "origin": "official",
+    "meta": {
+      "summary": "清理城郊现有门禁卡（13 条路线）",
+      "tags": [
+        "开卡",
+        "不买卡"
+      ]
+    },
+    "map_id": "城郊幻境",
+    "difficulty": "高危",
+    "mode": "keycard",
+    "keycard_rooms": [
+      "windworn_motel_2f",
+      "bunless_zhibangbang",
+      "bunless_storage_2f"
+    ],
+    "strategy_defaults": {
+      "blueprint_priority": true,
+      "low_priority_mode": "default",
+      "skip_low_yield": true,
+      "auto_buy_keycard": false
+    },
+    "enabled_refs": [
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "汽车旅馆二层-房间段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "风蚀公路_高-汽车旅馆二层-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "风蚀公路_低-汽车旅馆二层-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "芝邦邦餐厅-房间段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "野人镇_东-芝邦邦餐厅-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "野人镇_西-芝邦邦餐厅-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "巴哈姆特仓库_北-芝邦邦餐厅-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "巴哈姆特仓库_东-芝邦邦餐厅-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "仓储中心二层板房-房间段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "野人镇_东-仓储中心二层板房-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "野人镇_西-仓储中心二层板房-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "巴哈姆特仓库_北-仓储中心二层板房-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "巴哈姆特仓库_东-仓储中心二层板房-入口段-默认"
+      }
+    ]
+  },
+  {
+    "id": "official_suburb_keycard_autobuy",
+    "name": "城郊 · 开房卡（自动补卡）",
+    "schema_version": 1,
+    "version": "1.0.0",
+    "scope": "single_map",
+    "origin": "official",
+    "meta": {
+      "summary": "自动补卡刷城郊图鉴（13 条路线）",
+      "tags": [
+        "开卡",
+        "自动买卡"
+      ]
+    },
+    "map_id": "城郊幻境",
+    "difficulty": "高危",
+    "mode": "keycard",
+    "keycard_rooms": [
+      "windworn_motel_2f",
+      "bunless_zhibangbang",
+      "bunless_storage_2f"
+    ],
+    "strategy_defaults": {
+      "blueprint_priority": true,
+      "low_priority_mode": "default",
+      "skip_low_yield": true,
+      "auto_buy_keycard": true
+    },
+    "enabled_refs": [
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "汽车旅馆二层-房间段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "风蚀公路_高-汽车旅馆二层-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "风蚀公路_低-汽车旅馆二层-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "芝邦邦餐厅-房间段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "野人镇_东-芝邦邦餐厅-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "野人镇_西-芝邦邦餐厅-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "巴哈姆特仓库_北-芝邦邦餐厅-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "巴哈姆特仓库_东-芝邦邦餐厅-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "仓储中心二层板房-房间段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "野人镇_东-仓储中心二层板房-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "野人镇_西-仓储中心二层板房-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "巴哈姆特仓库_北-仓储中心二层板房-入口段-默认"
+      },
+      {
+        "kind": "route",
+        "source": "default",
+        "id": "巴哈姆特仓库_东-仓储中心二层板房-入口段-默认"
+      }
+    ]
+  }
+]
