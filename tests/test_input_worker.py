@@ -40,10 +40,10 @@ def worker(monkeypatch: pytest.MonkeyPatch) -> tuple[BagelInputWorker, _Keys]:
     result.shutdown()
 
 
-def _wait(predicate, timeout: float = 2.0) -> None:
-    deadline = time.time() + timeout
+def _wait(predicate, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
     while not predicate():
-        assert time.time() < deadline, '等待超时'
+        assert time.monotonic() < deadline, '等待超时'
         time.sleep(0.002)
 
 
@@ -61,6 +61,155 @@ def _build_worker(
     return BagelInputWorker(ctx, trust_initial_ratio=trust_initial_ratio)
 
 
+def test_cancel_invalidates_dequeued_f_before_waiting_for_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """首段鼠标输入卡住时，已出队的旧 F 也必须失效。"""
+    controller = Mock()
+    worker = _build_worker(monkeypatch, controller)
+    turn_entered, allow_turn = threading.Event(), threading.Event()
+    dequeued, allow_f = threading.Event(), threading.Event()
+    cancelling = threading.Event()
+    turn = worker._turn_worker
+    pause = turn.set_paused
+
+    def block_turn(_angle):
+        turn_entered.set()
+        assert allow_turn.wait(10)
+
+    def delayed_f(command):
+        dequeued.set()
+        assert allow_f.wait(10)
+        worker._run_instant(command)
+
+    def observe_pause(paused):
+        cancelling.set()
+        pause(paused)
+
+    controller.turn_by_angle_diff.side_effect = block_turn
+    monkeypatch.setattr(worker._instant_channel, '_handler', delayed_f)
+    monkeypatch.setattr(turn, 'set_paused', observe_pause)
+    worker.submit_turn(150)
+    dispatch = threading.Thread(target=turn._dispatch_turn, args=(150, 2, None, turn._epoch))
+    cancel = threading.Thread(target=worker.cancel_pending_inputs)
+    try:
+        dispatch.start()
+        assert turn_entered.wait(5)
+        worker.hold_interact()
+        assert dequeued.wait(5)
+        cancel.start()
+        assert cancelling.wait(5)
+        allow_f.set()
+        _wait(lambda: worker.instant_idle)
+        controller.interact.assert_not_called()
+        assert worker._cancel_event.is_set()
+    finally:
+        allow_f.set()
+        allow_turn.set()
+        dispatch.join(5)
+        if cancel.ident is not None:
+            cancel.join(5)
+        worker.shutdown()
+    assert not dispatch.is_alive() and not cancel.is_alive()
+    controller.turn_by_angle_diff.assert_called_once()
+
+
+@pytest.mark.parametrize('blocked_key', ['w', 's'])
+def test_release_rejects_concurrent_f_and_forward(monkeypatch: pytest.MonkeyPatch, blocked_key: str) -> None:
+    """全量松 W 时投递 F，或同步松 S 时请求 W，都不能在松键后补按。"""
+    controller = Mock()
+    worker = _build_worker(monkeypatch, controller)
+    releasing, proceed = threading.Event(), threading.Event()
+
+    def block_release(press=False, release=False):
+        if release:
+            releasing.set()
+            assert proceed.wait(10)
+
+    getattr(controller, f'move_{blocked_key}').side_effect = block_release
+    release = threading.Thread(target=worker.release_all)
+    try:
+        if blocked_key == 's':
+            worker.hold_backward()
+            _wait(lambda: worker._backward_down)
+        release.start()
+        assert releasing.wait(5)
+        if blocked_key == 'w':
+            worker.hold_interact()
+        elif worker.hold_forward():
+            _wait(lambda: worker._forward_down)
+        proceed.set()
+        release.join(5)
+        assert not release.is_alive()
+        _wait(lambda: worker.instant_idle)
+        assert controller.interact.call_args_list == [call(release=True)]
+        assert call(press=True) not in controller.move_w.call_args_list
+        assert not worker._forward_down and not worker._forward_want
+        assert not worker._backward_down and not worker._backward_want
+    finally:
+        proceed.set()
+        worker.shutdown()
+
+
+def test_shutdown_timeout_releases_after_delayed_press(monkeypatch: pytest.MonkeyPatch) -> None:
+    """控制器在真正按下前卡住，超时后仍由原通道完成最后一次松键。"""
+    controller = Mock()
+    logger = Mock()
+    monkeypatch.setattr(input_worker, 'log', logger)
+    worker = _build_worker(monkeypatch, controller)
+    pressing, proceed = threading.Event(), threading.Event()
+    events = []
+
+    def interact(press=False, release=False):
+        if press:
+            pressing.set()
+            assert proceed.wait(10)
+        events.append('DOWN' if press else 'UP')
+
+    controller.interact.side_effect = interact
+    try:
+        worker.hold_interact()
+        assert pressing.wait(5)
+        stopped = worker.shutdown()
+        retry = worker.shutdown()
+        assert worker._instant_channel._thread.is_alive()
+        proceed.set()
+        worker._instant_channel._thread.join(5)
+        finished = worker.shutdown()
+        assert events == ['DOWN', 'UP']
+        assert stopped is False and retry is False and finished is True
+        assert any('超时' in args[0] for args, _ in logger.error.call_args_list)
+    finally:
+        proceed.set()
+        worker.shutdown()
+
+
+def test_shutdown_timeout_includes_turn_dispatch_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """转向首段阻塞时，停机能按总期限返回，按键也能先松开。"""
+    controller = Mock()
+    entered, proceed, released = threading.Event(), threading.Event(), threading.Event()
+
+    def block_turn(_angle):
+        entered.set()
+        assert proceed.wait(10)
+
+    controller.turn_by_angle_diff.side_effect = block_turn
+    controller.interact.side_effect = lambda release: released.set()
+    monkeypatch.setattr(input_worker._HeadingFeed, 'remaining', lambda *args: 0.0)
+    worker = _build_worker(monkeypatch, controller, real_turn=True, trust_initial_ratio=True)
+    worker._turn_worker._sampler = Mock(return_value=0.0)
+    try:
+        worker.submit_turn(150)
+        assert entered.wait(5)
+        assert worker.shutdown(timeout=0.1) is False
+        assert released.wait(5)
+        assert worker._turn_worker._thread.is_alive()
+        proceed.set()
+        assert worker.shutdown(timeout=5) is True
+        controller.turn_by_angle_diff.assert_called_once()
+    finally:
+        proceed.set()
+        worker.shutdown()
+
+
 def test_cancel_pending_inputs_waits_for_inflight_hold_interact_and_releases_f(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -74,7 +223,7 @@ def test_cancel_pending_inputs_waits_for_inflight_hold_interact_and_releases_f(
         def interact(self, press: bool = False, release: bool = False) -> None:
             if press:
                 self.press_entered.set()
-                assert self.allow_press.wait(2.0)
+                assert self.allow_press.wait(10)
             self.events.append(('interact', bool(press)))
 
         def move_w(self, press: bool = False, release: bool = False) -> None:
@@ -93,14 +242,14 @@ def test_cancel_pending_inputs_waits_for_inflight_hold_interact_and_releases_f(
     worker = _build_worker(monkeypatch, controller)
     try:
         worker.hold_interact()
-        assert controller.press_entered.wait(2.0)
+        assert controller.press_entered.wait(5)
         cancel = threading.Thread(target=worker.cancel_pending_inputs)
         cancel.start()
-        time.sleep(0.05)
+        assert worker._cancel_event.wait(5)
         assert cancel.is_alive(), '取消必须先等待在途的按下动作退出'
         assert controller.events == [], '在途按下未完成前不应提前松键'
         controller.allow_press.set()
-        cancel.join(timeout=2.0)
+        cancel.join(timeout=5)
         assert not cancel.is_alive()
         assert controller.events[0] == ('interact', True)
         assert controller.events[-1] == ('interact', False)
@@ -124,29 +273,29 @@ def test_cancel_aborts_waiting_tap_interact_without_later_input(
                 self.pressed.set()
 
         def move_w(self, press: bool = False, release: bool = False) -> None:
-            pass
+            self.events.append(('w', press))
 
         def move_s(self, press: bool = False, release: bool = False) -> None:
-            pass
+            self.events.append(('s', press))
 
         def move_a(self, press: bool = False, release: bool = False) -> None:
-            pass
+            self.events.append(('a', press))
 
         def move_d(self, press: bool = False, release: bool = False) -> None:
-            pass
+            self.events.append(('d', press))
 
     controller = Controller()
     worker = _build_worker(monkeypatch, controller)
     try:
-        worker.tap_interact(duration=0.25)
+        worker.tap_interact(duration=30)
         worker.side_step(1, duration=0.25)
-        assert controller.pressed.wait(2.0)
-        started = time.monotonic()
-        worker.cancel_pending_inputs()
-        assert time.monotonic() - started < 0.15, '按住等待应被取消事件立刻中断'
-        count = len(controller.events)
-        time.sleep(0.3)
-        assert len(controller.events) == count, '松键后不应再有补发的按键'
+        assert controller.pressed.wait(5)
+        cancel = threading.Thread(target=worker.cancel_pending_inputs)
+        cancel.start()
+        cancel.join(5)
+        assert not cancel.is_alive()
+        _wait(lambda: worker.instant_idle)
+        assert [key for key, pressed in controller.events if pressed] == ['interact']
         assert controller.events[-1] == ('interact', False)
     finally:
         worker.shutdown()
@@ -181,14 +330,14 @@ def test_cancel_aborts_waiting_side_step_without_later_input(
     controller = Controller()
     worker = _build_worker(monkeypatch, controller)
     try:
-        worker.side_step(1, duration=0.25)
-        assert controller.pressed.wait(2.0)
-        started = time.monotonic()
-        worker.cancel_pending_inputs()
-        assert time.monotonic() - started < 0.15
-        count = len(controller.events)
-        time.sleep(0.3)
-        assert len(controller.events) == count
+        worker.side_step(1, duration=30)
+        assert controller.pressed.wait(5)
+        cancel = threading.Thread(target=worker.cancel_pending_inputs)
+        cancel.start()
+        cancel.join(5)
+        assert not cancel.is_alive()
+        _wait(lambda: worker.instant_idle)
+        assert [key for key, pressed in controller.events if pressed] == ['d']
         assert controller.events[-1] == ('d', False)
     finally:
         worker.shutdown()
@@ -206,7 +355,7 @@ def test_cancel_waits_for_inflight_tap_center_and_drops_queued_click(
 
         def click(self, _point: object, press_time: float = 0.0) -> None:
             self.click_entered.set()
-            assert self.allow_click.wait(2.0)
+            assert self.allow_click.wait(10)
             self.events.append(('click', press_time))
 
         def move_d(self, press: bool = False, release: bool = False) -> None:
@@ -231,15 +380,15 @@ def test_cancel_waits_for_inflight_tap_center_and_drops_queued_click(
     try:
         worker.tap_center(duration=0.08)
         worker.side_step(1, duration=0.2)
-        assert controller.click_entered.wait(2.0)
+        assert controller.click_entered.wait(5)
         cancel = threading.Thread(target=worker.cancel_pending_inputs)
         cancel.start()
-        time.sleep(0.05)
+        assert worker._cancel_event.wait(5)
         assert cancel.is_alive(), '点击在途时取消必须等点击退出后再松键'
         controller.allow_click.set()
-        cancel.join(timeout=2.0)
+        cancel.join(timeout=5)
         assert not cancel.is_alive()
-        time.sleep(0.1)
+        _wait(lambda: worker.instant_idle)
         assert controller.events == [('click', 0.08)]
     finally:
         controller.allow_click.set()
@@ -264,7 +413,7 @@ def test_cancel_stops_inflight_chunked_turn_before_next_chunk(
         def turn_by_angle_diff(self, angle: float) -> None:
             self.turns.append(angle)
             self.turn_entered.set()
-            assert self.allow_turn.wait(2.0)
+            assert self.allow_turn.wait(10)
 
         def interact(self, press: bool = False, release: bool = False) -> None:
             pass
@@ -287,15 +436,15 @@ def test_cancel_stops_inflight_chunked_turn_before_next_chunk(
     try:
         worker._turn_enabled = True
         worker.submit_turn(150.0)
-        assert controller.turn_entered.wait(2.0)
+        assert controller.turn_entered.wait(5)
         cancel = threading.Thread(target=worker.cancel_pending_inputs)
         cancel.start()
-        time.sleep(0.05)
+        assert worker._cancel_event.wait(5)
         assert cancel.is_alive(), '转向段在途时取消必须等该段退出'
         controller.allow_turn.set()
-        cancel.join(timeout=2.0)
+        cancel.join(timeout=5)
         assert not cancel.is_alive()
-        time.sleep(0.1)
+        assert worker._turn_worker._paused
         assert controller.turns == [75.0]
     finally:
         controller.allow_turn.set()
@@ -357,6 +506,12 @@ def test_release_all_syncs_forward_and_backward_ledger(
         assert ('w', False) in controller.events
         assert ('s', False) in controller.events
         before = controller.count_down('w')
+        assert not worker.hold_forward()
+        assert not worker.step_forward(0.1)
+        worker.hold_backward()
+        worker.hold_interact()
+        assert not worker._backward_want and worker.instant_idle
+        worker.set_turn_paused(False)
         worker.hold_forward()
         _wait(lambda: controller.count_down('w') > before)
     finally:

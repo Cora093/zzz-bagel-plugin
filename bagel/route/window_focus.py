@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+from collections.abc import Callable
 from typing import Any
 
 from one_dragon.utils.log_utils import log
@@ -108,6 +109,12 @@ def get_window_pid(hwnd: int) -> int:
         return 0
 
 
+def safe_window_title(title: str) -> str:
+    """只保留路径最后一段，避免目录和换行进入日志。"""
+    name = title.replace('\\', '/').rsplit('/', 1)[-1]
+    return ' '.join(name.split())
+
+
 def get_window_title(hwnd: int) -> str:
     """窗口标题；读不到时返回空串。"""
     if not hwnd:
@@ -117,7 +124,7 @@ def get_window_title(hwnd: int) -> str:
         length = int(user32.GetWindowTextLengthW(int(hwnd)))
         buffer = ctypes.create_unicode_buffer(max(1, length + 1))
         user32.GetWindowTextW(int(hwnd), buffer, len(buffer))
-        return buffer.value or ''
+        return safe_window_title(buffer.value)
     except Exception:
         return ''
 
@@ -171,7 +178,7 @@ def restore_window(hwnd: int) -> None:
         log.debug('还原窗口失败', exc_info=True)
 
 
-def force_foreground_window(hwnd: int) -> None:
+def force_foreground_window(hwnd: int, guard: Callable[[], str | None] | None = None) -> str | None:
     """第二层拉回：挂接前台线程输入后置顶并设为前台，``finally`` 必解除挂接。
 
     不盲信返回值，调用方需用真实 ``GetForegroundWindow()`` 二次核实。
@@ -181,26 +188,36 @@ def force_foreground_window(hwnd: int) -> None:
     try:
         user32 = _user32()
         fg_hwnd = get_foreground_hwnd()
+        if fg_hwnd == hwnd:
+            return None
         fg_tid = 0
         if fg_hwnd:
             try:
                 pid = ctypes.c_ulong(0)
                 fg_tid = int(user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(pid)))
+                if pid.value and pid.value == current_process_id():
+                    return guard() if guard else None
             except Exception:
                 fg_tid = 0
         cur_tid = int(_kernel32().GetCurrentThreadId())
         attached = False
         try:
+            if guard and (blocked := guard()) is not None:
+                return blocked
             if fg_tid and fg_tid != cur_tid:
                 try:
                     attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
                 except Exception:
                     attached = False
                     log.debug('挂接前台窗口输入线程失败', exc_info=True)
+            if guard and (blocked := guard()) is not None:
+                return blocked
             try:
                 user32.BringWindowToTop(int(hwnd))
             except Exception:
                 log.debug('置顶窗口失败', exc_info=True)
+            if guard and (blocked := guard()) is not None:
+                return blocked
             try:
                 user32.SetForegroundWindow(int(hwnd))
             except Exception:

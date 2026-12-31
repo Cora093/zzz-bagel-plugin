@@ -13,6 +13,7 @@ from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
 
 from bagel import app as bagel_app
+from bagel.operation import unlock_safe
 from bagel.operation.operation import BagelOperation, BagelRecoverableFailure
 from bagel.route import route_walker, window_focus
 from bagel.route.input_worker import BagelInputWorker
@@ -134,7 +135,7 @@ class FocusState:
         self.restore_calls.append(int(hwnd))
         self.iconic.discard(int(hwnd))
 
-    def force(self, hwnd: int) -> None:
+    def force(self, hwnd: int, guard=None) -> None:
         self.force_calls.append(int(hwnd))
         if self.on_force is not None:
             self.on_force()
@@ -398,6 +399,133 @@ def test_stop_or_pause_interrupts_wait_and_confirm_without_hard_sleep(env: Env) 
     assert walker.foreground_stop_reason is None
 
 
+@pytest.mark.parametrize('change', ['stop', 'pause', 'self'])
+def test_active_interrupt_prevents_force(env: Env, change: str) -> None:
+    env.focus.foreground_hwnd = OTHER_HWND
+
+    def interrupt():
+        if change == 'self':
+            env.focus.foreground_hwnd = SELF_HWND
+        else:
+            setattr(env.ctx.run_context, f'is_context_{change}', True)
+
+    env.focus.on_active = interrupt
+    env.focus.on_force = lambda: setattr(env.focus, 'foreground_hwnd', GAME_HWND)
+    result = env.walker._foreground_gate()
+    assert env.focus.force_calls == []
+    assert env.walker.refocus_count == 1
+    if change == 'self':
+        assert result.is_fail and result.status == env.walker.STATUS_NOT_FOREGROUND
+        assert env.walker.foreground_stop_reason == 'self_window'
+    else:
+        assert result.result == OperationRoundResultEnum.WAIT
+    assert env.clock.now == pytest.approx(102)
+
+
+def test_paused_foreground_still_blocks_input(env: Env) -> None:
+    env.ctx.run_context.is_context_pause = True
+    result = env.walker._foreground_gate()
+    assert result is not None and result.result == OperationRoundResultEnum.WAIT
+
+
+@pytest.mark.parametrize('node', ['enter_unlock', 'wait_unlock_ui', 'timing_hits', 'wait_search'])
+@pytest.mark.parametrize('scene', ['old', 'new_child', 'self', 'during_ring', 'recovered'])
+def test_unlock_nodes_guard_prompt_and_ring_input(
+    env: Env, monkeypatch: pytest.MonkeyPatch, node: str, scene: str,
+) -> None:
+    """由真实路线构造子操作，在节点入口和光圈识别结束时分别制造失焦。"""
+    def ring(_screen):
+        if scene == 'during_ring':
+            env.focus.foreground_hwnd = SELF_HWND
+        return '红', 190
+
+    def execute(op):
+        op.last_screenshot = env.walker.last_screenshot
+        op.last_screenshot_time = 99 if scene in ('old', 'new_child') else 104
+        if scene != 'new_child':
+            op.recovery.last_input_frame = 102
+        op._has = Mock(side_effect=lambda area, *_: area == '大保险解锁提示')
+        op.is_bagel_result = Mock(return_value=False)
+        if scene == 'self':
+            env.focus.foreground_hwnd = SELF_HWND
+        if scene == 'recovered':
+            env.focus.foreground_hwnd = OTHER_HWND
+            env.focus.on_active = lambda: setattr(env.focus, 'foreground_hwnd', GAME_HWND)
+        result = getattr(op, node)()
+        env.ctx.controller.interact.assert_not_called()
+        assert op.hits_done == 0 and op.ring_armed
+        if scene != 'during_ring':
+            op._has.assert_not_called()
+        if scene in ('old', 'new_child', 'recovered'):
+            assert result.result == OperationRoundResultEnum.WAIT
+            if scene == 'recovered':
+                assert op.recovery.last_input_frame == env.walker.last_input_frame == 104
+                assert getattr(op, node)().result == OperationRoundResultEnum.WAIT
+                op.last_screenshot_time = 105
+                getattr(op, node)()
+                env.ctx.controller.interact.assert_called_once()
+            return OperationResult(True)
+        assert result.is_fail and result.status == env.walker.STATUS_NOT_FOREGROUND
+        return OperationResult(False, result.status, result.data)
+
+    monkeypatch.setattr(unlock_safe, 'unlock_ring', ring)
+    monkeypatch.setattr(unlock_safe.BagelUnlockSafe, 'execute', execute)
+    if scene == 'new_child':
+        env.focus.foreground_hwnd = OTHER_HWND
+        env.focus.on_active = lambda: setattr(env.focus, 'foreground_hwnd', GAME_HWND)
+        assert env.walker._foreground_gate().result == OperationRoundResultEnum.WAIT
+    result = env.walker._run_unlock_safe()
+    if scene in ('self', 'during_ring'):
+        assert result.is_fail and result.status == env.walker.STATUS_NOT_FOREGROUND
+        assert result.data is None
+
+
+def test_focus_logs_redact_title_and_count_attempts(env: Env) -> None:
+    env.focus.foreground_hwnd = OTHER_HWND
+    title = 'Editor - ' + '\\'.join(['C:', 'Users', 'Example', 'private folder', 'tax.txt']) + '\r\nEditor'
+    env.focus.windows[OTHER_HWND] = (6666, title, 'editor.exe')
+    assert env.walker._foreground_gate().is_fail
+    for level in ('INFO', 'WARNING'):
+        messages = [text for text in env.fake_log.texts(level) if '0x200' in text]
+        assert len(messages) == 1
+        message = messages[0]
+        assert 'editor.exe' in message and 'tax.txt' in message
+        assert all(s not in message for s in ('C:', 'Users', 'Example', 'private', '\r', '\n'))
+    assert '本局已尝试 1/3 次' in env.fake_log.texts('WARNING')[-1]
+
+
+def test_route_waits_for_shutdown_before_parent_cleanup(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.worker.shutdown.side_effect = [False, True]
+    order = Mock()
+    order.attach_mock(env.worker.shutdown, 'shutdown')
+    monkeypatch.setattr(BagelOperation, 'after_operation_done', order.parent_cleanup)
+    result = OperationResult(True)
+    env.walker.after_operation_done(result)
+    assert order.mock_calls == [call.shutdown(), call.shutdown(timeout=None), call.parent_cleanup(result)]
+
+
+def test_recovery_preserves_card_verification_and_elevator_budget(env: Env) -> None:
+    walker = env.walker
+    walker.card_retried = True
+    walker.card_verify_since = walker.card_released_at = 99.9
+    walker.card_spent_since = 99.95
+    walker.elevator_near_since = 91.0
+    walker.elevator_minimap_since = 99.0
+    env.focus.foreground_hwnd = OTHER_HWND
+    env.focus.on_active = lambda: setattr(env.focus, 'foreground_hwnd', GAME_HWND)
+    assert walker._foreground_gate().result == OperationRoundResultEnum.WAIT
+    assert env.clock.now == pytest.approx(102)
+    walker._card_entry = Mock(return_value=(555, '刷卡'))
+    walker._prompts = Mock(return_value=SimpleNamespace(center=555))
+    now = walker._route_time()
+    assert walker._verify_card_swipe(now).result == OperationRoundResultEnum.WAIT
+    assert walker.card_retried and walker.card_verify_since == walker.card_released_at
+    assert now - walker.card_spent_since == pytest.approx(0.05)
+    assert now - walker.elevator_minimap_since == pytest.approx(1)
+    assert walker._elevator_enter_timeout(now) is None
+    assert walker._elevator_enter_timeout(now + 1) is not None
+
+
 def test_ready_and_prepare_safe_open_abort_without_using_old_frame(env: Env) -> None:
     """节点内选行检查遇到失焦：恢复后返回等待，不在旧帧上继续发输入。"""
     walker, worker, focus = env.walker, env.worker, env.focus
@@ -436,7 +564,7 @@ def test_prepare_safe_open_failure_passes_not_foreground_through_run_unlock_safe
     focus.foreground_hwnd = SELF_HWND
 
     class FakeUnlockSafe:
-        def __init__(self, ctx: object, prepare_open=None) -> None:
+        def __init__(self, ctx: object, prepare_open=None, check_foreground=None) -> None:
             self.ctx = ctx
             self.prepare_open = prepare_open
             self.last_screenshot = None
@@ -542,6 +670,29 @@ def test_window_focus_helpers_default_and_attach_detach(monkeypatch: pytest.Monk
     assert fake_user32.attach_calls == [(111, 222, True), (111, 222, False)]
 
 
+def test_pause_after_attach_detaches_without_activating(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """挂接线程输入期间暂停，必须解除挂接并跳过置顶。"""
+    env.focus.foreground_hwnd = OTHER_HWND
+    user32, kernel32 = Mock(), Mock()
+    user32.GetForegroundWindow.return_value = OTHER_HWND
+    user32.GetWindowThreadProcessId.return_value = 111
+    kernel32.GetCurrentThreadId.return_value = 222
+
+    def attach(_foreground, _current, attaching):
+        if attaching:
+            env.ctx.run_context.is_context_pause = True
+        return True
+
+    user32.AttachThreadInput.side_effect = attach
+    monkeypatch.setattr(window_focus, '_user32', lambda: user32)
+    monkeypatch.setattr(window_focus, '_kernel32', lambda: kernel32)
+    monkeypatch.setattr(route_walker, 'force_foreground_window', window_focus.force_foreground_window)
+    assert env.walker._foreground_gate().result == OperationRoundResultEnum.WAIT
+    assert user32.AttachThreadInput.call_args_list == [call(111, 222, True), call(111, 222, False)]
+    user32.BringWindowToTop.assert_not_called()
+    user32.SetForegroundWindow.assert_not_called()
+
+
 def test_paused_context_cancels_before_releasing_inputs_or_waiting(env: Env) -> None:
     """已暂停时失焦检查直接交回等待，不松键、不写失焦日志、不耗静等时间。"""
     walker, ctx, focus, clock = env.walker, env.ctx, env.focus, env.clock
@@ -581,6 +732,9 @@ def test_pause_hook_during_lost_focus_wait_freezes_route_time_and_timeout(env: E
     walker, ctx, focus, clock = env.walker, env.ctx, env.focus, env.clock
     focus.foreground_hwnd = OTHER_HWND
     baseline = walker._route_time()
+    walker.scanned_rows.add(('pickup', '旧选行', 1))
+    walker.small_step_since = 90
+    walker.card_verify_since = 99
     paused: list[float] = []
 
     def on_sleep(cur: FakeClock) -> None:
@@ -600,12 +754,21 @@ def test_pause_hook_during_lost_focus_wait_freezes_route_time_and_timeout(env: E
     assert frozen == pytest.approx(100.2, abs=0.05)
     clock.now = 130.2
     assert walker._route_time() == pytest.approx(frozen)
+    focus.foreground_hwnd = GAME_HWND
     ctx.run_context.is_context_pause = False
     walker.handle_resume()
     clock.now = 131.2
     elapsed = walker._route_time() - baseline
     assert elapsed == pytest.approx(1.2, abs=0.05)
     assert elapsed < route_walker.SELECT_TIMEOUT
+    result = walker._foreground_gate()
+    assert result is not None and result.result == OperationRoundResultEnum.WAIT
+    assert not walker.scanned_rows and walker.small_step_since is None
+    assert walker.last_input_frame == clock.now
+    assert walker.foreground_recovery_serial == 1
+    assert walker._route_time() - walker.card_verify_since == pytest.approx(1)
+    assert walker._foreground_gate() is None
+    assert walker.foreground_recovery_serial == 1 and walker.refocus_count == 0
 
 
 def test_prepare_safe_open_after_recovery_rejects_old_frame_until_new_frame_stable(env: Env) -> None:
