@@ -57,14 +57,11 @@ LOCAL_PATH_SKIP_FILES = frozenset({'.gitignore', 'tests/tools/check_repo_rules.p
 
 LOCAL_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('Windows 盘符路径', re.compile(r'(?<!\w)[A-Za-z]:[\\/]')),
-    ('UNC 路径', re.compile(r'(?<!:)\\\\[A-Za-z0-9_.-]+\\{1,2}[A-Za-z0-9_.-]+')),
-    ('UNC 路径', re.compile(r'(?<![:\w/])//[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')),
+    ('UNC 路径', re.compile(r'(?<!:)\\\\[A-Za-z0-9_.-]{2,}\\{1,2}[A-Za-z0-9_.-]{2,}')),
+    ('UNC 路径', re.compile(r'(?<![:\w/])//[A-Za-z0-9_.-]{2,}/[A-Za-z0-9_.-]{2,}')),
     ('macOS/Linux 本机路径', re.compile(r'(?<!\w)/(?:Users|home)/')),
     ('WSL 本机路径', re.compile(r'(?<!\w)/mnt/[a-z]/')),
-    (
-        'Git Bash 盘符路径',
-        re.compile(r'(?<![\w/])/[a-z]/(?:code|Users|work|home|mnt|tmp|opt|var|c|d)/'),
-    ),
+    ('Git Bash 盘符路径', re.compile(r'(?<![\w/.:])/[A-Za-z]/[A-Za-z0-9_.-]+/')),
     ('.debug/ 产物路径', re.compile(r'\.debug[\\/]')),
 )
 
@@ -80,7 +77,7 @@ WORK_DIR_FUNC_NAME = 'get_path_under_work_dir'
 
 SCREEN_WIDTH = 1920
 SCREEN_HEIGHT = 1080
-INT_LITERAL_RE = re.compile(r'[+-]?\d+')
+INT_LITERAL_RE = re.compile(r'[+-]?[0-9]+')
 
 CHANGELOG_HEADING = re.compile(r'^## (?P<title>.+)$', re.MULTILINE)
 RELEASE_TITLE = re.compile(r'^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)? — \d{4}-\d{2}-\d{2}$')
@@ -113,14 +110,21 @@ def _rel(path: Path, root: Path = REPO_DIR) -> str:
     return path.relative_to(root).as_posix()
 
 
-def _tracked_files(root: Path) -> list[Path]:
+def _tracked_files(root: Path) -> tuple[list[Path], str | None]:
     """枚举待检文件：有 .git 时用 git ls-files（含 worktree），无 .git 时降级递归枚举。"""
     if (root / '.git').exists():
-        result = subprocess.run(
-            ['git', '-C', str(root), 'ls-files', '-z'],
-            capture_output=True,
-            check=True,
-        )
+        try:
+            result = subprocess.run(
+                ['git', '-C', str(root), 'ls-files', '-z'],
+                capture_output=True,
+                check=True,
+            )
+        except FileNotFoundError:
+            return [], '执行 git ls-files 失败：未找到 git 可执行文件'
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or b'').decode('utf-8', errors='replace').strip()
+            detail = f'：{stderr}' if stderr else ''
+            return [], f'执行 git ls-files 失败（退出码 {exc.returncode}）{detail}'
         paths: list[Path] = []
         for entry in result.stdout.decode('utf-8').split('\x00'):
             if not entry:
@@ -128,14 +132,17 @@ def _tracked_files(root: Path) -> list[Path]:
             path = root / entry
             if path.is_file():
                 paths.append(path)
-        return sorted(paths, key=lambda p: _rel(p, root))
-    return sorted(
-        (
-            path
-            for path in root.rglob('*')
-            if path.is_file() and not SKIP_DIRS.intersection(path.relative_to(root).parts)
+        return sorted(paths, key=lambda p: _rel(p, root)), None
+    return (
+        sorted(
+            (
+                path
+                for path in root.rglob('*')
+                if path.is_file() and not SKIP_DIRS.intersection(path.relative_to(root).parts)
+            ),
+            key=lambda p: _rel(p, root),
         ),
-        key=lambda p: _rel(p, root),
+        None,
     )
 
 
@@ -248,8 +255,14 @@ def no_local_paths_anywhere(
     root: Path = REPO_DIR, stats: dict[str, int] | None = None,
 ) -> Iterator[str]:
     """全仓跟踪文本文件不得包含本机绝对路径、UNC 路径或 .debug/ 产物路径。"""
+    tracked, git_error = _tracked_files(root)
+    if git_error is not None:
+        _record_stat(stats, 'scanned_text_files', 0)
+        yield git_error
+        return
+
     scanned_text_files = 0
-    for path in _tracked_files(root):
+    for path in tracked:
         rel = _rel(path, root)
         if rel in LOCAL_PATH_SKIP_FILES:
             continue
@@ -334,13 +347,34 @@ STATIC_DATA_SCHEMA_RULES: tuple[tuple[str, StaticDataValidator], ...] = (
 )
 
 
+def _iter_json_strings(obj: object) -> Iterator[str]:
+    """递归遍历 JSON 解析对象中的所有字符串键与值，防止 \\u 转义绕过外链检查。"""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_json_strings(item)
+    elif isinstance(obj, dict):
+        for key, value in obj.items():
+            if isinstance(key, str):
+                yield key
+            yield from _iter_json_strings(value)
+
+
 @rule
 def static_data_schema(
     root: Path = REPO_DIR, stats: dict[str, int] | None = None,
 ) -> Iterator[str]:
     """bagel/data/** 仅允许合法无外链 .json，且已登记静态表必须符合字段白名单与约束。"""
+    tracked, git_error = _tracked_files(root)
+    if git_error is not None:
+        _record_stat(stats, 'static_data_files', 0)
+        _record_stat(stats, 'red_valuables_records', 0)
+        yield git_error
+        return
+
     data_prefix = f'{PLUGIN_ID}/data/'
-    data_files = [path for path in _tracked_files(root) if _rel(path, root).startswith(data_prefix)]
+    data_files = [path for path in tracked if _rel(path, root).startswith(data_prefix)]
     _record_stat(stats, 'static_data_files', len(data_files))
 
     red_valuables_checked = False
@@ -356,7 +390,8 @@ def static_data_schema(
             yield f'{rel} 不是合法 UTF-8 文件：{exc}'
             continue
 
-        if EXTERNAL_URL.search(text):
+        has_raw_url = bool(EXTERNAL_URL.search(text))
+        if has_raw_url:
             yield f'{rel} 包含禁止的外部 http(s):// 链接'
 
         try:
@@ -364,6 +399,9 @@ def static_data_schema(
         except json.JSONDecodeError as exc:
             yield f'{rel} 不是合法 JSON：{exc}'
             continue
+
+        if not has_raw_url and any(EXTERNAL_URL.search(s) for s in _iter_json_strings(parsed)):
+            yield f'{rel} 包含禁止的外部 http(s):// 链接（含 JSON 转义形式）'
 
         if rel == RED_VALUABLES_REL:
             red_valuables_checked = True
@@ -446,24 +484,53 @@ def plugin_self_contained(
 
 
 def _strip_yaml_comment(line: str) -> str:
-    """移除 YAML 行内注释（忽略单/双引号内的 #）。"""
+    """移除 YAML 行内注释（仅在标量起始处识别单/双引号包裹，避免未加引号标量中的撇号吞掉注释）。"""
     in_single = False
     in_double = False
     escaped = False
-    for index, ch in enumerate(line):
-        if escaped:
-            escaped = False
+    expect_scalar_start = True
+    index = 0
+    length = len(line)
+
+    while index < length:
+        ch = line[index]
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            index += 1
             continue
-        if in_double and ch == '\\':
-            escaped = True
+
+        if in_single:
+            if ch == "'":
+                if index + 1 < length and line[index + 1] == "'":
+                    index += 2
+                    continue
+                in_single = False
+            index += 1
             continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif ch == '#' and not in_single and not in_double:
-            if index == 0 or line[index - 1].isspace():
-                return line[:index]
+
+        if ch == '#' and (index == 0 or line[index - 1].isspace()):
+            return line[:index]
+        if ch == "'" and expect_scalar_start:
+            in_single = True
+            expect_scalar_start = False
+        elif ch == '"' and expect_scalar_start:
+            in_double = True
+            expect_scalar_start = False
+        elif ch.isspace():
+            pass
+        elif ch in {':', '[', ','} or (
+            ch == '-' and expect_scalar_start and (index + 1 == length or line[index + 1].isspace())
+        ):
+            expect_scalar_start = True
+        else:
+            expect_scalar_start = False
+        index += 1
+
     return line
 
 
@@ -483,8 +550,9 @@ def _parse_strict_int(token: str) -> int | None:
 
 def _parse_screen_info_file(
     path: Path, rel: str,
-) -> tuple[str | None, list[dict[str, object]], list[str]]:
+) -> tuple[str | None, str | None, list[dict[str, object]], list[str]]:
     """纯标准库解析单个 screen_info YAML，支持单行与多行 pc_rect 列表。"""
+    screen_id: str | None = None
     screen_name: str | None = None
     areas: list[dict[str, object]] = []
     errors: list[str] = []
@@ -548,7 +616,13 @@ def _parse_screen_info_file(
             if ':' in stripped:
                 key, raw_val = stripped.split(':', 1)
                 key = key.strip()
-                if key == 'screen_name':
+                if key == 'screen_id':
+                    val = _unquote_yaml_scalar(raw_val)
+                    if screen_id is not None:
+                        errors.append(f'{rel}:{lineno} 重复定义 screen_id')
+                    else:
+                        screen_id = val
+                elif key == 'screen_name':
                     val = _unquote_yaml_scalar(raw_val)
                     if screen_name is not None:
                         errors.append(f'{rel}:{lineno} 重复定义 screen_name')
@@ -586,14 +660,14 @@ def _parse_screen_info_file(
                 apply_area_field(key.strip(), raw_val, lineno, indent)
 
     finish_multiline_rect()
-    return screen_name, areas, errors
+    return screen_id, screen_name, areas, errors
 
 
 @rule
 def screen_info_bounds_and_unique_areas(
     root: Path = REPO_DIR, stats: dict[str, int] | None = None,
 ) -> Iterator[str]:
-    """校验 bagel/screen_info/*.yml 的 screen_name、area_name 唯一性与 1080p pc_rect 边界。"""
+    """校验 bagel/screen_info/*.yml 的 screen_id、screen_name、area_name 唯一性与 1080p pc_rect 边界。"""
     screen_dir = _plugin_dir(root) / 'screen_info'
     yml_files = sorted(screen_dir.glob('*.yml')) if screen_dir.is_dir() else []
     _record_stat(stats, 'screen_info_files', len(yml_files))
@@ -604,14 +678,22 @@ def screen_info_bounds_and_unique_areas(
         yield f'{PLUGIN_ID}/screen_info 下未找到任何 .yml 文件'
         return
 
+    seen_screen_ids: dict[str, str] = {}
     seen_screens: dict[str, str] = {}
     total_areas = 0
     parsed_rects = 0
 
     for path in yml_files:
         rel = _rel(path, root)
-        screen_name, areas, parse_errors = _parse_screen_info_file(path, rel)
+        screen_id, screen_name, areas, parse_errors = _parse_screen_info_file(path, rel)
         yield from parse_errors
+
+        if not screen_id:
+            yield f'{rel} 缺少有效的 screen_id'
+        elif screen_id in seen_screen_ids:
+            yield f'{rel} 的 screen_id「{screen_id}」与 {seen_screen_ids[screen_id]} 重复'
+        else:
+            seen_screen_ids[screen_id] = rel
 
         if not screen_name:
             yield f'{rel} 缺少有效的 screen_name'

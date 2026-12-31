@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 from types import ModuleType
+
+import pytest
 
 
 def _load_rules_module() -> ModuleType:
@@ -51,10 +54,16 @@ def test_repo_rules() -> None:
 
 
 def test_no_local_paths_anywhere_pass_and_skip_binary(tmp_path: Path) -> None:
-    """合法 URL、相对路径、二进制与豁免文件均不误报。"""
+    """合法 URL、相对路径、正则转义序列、二进制与豁免文件均不误报。"""
     _write(
         tmp_path / 'README.md',
-        '访问 https://github.com/Cora093/zzz-bagel-plugin 或查看 docs/overview.md\n',
+        '访问 https://github.com/Cora093/zzz-bagel-plugin 或 https://example.invalid/a/b/c\n'
+        '查看 [文档](docs/a/b/c.md) 或相对路径 ./a/b/c 与 a/b/c.md\n',
+    )
+    _write(
+        tmp_path / 'regex_sample.py',
+        'PAT_1 = r"\\\\s\\\\d"\n'
+        'PAT_2 = r"\\\\d\\\\w"\n',
     )
     _write(tmp_path / '.gitignore', '.' + 'debug' + '/\n')
     # 含 NUL 字节的二进制文件应跳过，即便内部出现疑似路径字节序列。
@@ -63,11 +72,11 @@ def test_no_local_paths_anywhere_pass_and_skip_binary(tmp_path: Path) -> None:
 
     stats: dict[str, int] = {}
     assert list(RULES.no_local_paths_anywhere(tmp_path, stats)) == []
-    assert stats['scanned_text_files'] == 1
+    assert stats['scanned_text_files'] == 2
 
 
 def test_no_local_paths_anywhere_rejects_all_local_path_kinds(tmp_path: Path) -> None:
-    """覆盖 Windows 盘符、正反斜杠 UNC、macOS/Linux、WSL、Git Bash 与 .debug 产物路径。"""
+    """覆盖 Windows 盘符、正反斜杠 UNC、macOS/Linux、WSL、大小写 Git Bash 与 .debug 产物路径。"""
     samples = {
         'win_bs.txt': 'path = "' + 'C' + ':' + '\\' + 'Work\\demo.txt"\n',
         'win_fs.txt': 'path = "' + 'D' + ':' + '/work/demo.txt"\n',
@@ -76,7 +85,10 @@ def test_no_local_paths_anywhere_rejects_all_local_path_kinds(tmp_path: Path) ->
         'macos.txt': 'dir = "' + '/' + 'Users' + '/alice/project"\n',
         'linux.txt': 'dir = "' + '/' + 'home' + '/bob/project"\n',
         'wsl.txt': 'dir = "' + '/' + 'mnt' + '/c/project"\n',
-        'git_bash.txt': 'dir = "' + '/' + 'c' + '/code/project"\n',
+        'git_bash_code.txt': 'dir = "' + '/' + 'c' + '/code/project"\n',
+        'git_bash_foo.txt': 'dir = "' + '/' + 'c' + '/foo/bar"\n',
+        'git_bash_proj.txt': 'dir = "' + '/' + 'd' + '/project/x"\n',
+        'git_bash_upper.txt': 'dir = "' + '/' + 'C' + '/' + 'Users' + '/me"\n',
         'debug_out.txt': 'shot = "' + '.' + 'debug' + '/frame.png"\n',
     }
     for name, content in samples.items():
@@ -92,6 +104,31 @@ def test_no_local_paths_anywhere_fails_on_empty_repo(tmp_path: Path) -> None:
     """空目录扫描文本数为 0 时必须报错，防止空跑假绿。"""
     violations = list(RULES.no_local_paths_anywhere(tmp_path))
     assert any('未扫描到任何文本文件' in v for v in violations)
+
+
+def test_tracked_files_git_errors_return_readable_violations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """git ls-files 不可用或失败时返回可读违规，不抛未捕获异常。"""
+    _write(tmp_path / '.git', 'gitdir: fake\n')
+
+    def raise_missing(*args: object, **kwargs: object) -> object:
+        raise FileNotFoundError('git not found')
+
+    monkeypatch.setattr(RULES.subprocess, 'run', raise_missing)
+    v1 = list(RULES.no_local_paths_anywhere(tmp_path))
+    v2 = list(RULES.static_data_schema(tmp_path))
+    assert any('未找到 git 可执行文件' in v for v in v1)
+    assert any('未找到 git 可执行文件' in v for v in v2)
+
+    def raise_called_error(*args: object, **kwargs: object) -> object:
+        raise subprocess.CalledProcessError(128, ['git'], stderr=b'fatal: dubious ownership')
+
+    monkeypatch.setattr(RULES.subprocess, 'run', raise_called_error)
+    v3 = list(RULES.no_local_paths_anywhere(tmp_path))
+    v4 = list(RULES.static_data_schema(tmp_path))
+    assert any('退出码 128' in v and 'dubious ownership' in v for v in v3)
+    assert any('退出码 128' in v and 'dubious ownership' in v for v in v4)
 
 
 # ── 规则 2：static_data_schema ──────────────────────────────────────────────
@@ -120,10 +157,19 @@ def test_static_data_schema_rejects_bad_files_and_invalid_records(tmp_path: Path
     # 1) 缺失 red_valuables.json
     assert any('未找到必需的静态数据文件' in v for v in RULES.static_data_schema(tmp_path))
 
-    # 2) 非 JSON 文件 + 外链 JSON + 非法 red_valuables 记录
+    # 2) 非 JSON 文件（含嵌套目录）+ 外链（含大写与 \u 转义）+ 非法 red_valuables 记录
     (tmp_path / 'bagel' / 'data').mkdir(parents=True, exist_ok=True)
     (tmp_path / 'bagel' / 'data' / 'dump.zip').write_bytes(b'PK\x03\x04')
+    _write(tmp_path / 'bagel' / 'data' / 'map_markers' / 'note.txt', 'bad\n')
     _write_json(tmp_path / 'bagel' / 'data' / 'links.json', {'src': 'https://example.invalid/a'})
+    _write_json(
+        tmp_path / 'bagel' / 'data' / 'map_markers' / 'upper.json',
+        {'src': 'HTTP://example.invalid/b'},
+    )
+    _write(
+        tmp_path / 'bagel' / 'data' / 'escaped_link.json',
+        '{"nested": [{"u": "https\\u003a//example.invalid/c"}]}\n',
+    )
     _write_json(
         tmp_path / 'bagel' / 'data' / 'red_valuables.json',
         [
@@ -139,7 +185,10 @@ def test_static_data_schema_rejects_bad_files_and_invalid_records(tmp_path: Path
 
     violations = list(RULES.static_data_schema(tmp_path))
     assert any('dump.zip' in v and '不是 .json' in v for v in violations)
+    assert any('map_markers/note.txt' in v and '不是 .json' in v for v in violations)
     assert any('links.json' in v and 'http(s)://' in v for v in violations)
+    assert any('map_markers/upper.json' in v and 'http(s)://' in v for v in violations)
+    assert any('escaped_link.json' in v and 'JSON 转义形式' in v for v in violations)
     assert any('broken.json' in v and '不是合法 JSON' in v for v in violations)
     assert any('NFKC 归一化碰撞' in v for v in violations)
     assert any('name 重复' in v for v in violations)
@@ -183,26 +232,32 @@ def test_plugin_self_contained_rejects_cwd_literals_and_workdir(tmp_path: Path) 
     _write(
         tmp_path / 'bagel' / 'bad.py',
         'import os\n'
+        'from os import getcwd\n'
         'from os import getcwd as current_dir\n'
         'from pathlib import Path\n'
         'from one_dragon.utils import os_utils\n'
+        'from one_dragon.utils.os_utils import get_path_under_work_dir\n'
         'a = Path.cwd()\n'
         'b = os.getcwd()\n'
+        'b1 = getcwd()\n'
         'b2 = current_dir()\n'
         "c = 'plugins/bagel/foo.png'\n"
         "d = f'plugin_data/{a}/x.json'\n"
         "e = 'assets/template/bagel/icon.png'\n"
-        "f = os_utils.get_path_under_work_dir('plugin_data', 'bagel')\n",
+        "f = os_utils.get_path_under_work_dir('plugin_data', 'bagel')\n"
+        "g = get_path_under_work_dir('plugin_data', 'bagel')\n",
     )
 
     violations = list(RULES.plugin_self_contained(tmp_path))
     assert any('.cwd()' in v for v in violations)
     assert any('.getcwd()' in v for v in violations)
+    assert any('禁止调用 getcwd()' in v for v in violations)
     assert any('禁止导入 getcwd' in v for v in violations)
     assert any('「plugins/」' in v for v in violations)
     assert any('「plugin_data/」' in v for v in violations)
     assert any('「assets/template/bagel」' in v for v in violations)
-    assert any('get_path_under_work_dir' in v for v in violations)
+    assert any('禁止引用 get_path_under_work_dir' in v for v in violations)
+    assert any('禁止使用 get_path_under_work_dir' in v for v in violations)
 
 
 # ── 规则 4：screen_info_bounds_and_unique_areas ─────────────────────────────
@@ -231,7 +286,7 @@ def test_screen_info_bounds_and_unique_areas_valid(tmp_path: Path) -> None:
         'screen_id: screen_b\n'
         'screen_name: 贝果-测试B\n'
         'area_list:\n'
-        '- area_name: 标题\n'
+        "- area_name: '含 # 号标题' # 行尾注释\n"
         '  pc_rect: [10, 20, 30, 40]\n',
     )
 
@@ -243,24 +298,30 @@ def test_screen_info_bounds_and_unique_areas_valid(tmp_path: Path) -> None:
 
 
 def test_screen_info_bounds_and_unique_areas_rejects_violations(tmp_path: Path) -> None:
-    """拦截空目录、重复 screen_name、重复 area_name、越界/倒挂 pc_rect 与缺失 pc_rect。"""
+    """拦截空目录、重复/缺失 screen_id 与 screen_name、重复 area_name（含撇号注释）、全角数字、越界/倒挂与缺失 pc_rect。"""
     assert any('未找到任何 .yml' in v for v in RULES.screen_info_bounds_and_unique_areas(tmp_path))
 
     _write(
         tmp_path / 'bagel' / 'screen_info' / 'a.yml',
-        'screen_id: a\n'
+        'screen_id: dup_id\n'
         'screen_name: 贝果-重名页\n'
         'area_list:\n'
         '- area_name: 重复框\n'
         '  pc_rect: [100, 100, 100, 200]\n'
         '- area_name: 重复框\n'
         '  pc_rect: [0, 0, 1921, 1081]\n'
+        "- area_name: player's # c1\n"
+        '  pc_rect: [10, 10, 50, 50]\n'
+        "- area_name: player's # c2\n"
+        '  pc_rect: [60, 10, 100, 50]\n'
+        '- area_name: 全角数字框\n'
+        '  pc_rect: [０, ０, １０, １０]\n'
         '- area_name: 缺坐标框\n'
         '  text: 无坐标\n',
     )
     _write(
         tmp_path / 'bagel' / 'screen_info' / 'b.yml',
-        'screen_id: b\n'
+        'screen_id: dup_id\n'
         'screen_name: 贝果-重名页\n'
         'area_list:\n'
         '- area_name: 倒挂框\n'
@@ -276,7 +337,7 @@ def test_screen_info_bounds_and_unique_areas_rejects_violations(tmp_path: Path) 
     )
     _write(
         tmp_path / 'bagel' / 'screen_info' / 'c.yml',
-        'screen_id: c\n'
+        'screen_id:\n'
         'screen_name:\n'
         'area_list:\n'
         '- area_name:\n'
@@ -284,15 +345,19 @@ def test_screen_info_bounds_and_unique_areas_rejects_violations(tmp_path: Path) 
     )
 
     violations = list(RULES.screen_info_bounds_and_unique_areas(tmp_path))
+    assert any('screen_id「dup_id」' in v and '重复' in v for v in violations)
+    assert any('c.yml' in v and '缺少有效的 screen_id' in v for v in violations)
     assert any('screen_name「贝果-重名页」' in v and '重复' in v for v in violations)
     assert any('c.yml' in v and '缺少有效的 screen_name' in v for v in violations)
     assert any('缺少有效的 area_name' in v for v in violations)
     assert any('区域「重复框」' in v and '重名' in v for v in violations)
+    assert any("区域「player's」" in v and '重名' in v for v in violations)
+    assert any('区域「全角数字框」' in v and '含非整数项' in v for v in violations)
     assert any('越界或倒挂' in v and '[100, 100, 100, 200]' in v for v in violations)
     assert any('越界或倒挂' in v and '[0, 0, 1921, 1081]' in v for v in violations)
     assert any('越界或倒挂' in v and '[500, 400, 300, 200]' in v for v in violations)
     assert any('越界或倒挂' in v and '[-1, 0, 100, 100]' in v for v in violations)
-    assert any('含非整数项' in v for v in violations)
+    assert any('区域「非整数框」' in v and '含非整数项' in v for v in violations)
     assert any('必须包含 4 个整数' in v for v in violations)
     assert any('区域「缺坐标框」缺少 pc_rect' in v for v in violations)
     assert any('解析覆盖不完整' in v for v in violations)
