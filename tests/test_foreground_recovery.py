@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass, field
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
 from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
 
+from bagel import app as bagel_app
 from bagel.operation.operation import BagelOperation, BagelRecoverableFailure
 from bagel.route import route_walker, window_focus
 from bagel.route.input_worker import BagelInputWorker
 from bagel.route.route_walker import BagelRouteWalker
 from bagel.vision.prompt_list import PromptRow
+
+from .prompt_frames import ObservedFrame
 
 GAME_HWND = 4242
 OTHER_HWND = 0x200
@@ -190,6 +195,8 @@ def test_execute_one_round_stops_on_self_window_without_running_node(
     """每轮检查遇到一条龙自身窗口时直接停机，不执行节点也不调用拉回。"""
     parent = Mock()
     monkeypatch.setattr(BagelOperation, '_execute_one_round', parent)
+    finish_round = Mock()
+    monkeypatch.setattr(env.walker.capture_stats, 'finish_round', finish_round)
     env.focus.foreground_hwnd = SELF_HWND
 
     result = env.walker._execute_one_round()
@@ -199,6 +206,7 @@ def test_execute_one_round_stops_on_self_window_without_running_node(
     assert env.walker.decision == '游戏不在前台 · 已停止'
     parent.assert_not_called()
     assert env.focus.active_calls == []
+    assert finish_round.call_args_list == [call('其他', close=True)]
 
 
 def test_wait_within_two_seconds_resets_old_state_without_counting_refocus(env: Env) -> None:
@@ -211,6 +219,12 @@ def test_wait_within_two_seconds_resets_old_state_without_counting_refocus(env: 
     walker.selection.stamp = 50.0
     walker.selection.stable = True
     walker.selection.previous = PromptRow(555, 'pickup', '某物品')
+    walker.small_step_since = 10.0
+    walker.card_lost_since = 11.0
+    walker.cleanup_since = 12.0
+    walker.slow_stuck_since = ((0.0, 0.0), 13.0)
+    walker.locate_miss_since = 14.0
+    walker.angle_miss_since = 15.0
     clock.on_sleep = lambda cur: setattr(focus, 'foreground_hwnd', GAME_HWND) \
         if cur.now >= 100.3 else None
 
@@ -233,6 +247,12 @@ def test_wait_within_two_seconds_resets_old_state_without_counting_refocus(env: 
     assert walker.selection.previous is None
     assert walker.selection.stamp == walker.last_input_frame
     assert walker.last_input_frame >= 100.3
+    assert walker.small_step_since is None
+    assert walker.card_lost_since is None
+    assert walker.cleanup_since is None
+    assert walker.slow_stuck_since is None
+    assert walker.locate_miss_since is None
+    assert walker.angle_miss_since is None
     worker.set_turn_paused.assert_called_with(False)
     assert walker.foreground_stop_reason is None
 
@@ -399,10 +419,12 @@ def test_ready_and_prepare_safe_open_abort_without_using_old_frame(env: Env) -> 
     op = Mock()
     op.last_screenshot = None
     op._text_regions = {('贝果-局内', '调查收益'): (np.zeros((1, 1, 3), np.uint8), True)}
+    op.recovery = SimpleNamespace(last_input_frame=None)
     waiting = walker._prepare_safe_open(op)
     assert waiting is not None and waiting.result == OperationRoundResultEnum.WAIT
     assert waiting.status == '游戏回到前台，按新画面重新观察'
     assert op._text_regions == {}
+    assert op.recovery.last_input_frame == walker.last_input_frame
     assert walker.refocus_count == 2
 
 
@@ -518,6 +540,311 @@ def test_window_focus_helpers_default_and_attach_detach(monkeypatch: pytest.Monk
     monkeypatch.setattr(window_focus, '_kernel32', lambda: FakeKernel32())
     window_focus.force_foreground_window(GAME_HWND)
     assert fake_user32.attach_calls == [(111, 222, True), (111, 222, False)]
+
+
+def test_paused_context_cancels_before_releasing_inputs_or_waiting(env: Env) -> None:
+    """已暂停时失焦检查直接交回等待，不松键、不写失焦日志、不耗静等时间。"""
+    walker, ctx, focus, clock = env.walker, env.ctx, env.focus, env.clock
+    focus.foreground_hwnd = OTHER_HWND
+    ctx.run_context.is_context_pause = True
+
+    result = walker._foreground_gate()
+
+    assert result is not None and result.result == OperationRoundResultEnum.WAIT
+    assert result.status == '游戏失焦恢复已中止，等待任务状态'
+    assert clock.now == pytest.approx(100.0)
+    assert clock.sleeps == []
+    env.worker.cancel_pending_inputs.assert_not_called()
+    assert focus.release_calls == []
+    assert not any('贝果失焦' in text for text in env.fake_log.texts())
+
+
+def test_pause_hooks_freeze_route_time_and_exclude_pause_from_timeout(env: Env) -> None:
+    """暂停钩子冻结路线时钟；恢复后暂停时长既不进静等也不进业务超时。"""
+    walker, clock = env.walker, env.clock
+    assert walker._route_time() == pytest.approx(100.0)
+    clock.now = 101.0
+    walker.handle_pause()
+    assert walker._route_time() == pytest.approx(101.0)
+    clock.now = 111.0
+    assert walker._route_time() == pytest.approx(101.0)
+    walker.handle_resume()
+    clock.now = 112.0
+    assert walker._route_time() == pytest.approx(102.0)
+    marker = 101.0
+    assert walker._route_time() - marker == pytest.approx(1.0)
+    assert walker._route_time() - marker < route_walker.SELECT_TIMEOUT
+
+
+def test_pause_hook_during_lost_focus_wait_freezes_route_time_and_timeout(env: Env) -> None:
+    """失焦静等中触发暂停钩子：立即中止 2 秒静等，暂停时长不计入业务超时。"""
+    walker, ctx, focus, clock = env.walker, env.ctx, env.focus, env.clock
+    focus.foreground_hwnd = OTHER_HWND
+    baseline = walker._route_time()
+    paused: list[float] = []
+
+    def on_sleep(cur: FakeClock) -> None:
+        if cur.now >= 100.15 and not paused:
+            paused.append(cur.now)
+            ctx.run_context.is_context_pause = True
+            walker.handle_pause()
+
+    clock.on_sleep = on_sleep
+    result = walker._foreground_gate()
+
+    assert result is not None and result.result == OperationRoundResultEnum.WAIT
+    assert result.status == '游戏失焦恢复已中止，等待任务状态'
+    assert paused and clock.now == pytest.approx(100.2, abs=0.05)
+    assert clock.now < 102.0
+    frozen = walker._route_time()
+    assert frozen == pytest.approx(100.2, abs=0.05)
+    clock.now = 130.2
+    assert walker._route_time() == pytest.approx(frozen)
+    ctx.run_context.is_context_pause = False
+    walker.handle_resume()
+    clock.now = 131.2
+    elapsed = walker._route_time() - baseline
+    assert elapsed == pytest.approx(1.2, abs=0.05)
+    assert elapsed < route_walker.SELECT_TIMEOUT
+
+
+def test_prepare_safe_open_after_recovery_rejects_old_frame_until_new_frame_stable(env: Env) -> None:
+    """失焦恢复后旧时间戳帧被拒绝，新帧连续两帧稳定才允许进入开箱输入。"""
+    walker, worker, focus, clock = env.walker, env.worker, env.focus, env.clock
+    focus.on_active = lambda: setattr(focus, 'foreground_hwnd', GAME_HWND)
+    focus.foreground_hwnd = OTHER_HWND
+    op = Mock()
+    op.last_screenshot = None
+    op._text_regions = {('贝果-局内', '调查收益'): (np.zeros((1, 1, 3), np.uint8), True)}
+    op.recovery = SimpleNamespace(last_input_frame=None)
+    row = PromptRow(634, 'electronic_safe', '电子保险箱')
+
+    waiting = walker._prepare_safe_open(op)
+    assert waiting is not None and waiting.result == OperationRoundResultEnum.WAIT
+    assert op._text_regions == {}
+    assert op.recovery.last_input_frame == walker.last_input_frame
+    assert walker.refocus_count == 1
+
+    def show(stamp: float) -> None:
+        op.last_screenshot = walker.last_screenshot
+        op.last_screenshot_time = stamp
+        walker.last_screenshot_time = stamp
+        walker.prompt_frame = ObservedFrame(stamp, row)
+
+    # 恢复前旧时间戳（不超过恢复后的 last_input_frame）必须被拒绝。
+    show(walker.last_input_frame)
+    old = walker._prepare_safe_open(op)
+    assert old is not None and old.result == OperationRoundResultEnum.WAIT
+    assert old.status == '等待选中行稳定'
+    # 新帧第一帧只建立基线，仍等待稳定。
+    base = walker.last_input_frame
+    clock.now = base + 0.5
+    show(base + 0.5)
+    first = walker._prepare_safe_open(op)
+    assert first is not None and first.result == OperationRoundResultEnum.WAIT
+    assert first.status == '等待选中行稳定'
+    # 新帧连续第二帧才接受。
+    clock.now = base + 0.6
+    show(base + 0.6)
+    accepted = walker._prepare_safe_open(op)
+    assert accepted is None, (accepted.status, accepted.result)
+    assert walker.selection.stable is False
+    worker.scroll_prompt.assert_not_called()
+
+
+def test_prepare_safe_open_refocus_during_ready_clears_regions_and_syncs_frame(env: Env) -> None:
+    """进入 _prepare_safe_open 时在前台，_prepare_interaction → _ready 才失焦：经代次清缓存。"""
+    walker, worker, focus, clock = env.walker, env.worker, env.focus, env.clock
+    focus.on_active = lambda: setattr(focus, 'foreground_hwnd', GAME_HWND)
+    focus.foreground_hwnd = GAME_HWND
+    clock.now = 100.0
+    op = Mock()
+    op.last_screenshot = None
+    op._text_regions = {('贝果-局内', '调查收益'): (np.zeros((1, 1, 3), np.uint8), True)}
+    op.recovery = SimpleNamespace(last_input_frame=None)
+    walker.last_screenshot_time = 100.0
+    walker.prompt_frame = ObservedFrame(100.0, PromptRow(634, 'electronic_safe', '电子保险箱'))
+    worker.stop_forward.side_effect = lambda: setattr(focus, 'foreground_hwnd', OTHER_HWND)
+
+    waiting = walker._prepare_safe_open(op)
+
+    assert waiting is not None and waiting.result == OperationRoundResultEnum.WAIT
+    assert waiting.status == '游戏回到前台，按新画面重新观察'
+    assert walker.refocus_count == 1
+    assert op._text_regions == {}
+    assert op.recovery.last_input_frame == walker.last_input_frame
+    assert walker._foreground_interrupt is None
+    worker.tap_interact.assert_not_called()
+
+
+def test_app_run_flow_passes_not_foreground_through_without_defeat_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """真实 BagelApp.run_flow 收到失焦停机结果时不计失败、不命中失败局退出边。"""
+    ctx = Mock()
+    config = Mock()
+    app = bagel_app.BagelApp(ctx, config, Mock())
+    app._init_network()
+    app._map_layers = ['layer']
+    app._entry_map = '测试地图'
+
+    class NotForegroundWalker:
+        ledger = None
+        carried_auction_gold_card = None
+        survey_value = 0
+        spawn = None
+        routes: list[object] = []
+        cursor = 0
+        containers: list[object] = []
+        safe_capacity = None
+        last_map_id = None
+        card_swiped = False
+        card_observed_count = None
+        keycard_room_id = None
+        pickup_presses = 0
+        needs_backpack_organize = False
+        last_screenshot = None
+
+        def execute(self) -> OperationResult:
+            return OperationResult(False, BagelRouteWalker.STATUS_NOT_FOREGROUND)
+
+        def remember_turn_ratio(self) -> None:
+            pass
+
+    monkeypatch.setattr(bagel_app, 'collect_round_garbage', Mock())
+    monkeypatch.setattr(bagel_app, 'BagelRouteWalker', Mock(return_value=NotForegroundWalker()))
+    monkeypatch.setattr(app, 'exit_after_defeat', Mock(side_effect=AssertionError('不应进失败局退出')))
+
+    result = app.run_flow()
+
+    assert result.result == OperationRoundResultEnum.FAIL
+    assert result.status == BagelRouteWalker.STATUS_NOT_FOREGROUND
+    assert app.consecutive_failures == 0
+    app._current_node = app._node_map['执行局内流程']
+    assert app._get_next_node(result) is None
+    defeat = app.round_fail(BagelOperation.STATUS_ROUND_FAILED)
+    assert app._get_next_node(defeat).cn == '失败局退出'
+
+
+def test_window_focus_load_libs_uses_private_win_dll_and_64bit_signatures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_load_libs 使用私有 WinDLL 并配置 64 位句柄签名，不污染全局 ctypes.windll。"""
+    if not hasattr(ctypes, 'WinDLL'):
+        pytest.skip('非 Windows 环境')
+    monkeypatch.setattr(window_focus, '_USER32', None)
+    monkeypatch.setattr(window_focus, '_KERNEL32', None)
+    user32, kernel32 = window_focus._load_libs()
+    from ctypes import wintypes
+
+    assert user32 is not getattr(ctypes.windll, 'user32', None)
+    assert kernel32 is not getattr(ctypes.windll, 'kernel32', None)
+    assert user32.GetForegroundWindow.argtypes == []
+    assert user32.GetForegroundWindow.restype is wintypes.HWND
+    assert user32.GetWindowThreadProcessId.argtypes == [
+        wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
+    ]
+    assert user32.GetWindowThreadProcessId.restype is wintypes.DWORD
+    assert user32.GetWindowTextLengthW.argtypes == [wintypes.HWND]
+    assert user32.GetWindowTextLengthW.restype is ctypes.c_int
+    assert user32.GetWindowTextW.argtypes == [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    assert user32.GetWindowTextW.restype is ctypes.c_int
+    assert user32.IsIconic.argtypes == [wintypes.HWND]
+    assert user32.IsIconic.restype is wintypes.BOOL
+    assert user32.ShowWindow.argtypes == [wintypes.HWND, ctypes.c_int]
+    assert user32.ShowWindow.restype is wintypes.BOOL
+    assert user32.AttachThreadInput.argtypes == [
+        wintypes.DWORD, wintypes.DWORD, wintypes.BOOL,
+    ]
+    assert user32.AttachThreadInput.restype is wintypes.BOOL
+    assert user32.BringWindowToTop.argtypes == [wintypes.HWND]
+    assert user32.BringWindowToTop.restype is wintypes.BOOL
+    assert user32.SetForegroundWindow.argtypes == [wintypes.HWND]
+    assert user32.SetForegroundWindow.restype is wintypes.BOOL
+    assert kernel32.GetCurrentThreadId.argtypes == []
+    assert kernel32.GetCurrentThreadId.restype is wintypes.DWORD
+    assert kernel32.OpenProcess.argtypes == [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    assert kernel32.OpenProcess.restype is wintypes.HANDLE
+    assert kernel32.QueryFullProcessImageNameW.argtypes == [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    assert kernel32.QueryFullProcessImageNameW.restype is wintypes.BOOL
+    assert kernel32.CloseHandle.argtypes == [wintypes.HANDLE]
+    assert kernel32.CloseHandle.restype is wintypes.BOOL
+
+
+def test_window_focus_load_libs_uses_private_windll_factory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """加载库只调用私有 WinDLL(use_last_error=True)，不触碰全局 ctypes.windll。"""
+    if not hasattr(ctypes, 'WinDLL'):
+        pytest.skip('非 Windows 环境')
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class FakeFunc:
+        argtypes = None
+        restype = None
+
+    class FakeLib:
+        def __getattr__(self, _name: str) -> FakeFunc:
+            return FakeFunc()
+
+    def fake_windll(name: str, **kwargs: object) -> FakeLib:
+        calls.append((name, kwargs))
+        return FakeLib()
+
+    class PoisonWindll:
+        def __getattr__(self, name: str) -> object:
+            raise AssertionError(f'不应访问全局 ctypes.windll.{name}')
+
+    monkeypatch.setattr(ctypes, 'WinDLL', fake_windll)
+    monkeypatch.setattr(ctypes, 'windll', PoisonWindll())
+    monkeypatch.setattr(window_focus, '_USER32', None)
+    monkeypatch.setattr(window_focus, '_KERNEL32', None)
+
+    user32, kernel32 = window_focus._load_libs()
+
+    assert isinstance(user32, FakeLib)
+    assert isinstance(kernel32, FakeLib)
+    assert calls == [
+        ('user32', {'use_last_error': True}),
+        ('kernel32', {'use_last_error': True}),
+    ]
+
+
+def test_force_foreground_skips_detach_when_attach_thread_input_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AttachThreadInput 返回 0 时不算挂接成功，finally 不无效解绑。"""
+    class FakeUser32:
+        def __init__(self) -> None:
+            self.attach_calls: list[tuple[int, int, bool]] = []
+
+        def GetForegroundWindow(self) -> int:
+            return 0x100
+
+        def GetWindowThreadProcessId(self, _hwnd: int, _pid: object) -> int:
+            return 111
+
+        def AttachThreadInput(self, fg_tid: int, cur_tid: int, attach: bool) -> int:
+            self.attach_calls.append((fg_tid, cur_tid, attach))
+            return 0
+
+        def BringWindowToTop(self, _hwnd: int) -> int:
+            return 1
+
+        def SetForegroundWindow(self, _hwnd: int) -> int:
+            return 1
+
+    class FakeKernel32:
+        def GetCurrentThreadId(self) -> int:
+            return 222
+
+    fake_user32 = FakeUser32()
+    monkeypatch.setattr(window_focus, '_user32', lambda: fake_user32)
+    monkeypatch.setattr(window_focus, '_kernel32', lambda: FakeKernel32())
+    window_focus.force_foreground_window(GAME_HWND)
+    assert fake_user32.attach_calls == [(111, 222, True)]
 
 
 def test_window_focus_process_name_and_unknown_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

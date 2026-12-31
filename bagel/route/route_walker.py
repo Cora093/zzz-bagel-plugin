@@ -989,6 +989,7 @@ class BagelRouteWalker(BagelOperation):
         self.perf.start()
         blocked = self._foreground_gate()
         if blocked is not None:
+            self.capture_stats.finish_round('其他', close=True)
             return blocked
         result = super()._execute_one_round()
         interrupted = self._take_foreground_interrupt()
@@ -1103,6 +1104,8 @@ class BagelRouteWalker(BagelOperation):
         hwnd = self.ctx.controller.game_win.get_hwnd()
         if hwnd is None or is_foreground(hwnd):
             return _FOREGROUND_OK
+        if self._context_waiting():
+            return _FOREGROUND_CANCELLED
 
         self._release_all_inputs_for_lost_focus()
         log.info(
@@ -1227,6 +1230,13 @@ class BagelRouteWalker(BagelOperation):
         self.mechanical_lost_since = None
         self.prompt_lost_since = None
         self.pickup_fast_since = None
+        # 失焦等待不算业务耗时：重置短超时计时器，回前台后重新累计。
+        self.small_step_since = None
+        self.card_lost_since = None
+        self.cleanup_since = None
+        self.slow_stuck_since = None
+        self.locate_miss_since = None
+        self.angle_miss_since = None
         self._target_row = None
         self.last_input_frame = max(time.time(), self.last_screenshot_time)
         self.selection.reset(self.last_input_frame)
@@ -1872,21 +1882,30 @@ class BagelRouteWalker(BagelOperation):
             return self.round_fail(result.status)
         return self.round_recoverable_fail(f'电子保险箱解锁失败：{result.status}')
 
+    def _sync_op_recovery_frame(self, op: BagelOperation) -> None:
+        """失焦恢复后同步子操作的旧帧门槛，避免恢复前旧帧被当作新帧。"""
+        recovery = getattr(op, 'recovery', None)
+        if recovery is not None and self.last_input_frame is not None:
+            recovery.last_input_frame = self.last_input_frame
+
     def _prepare_safe_open(self, op: BagelOperation) -> OperationRoundResult | None:
         """首次开箱与每次补按都用子操作本轮的新截图选行。"""
         self._adopt_screenshot(op)
+        serial = self.foreground_recovery_serial
         blocked = self._foreground_gate()
+        if self.foreground_recovery_serial != serial:
+            self._sync_op_recovery_frame(op)
         if blocked is not None:
             regions = getattr(op, '_text_regions', None)
             if isinstance(regions, dict):
                 regions.clear()
             return blocked
-        serial = self.foreground_recovery_serial
         waiting = self._prepare_interaction('electronic_safe')
         if self.foreground_recovery_serial != serial:
             regions = getattr(op, '_text_regions', None)
             if isinstance(regions, dict):
                 regions.clear()
+            self._sync_op_recovery_frame(op)
         if waiting is None:
             self.selection.reset(self.last_screenshot_time)
         return waiting

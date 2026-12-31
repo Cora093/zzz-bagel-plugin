@@ -1,5 +1,6 @@
 """前进线程的短按节拍：用真实线程和记录按键时刻的假控制器检查停顿下限。"""
 
+import threading
 import time
 from collections.abc import Iterator
 from unittest.mock import Mock, call
@@ -44,6 +45,322 @@ def _wait(predicate, timeout: float = 2.0) -> None:
     while not predicate():
         assert time.time() < deadline, '等待超时'
         time.sleep(0.002)
+
+
+def _build_worker(
+    monkeypatch: pytest.MonkeyPatch, controller: object, *,
+    real_turn: bool = False, trust_initial_ratio: bool = False,
+) -> BagelInputWorker:
+    """用真实通道线程构造输入线程；测试只看输入顺序与取消边界。"""
+    monkeypatch.setattr(input_worker, 'SLEEP_SLICE', 0.002)
+    monkeypatch.setattr(input_worker, 'STEP_REST_SECONDS', 0.02)
+    if not real_turn:
+        monkeypatch.setattr(input_worker._TurnWorker, '_loop', lambda self: None)
+    ctx = Mock()
+    ctx.controller = controller
+    return BagelInputWorker(ctx, trust_initial_ratio=trust_initial_ratio)
+
+
+def test_cancel_pending_inputs_waits_for_inflight_hold_interact_and_releases_f(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HOLD_INTERACT 在途时取消必须等它退出再松 F，不能在松键后补按。"""
+    class Controller:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, bool]] = []
+            self.press_entered = threading.Event()
+            self.allow_press = threading.Event()
+
+        def interact(self, press: bool = False, release: bool = False) -> None:
+            if press:
+                self.press_entered.set()
+                assert self.allow_press.wait(2.0)
+            self.events.append(('interact', bool(press)))
+
+        def move_w(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_s(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_a(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_d(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+    controller = Controller()
+    worker = _build_worker(monkeypatch, controller)
+    try:
+        worker.hold_interact()
+        assert controller.press_entered.wait(2.0)
+        cancel = threading.Thread(target=worker.cancel_pending_inputs)
+        cancel.start()
+        time.sleep(0.05)
+        assert cancel.is_alive(), '取消必须先等待在途的按下动作退出'
+        assert controller.events == [], '在途按下未完成前不应提前松键'
+        controller.allow_press.set()
+        cancel.join(timeout=2.0)
+        assert not cancel.is_alive()
+        assert controller.events[0] == ('interact', True)
+        assert controller.events[-1] == ('interact', False)
+    finally:
+        controller.allow_press.set()
+        worker.shutdown()
+
+
+def test_cancel_aborts_waiting_tap_interact_without_later_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TAP_INTERACT 按住等待时取消会立即松 F，松键后不再产生任何输入。"""
+    class Controller:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, bool]] = []
+            self.pressed = threading.Event()
+
+        def interact(self, press: bool = False, release: bool = False) -> None:
+            self.events.append(('interact', bool(press)))
+            if press:
+                self.pressed.set()
+
+        def move_w(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_s(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_a(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_d(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+    controller = Controller()
+    worker = _build_worker(monkeypatch, controller)
+    try:
+        worker.tap_interact(duration=0.25)
+        worker.side_step(1, duration=0.25)
+        assert controller.pressed.wait(2.0)
+        started = time.monotonic()
+        worker.cancel_pending_inputs()
+        assert time.monotonic() - started < 0.15, '按住等待应被取消事件立刻中断'
+        count = len(controller.events)
+        time.sleep(0.3)
+        assert len(controller.events) == count, '松键后不应再有补发的按键'
+        assert controller.events[-1] == ('interact', False)
+    finally:
+        worker.shutdown()
+
+
+def test_cancel_aborts_waiting_side_step_without_later_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SIDE_STEP 侧移等待时取消会立即松方向键，松键后不再产生任何按键。"""
+    class Controller:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, bool]] = []
+            self.pressed = threading.Event()
+
+        def move_d(self, press: bool = False, release: bool = False) -> None:
+            self.events.append(('d', bool(press)))
+            if press:
+                self.pressed.set()
+
+        def move_a(self, press: bool = False, release: bool = False) -> None:
+            self.events.append(('a', bool(press)))
+
+        def interact(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_w(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_s(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+    controller = Controller()
+    worker = _build_worker(monkeypatch, controller)
+    try:
+        worker.side_step(1, duration=0.25)
+        assert controller.pressed.wait(2.0)
+        started = time.monotonic()
+        worker.cancel_pending_inputs()
+        assert time.monotonic() - started < 0.15
+        count = len(controller.events)
+        time.sleep(0.3)
+        assert len(controller.events) == count
+        assert controller.events[-1] == ('d', False)
+    finally:
+        worker.shutdown()
+
+
+def test_cancel_waits_for_inflight_tap_center_and_drops_queued_click(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TAP_CENTER 点击在途时取消等待完成并清掉排队的侧移，不提前松键返回。"""
+    class Controller:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, float]] = []
+            self.click_entered = threading.Event()
+            self.allow_click = threading.Event()
+
+        def click(self, _point: object, press_time: float = 0.0) -> None:
+            self.click_entered.set()
+            assert self.allow_click.wait(2.0)
+            self.events.append(('click', press_time))
+
+        def move_d(self, press: bool = False, release: bool = False) -> None:
+            if press:
+                self.events.append(('d', 1.0))
+
+        def move_a(self, press: bool = False, release: bool = False) -> None:
+            if press:
+                self.events.append(('a', 1.0))
+
+        def interact(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_w(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_s(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+    controller = Controller()
+    worker = _build_worker(monkeypatch, controller)
+    try:
+        worker.tap_center(duration=0.08)
+        worker.side_step(1, duration=0.2)
+        assert controller.click_entered.wait(2.0)
+        cancel = threading.Thread(target=worker.cancel_pending_inputs)
+        cancel.start()
+        time.sleep(0.05)
+        assert cancel.is_alive(), '点击在途时取消必须等点击退出后再松键'
+        controller.allow_click.set()
+        cancel.join(timeout=2.0)
+        assert not cancel.is_alive()
+        time.sleep(0.1)
+        assert controller.events == [('click', 0.08)]
+    finally:
+        controller.allow_click.set()
+        worker.shutdown()
+
+
+def test_cancel_stops_inflight_chunked_turn_before_next_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_TurnWorker 分段转向在途时取消，等首段退出并作废旧代次，不再发第二段。"""
+    monkeypatch.setattr(input_worker._HeadingFeed, 'remaining', lambda *args: 0.0)
+    monkeypatch.setattr(input_worker, 'TURN_SAMPLE_INTERVAL', 0.002)
+    monkeypatch.setattr(input_worker, 'TURN_POST_TURN_QUIET', 0.0)
+    monkeypatch.setattr(input_worker, 'TURN_CHUNK_INTERVAL', 0.03)
+
+    class Controller:
+        def __init__(self) -> None:
+            self.turns: list[float] = []
+            self.turn_entered = threading.Event()
+            self.allow_turn = threading.Event()
+
+        def turn_by_angle_diff(self, angle: float) -> None:
+            self.turns.append(angle)
+            self.turn_entered.set()
+            assert self.allow_turn.wait(2.0)
+
+        def interact(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_w(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_s(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_a(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_d(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+    controller = Controller()
+    worker = _build_worker(monkeypatch, controller, real_turn=True, trust_initial_ratio=True)
+    worker._turn_worker._sampler = Mock(return_value=0.0)
+    try:
+        worker._turn_enabled = True
+        worker.submit_turn(150.0)
+        assert controller.turn_entered.wait(2.0)
+        cancel = threading.Thread(target=worker.cancel_pending_inputs)
+        cancel.start()
+        time.sleep(0.05)
+        assert cancel.is_alive(), '转向段在途时取消必须等该段退出'
+        controller.allow_turn.set()
+        cancel.join(timeout=2.0)
+        assert not cancel.is_alive()
+        time.sleep(0.1)
+        assert controller.turns == [75.0]
+    finally:
+        controller.allow_turn.set()
+        worker.shutdown()
+
+
+def test_release_all_syncs_forward_and_backward_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """取消/暂停松键时同步归还 W/S 账本，下一次持续前进仍能重新按下。"""
+    monkeypatch.setattr(input_worker, 'SLEEP_SLICE', 0.1)
+    monkeypatch.setattr(input_worker, 'STEP_REST_SECONDS', 0.01)
+    monkeypatch.setattr(input_worker._TurnWorker, '_loop', lambda self: None)
+
+    class Controller:
+        def __init__(self) -> None:
+            self.lock = threading.Lock()
+            self.events: list[tuple[str, bool]] = []
+
+        def record(self, name: str, press: bool) -> None:
+            with self.lock:
+                self.events.append((name, press))
+
+        def move_w(self, press: bool = False, release: bool = False) -> None:
+            self.record('w', press)
+
+        def move_s(self, press: bool = False, release: bool = False) -> None:
+            self.record('s', press)
+
+        def move_a(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def move_d(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def interact(self, press: bool = False, release: bool = False) -> None:
+            pass
+
+        def count_down(self, name: str) -> int:
+            with self.lock:
+                return sum(1 for key, pressed in self.events if key == name and pressed)
+
+    controller = Controller()
+    ctx = Mock()
+    ctx.controller = controller
+    worker = BagelInputWorker(ctx)
+    try:
+        worker.hold_forward()
+        worker.hold_backward()
+        _wait(lambda: worker._forward_down and worker._backward_down)
+        worker.cancel_pending_inputs()
+        with worker._forward_lock:
+            assert worker._forward_want is False
+            assert worker._forward_down is False
+            assert worker._forward_pressed_at is None
+        with worker._backward_lock:
+            assert worker._backward_want is False
+            assert worker._backward_down is False
+        assert ('w', False) in controller.events
+        assert ('s', False) in controller.events
+        before = controller.count_down('w')
+        worker.hold_forward()
+        _wait(lambda: controller.count_down('w') > before)
+    finally:
+        worker.shutdown()
 
 
 def test_forward_steps_and_hold_transition_keep_rest(worker: tuple[BagelInputWorker, _Keys]) -> None:
