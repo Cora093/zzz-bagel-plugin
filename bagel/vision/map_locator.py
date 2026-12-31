@@ -18,7 +18,7 @@ import numpy as np
 from cv2.typing import MatLike
 from PIL import Image
 
-from ..defs import MAP_BLACKWATER, PLUGIN_DIR
+from ..defs import MAP_BLACKWATER, MAP_OUTSKIRTS, PLUGIN_DIR
 
 MINIMAP_INNER_RADIUS = 88
 """小地图圆形有效区半径。圆外只可能是 UI 装饰，不参与匹配。"""
@@ -92,6 +92,12 @@ def minimap_texture(rgb: MatLike) -> tuple[MatLike, MatLike]:
     valid = np.zeros((height, width), np.float32)
     cv2.circle(valid, (width // 2, height // 2), MINIMAP_INNER_RADIUS, 1.0, -1)
     return high_pass(gray) * valid, valid
+
+
+def _outskirts_wall_texture(rgb: MatLike, texture: MatLike) -> MatLike:
+    """城郊墙线比周围亮，且接近灰色。去掉图标的暗边和饱和度超过 30% 的彩色像素。"""
+    saturation = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)[:, :, 1]
+    return np.where((texture > 0) & (saturation <= 0.30 * 255), texture, 0)
 
 
 def _blackwater_texture(rgb: MatLike, valid: MatLike) -> MatLike:
@@ -379,6 +385,12 @@ class MultiMapLocator:
             if self._map_id is None or locator.map_id == self._map_id
         ]
         best = self._search(indices, textures, None, None)
+        if best is None and self._map_id == MAP_OUTSKIRTS and reference is not None:
+            # 常规全层搜索失败后，只在停步前的位置附近复核墙线，同层也要求达到换层门槛。
+            walls = _outskirts_wall_texture(minimap_rgb, texture)
+            nearby = self._search(indices, {False: walls}, reference, self.near_radius)
+            if nearby is not None and nearby[1] >= CROSS_MAP_SCORE:
+                best = nearby
         return None if best is None else self._accept(best[0], (best[1], best[2]))
 
     def locate_at(

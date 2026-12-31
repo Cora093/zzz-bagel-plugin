@@ -14,6 +14,7 @@ from bagel.route.route_walker import ELEVATOR_EXIT_RELOCATE_RADIUS
 from bagel.vision.map_locator import (
     ACCEPT_SCORE,
     CENTER_SOLID_MARGIN,
+    LONG_MISS_SECONDS,
     MIN_WINDOW_ENERGY,
     NEAR_RADIUS,
     MapLocator,
@@ -114,6 +115,41 @@ def test_blackwater_elevator_exit_relocates_from_wrong_layer(map_layers: tuple[M
     assert np.linalg.norm(np.subtract(hit[2], (332, 229))) <= 3, hit
     tracked = locator.locate(minimap)
     assert tracked is not None and tracked[0].name == '黑水基地/Layer01_3'
+
+
+def test_outskirts_relocates_near_last_position(map_layers: tuple[MapLocator, ...]) -> None:
+    """城郊两层重叠时，小地图上的图标不应挡住巴哈姆特仓库东侧的重新定位。"""
+    directory = ROOT / 'docs/materials/minimap_locate'
+    with Image.open(directory / 'outskirts_bahamut_east.webp') as image:
+        minimap = np.asarray(image.convert('RGB'))
+    locator = MultiMapLocator(list(map_layers))
+    locator.lock_map('城郊幻境')
+    # 日志只记了上次坐标，模拟此前跟踪到同一位置的另一层，且已进入全层搜索。
+    overlap = next(i for i, layer in enumerate(map_layers) if layer.name == '城郊幻境/Custom1_1')
+    locator._accept(overlap, (1.0, (1093, 718)))
+    locator._last_hit_time -= LONG_MISS_SECONDS
+
+    hit = locator.locate(minimap)
+    assert hit is not None
+    assert hit[0].name == '城郊幻境/05_1_0'
+    assert np.linalg.norm(np.subtract(hit[2], (1093, 718))) <= 3
+    tracked = locator.locate(minimap)
+    assert tracked is not None and tracked[0] is hit[0] and tracked[2] == hit[2]
+
+
+def test_outskirts_recovery_rejects_distant_or_covered_map(map_layers: tuple[MapLocator, ...]) -> None:
+    """不能用远处的墙线或遮住小地图的解锁弹窗恢复移动。"""
+    directory = ROOT / 'docs/materials'
+    locator = MultiMapLocator(list(map_layers))
+    locator.lock_map('城郊幻境')
+    with Image.open(directory / 'minimap_locate/outskirts_bahamut_east.webp') as image:
+        assert locator.locate(np.asarray(image.convert('RGB'))) is None  # 没有上次坐标
+    previous = next(i for i, layer in enumerate(map_layers) if layer.name == '城郊幻境/Custom4')
+    locator._accept(previous, (1.0, (1098, 208)))
+    locator._last_hit_time -= LONG_MISS_SECONDS
+    for path in ('minimap_locate/outskirts_bahamut_east.webp', 'keycard/minimap_unlock_covered.webp'):
+        with Image.open(directory / path) as image:
+            assert locator.locate(np.asarray(image.convert('RGB'))) is None
 
 
 def test_spawn_baseline_anchored_search(map_layers: tuple[MapLocator, ...]) -> None:

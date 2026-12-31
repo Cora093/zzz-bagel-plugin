@@ -24,6 +24,12 @@
 
 回归测试：`tests/test_map_window_mask.py` 的 `test_blackwater_elevator_exit_relocates_from_wrong_layer`。
 
+## 城郊幻境巴哈姆特仓库东侧
+
+`outskirts_bahamut_east.webp` 取自 [#255](https://github.com/Cora093/zzz-bagel-plugin/issues/255) 的失败截图。第 6 点前最后一次定位为 `(1093, 718)`，路线记录的分层为 `城郊幻境/05_1_0`。日志没有记录当时跟踪的分层。
+
+回归时模拟上次跟踪到了重叠的 `Custom1_1`，且连续丢失超过 1 秒。常规搜索在路线所在层得到 0.186，低于换层门槛 0.22。附近墙线复核得到 0.295，落在 `(1093, 715)`，下一帧可以按原门槛继续跟踪。若原本就在正确层，常规得分已能通过同层门槛 0.18。
+
 ## 来源与格式
 
 - 来源：插件失败时保存的现场整屏截图（1920×1080）；D23 出梯一张来自 [#202](https://github.com/Cora093/zzz-bagel-plugin/issues/202) 附的手动截图。
