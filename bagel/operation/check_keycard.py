@@ -85,6 +85,12 @@ class BagelCheckKeycard(BagelOperation):
     STATUS_NEED_BUY: str = '有出生点能去的已选房间都没有可用的门禁卡'
     STOP_STATUSES: tuple[str, ...] = (STATUS_NONE_AVAILABLE, STATUS_NEED_BUY)
     """没有可用的卡或有出生点无房可去：调用方应买卡或正常结束任务。"""
+
+    @classmethod
+    def is_stock_result(cls, result: OperationResult) -> bool:
+        return (result.success and result.status in (cls.STATUS_OK, *cls.STOP_STATUSES)
+                and isinstance(result.data, KeycardStock))
+
     _RETRYABLE_NODES: frozenset[str] = frozenset({
         '打开核对仓库',
         '读取仓库容量',
@@ -94,14 +100,18 @@ class BagelCheckKeycard(BagelOperation):
         '核对后返回备战',
     })
 
+    @staticmethod
+    def is_read_failure(status: str | None, map_name: str, rooms: tuple[tuple[str, str], ...]) -> bool:
+        names = '、'.join(name for _room_id, name in rooms)
+        return status in (
+            '核对房卡库存时卡包画面不可见',
+            f'无法确认已选中「{map_name}」卡包页签',
+            f'卡包「{map_name}」页里没读到「{names}」的持有张数',
+        )
+
     def _is_retryable_ui_status(self, node: str, status: str) -> bool:
         """仅白名单内的入场前 UI/开关/读数超时允许复位，未知或配置缺失默认不复位。"""
-        names = '、'.join(name for _room_id, name in self.rooms)
-        read_count_ui = status in (
-            self.STATUS_TIMEOUT, '核对房卡库存时卡包画面不可见',
-            f'无法确认已选中「{self.map_name}」卡包页签',
-            f'卡包「{self.map_name}」页里没读到「{names}」的持有张数',
-        )
+        read_count_ui = status == self.STATUS_TIMEOUT or self.is_read_failure(status, self.map_name, self.rooms)
         if node == '打开核对仓库':
             return status in (
                 self.STATUS_TIMEOUT, '等待仓库画面', '等待备战仓库打开',
@@ -246,7 +256,7 @@ class BagelCheckKeycard(BagelOperation):
             return result
         return self.round_retry('未识别前往仓库', wait=0.5)
 
-    @node_from(from_name='打开核对仓库')
+    @node_from(from_name='打开核对仓库', ignore_status=False)
     @operation_node(name='读取仓库容量', timeout_seconds=15)
     def read_capacity(self) -> OperationRoundResult:
         """筛选切到「全部」后读仓库 ``(占用, 容量)``；读不到只记警告，容量用于自动买卡定张数。"""
@@ -261,19 +271,19 @@ class BagelCheckKeycard(BagelOperation):
         self.ctx.controller.click(FILTER_ALL_POS, press_time=0.05)
         return self.round_wait('点击全部筛选', wait=0.8)
 
-    @node_from(from_name='读取仓库容量')
+    @node_from(from_name='读取仓库容量', ignore_status=False)
     @operation_node(name='打开卡包', timeout_seconds=15)
     def open_pack(self) -> OperationRoundResult:
         """点仓库左下角的钥匙按钮，认出「邦邦卡包」标题后继续。"""
         if self._pack_open():
             return self.round_success()
         if self._pack_clicks >= PACK_OPEN_CLICKS:
-            return self.round_fail('点了钥匙按钮卡包仍没有打开')
+            return self.round_ui_failure('点了钥匙按钮卡包仍没有打开')
         self._pack_clicks += 1
         self.ctx.controller.click(PACK_BUTTON_POS, press_time=0.05)
         return self.round_wait('点击卡包按钮', wait=1)
 
-    @node_from(from_name='打开卡包')
+    @node_from(from_name='打开卡包', ignore_status=False)
     @operation_node(name='读取房卡张数', timeout_seconds=40)
     def read_count(self) -> OperationRoundResult:
         """确认地图页签后，先按卡面模板读各房间，模板认不出的再逐格核对卡名。"""
@@ -404,8 +414,7 @@ class BagelCheckKeycard(BagelOperation):
         if unconfirmed:
             labels = dict(self.rooms)
             names = '、'.join(labels.get(room_id, room_id) for room_id in unconfirmed)
-            path = save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
-            log.error('贝果门禁卡库存：「%s」到账张数未能核实，现场截图 %s', names, path)
+            save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
             return self.round_fail(
                 f'自动买卡后「{names}」的到账张数未能核实，停止任务，请到仓库核对门禁卡和齿轮硬币',
                 data=stock,
@@ -414,23 +423,23 @@ class BagelCheckKeycard(BagelOperation):
             names = '、'.join(name for _room_id, name in self.rooms)
             return self._fail(f'卡包「{self.map_name}」页里没读到「{names}」的持有张数')
         if any(count is None for count in counts.values()):
-            path = save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
-            log.warning('贝果门禁卡库存：有房间张数未知，按可用处理，到刷卡处再确认；现场截图 %s', path)
+            save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
+            log.warning('贝果门禁卡库存：有房间张数未知，按可用处理，到刷卡处再确认')
         available = [
             room_id for room_id, count in counts.items()
             if room_id not in self.unavailable and (count is None or count > self.reserve)
         ]
         if not available:
-            return self.round_fail(self.STATUS_NONE_AVAILABLE, data=stock)
+            return self.round_success(self.STATUS_NONE_AVAILABLE, data=stock)
         if any(group and group.isdisjoint(available) for group in self.need_groups):
-            return self.round_fail(self.STATUS_NEED_BUY, data=stock)
+            return self.round_success(self.STATUS_NEED_BUY, data=stock)
         return self.round_success(self.STATUS_OK, data=stock)
 
     def _fail(self, reason: str) -> OperationRoundResult:
         """读取失败：存下现场截图，记下失败结果，等关卡包后返回。"""
-        path = save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
-        log.warning('贝果门禁卡库存读取失败：%s；现场截图 %s', reason, path)
-        return self.round_fail(reason)
+        save_screenshot(self.ctx, self.last_screenshot, 'BagelKeycardPackFail')
+        log.warning('贝果门禁卡库存读取失败：%s', reason)
+        return self.round_ui_failure(reason)
 
     def _conclude(self, outcome: OperationRoundResult) -> OperationRoundResult:
         """记下结论，进入关闭卡包。本节点总是成功，免得失败时卡包还开着。"""
@@ -444,12 +453,12 @@ class BagelCheckKeycard(BagelOperation):
         if not self._pack_open():
             return self.round_success()
         if self._close_clicks >= PACK_CLOSE_CLICKS:
-            return self.round_fail('点了关闭按钮卡包仍开着，停止并保留现场')
+            return self.round_ui_failure('点了关闭按钮卡包仍开着，停止并保留现场')
         self._close_clicks += 1
         self.ctx.controller.click(PACK_CLOSE_POS, press_time=0.05)
         return self.round_wait('点击关闭卡包', wait=0.8)
 
-    @node_from(from_name='关闭卡包')
+    @node_from(from_name='关闭卡包', ignore_status=False)
     @operation_node(name='核对后返回备战', timeout_seconds=20)
     def return_prepare(self) -> OperationRoundResult:
         """从备战进来的走左上返回；结算仓库里读则留在原地。返回读到的结论。"""

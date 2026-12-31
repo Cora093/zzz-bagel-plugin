@@ -169,6 +169,7 @@ class BagelRouteTestThread(QThread):
             trial_ctx.controller = _TrialController(self.ctx.controller, self._state)
             walker = BagelRouteWalker(trial_ctx, route_ref=self.route_ref, map_layers=layers)
             result = self._run_with_state(walker, {item.name: item.image_path for item in layers})
+            stopped = self._state.is_context_stop
         except ValueError as error:
             self.done.emit(False, str(error))
             return
@@ -181,10 +182,10 @@ class BagelRouteTestThread(QThread):
             self._restore_idle()
             self._state.event_bus.unlisten_all_event(self._state)
 
-        if self._stop_requested.is_set():
+        if stopped or self._stop_requested.is_set() or result.status == '人工结束':
             self.done.emit(False, '已手动停止试跑')
             return
-        if result.success:
+        if result.success and result.status == BagelRouteWalker.STATUS_DONE and result.data is None:
             points = len(walker.routes[0].points) if walker.routes else 0
             self.done.emit(True, f'试跑完成，{points} 点走完：{result.status}')
             return

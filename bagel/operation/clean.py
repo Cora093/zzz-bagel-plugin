@@ -870,9 +870,8 @@ class BagelCleanWarehouse(BagelOperation):
     def _save_preview(self) -> None:
         """仅异常时保存点击前的确认弹窗，正常批次不写图。"""
         if self._sale.preview is not None:
-            path = screenshot.save_screenshot(self.ctx, self._sale.preview, 'BagelSalePreview')
+            screenshot.save_screenshot(self.ctx, self._sale.preview, 'BagelSalePreview')
             self._sale.preview = None
-            log.warning('贝果出售确认画面：%s', path)
 
     def _exit_stalled_sale(self) -> OperationRoundResult:
         """连续新帧仍在出售页时，最多取消一次。不在待售界面直接重按出售。"""
@@ -891,8 +890,8 @@ class BagelCleanWarehouse(BagelOperation):
             self.last_screenshot, '贝果-仓库', '取消出售', success_wait=0.8,
         )
         self._save_preview()
-        path = screenshot.save_screenshot(self.ctx, self.last_screenshot, 'BagelSalePending')
-        log.warning('贝果出售后停在%s，现场截图：%s', sale.state, path)
+        screenshot.save_screenshot(self.ctx, self.last_screenshot, 'BagelSalePending')
+        log.warning('贝果出售后停在%s', sale.state)
         if not result.is_success:
             return self.round_fail(f'无法退出{sale.state}，停止并保留现场')
         sale.cancelled = True

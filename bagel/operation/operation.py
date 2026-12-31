@@ -4,6 +4,7 @@ import atexit
 import ctypes
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
 from threading import RLock
@@ -149,13 +150,25 @@ CONTAINER_TITLE_AREAS: tuple[str, ...] = (
 """
 
 
+_parent_node: ContextVar[Operation | None] = ContextVar('bagel_parent_node', default=None)
+
+
 def execute_bagel_round(operation: Operation) -> OperationRoundResult:
     """贝果程序异常直接停止，避免框架重试把错误改写为业务超时。"""
+    operation.failure_image = None
+    token = _parent_node.set(operation)
     try:
-        return Operation._execute_one_round(operation)
+        if is_context_stopped(operation.ctx):
+            return operation.round_fail('人工结束')
+        result = Operation._execute_one_round(operation)
+        if is_stop(operation.ctx, result.status):
+            return operation.round_fail('人工结束')
+        return result
     except Exception as error:
         log.error('贝果节点执行异常，停止并保留现场', exc_info=True)
         return operation.round_fail('异常', data=f'{type(error).__name__}：{error}')
+    finally:
+        _parent_node.reset(token)
 
 
 class _BagelRunEvents:
@@ -278,6 +291,11 @@ def is_context_stopped(ctx: ZContext) -> bool:
     return getattr(run_context, 'is_context_stop', False) is True
 
 
+def is_stop(ctx: ZContext, status: str | None) -> bool:
+    """框架可能在上下文仍运行时返回取消。"""
+    return status == '人工结束' or is_context_stopped(ctx)
+
+
 def is_context_paused(ctx: ZContext) -> bool:
     """兼容真实上下文与单测 Mock：仅当明确处于暂停或非运行态时返回真。"""
     run_context = getattr(ctx, 'run_context', None)
@@ -293,6 +311,7 @@ class BagelOperation(ZOperation):
     STATUS_INTERRUPTED: str = '贝果搜查或解锁被打断'
     STATUS_ROUND_FAILED: str = '贝果局内流程失败'
     STATUS_CONTAINER_FAILED: str = '贝果容器靠近或开箱恢复失败'
+    STATUS_RESET_REQUIRED: str = '需要局外复位'
 
     def handle_init(self) -> None:
         """每个子操作开始前补回被冲掉的插件画面，并注册进程退出松键兜底。
@@ -347,28 +366,29 @@ class BagelOperation(ZOperation):
         self.update_screen_after_operation(screen_name, area_name)
         return None
 
-    def round_recoverable_fail(self, reason: str) -> OperationRoundResult:
-        """保留原始状态，并供正式应用区分业务失败与程序错误。"""
-        return self.round_fail(reason, data=BagelRecoverableFailure(reason))
+    def round_failed_run(self, reason: str) -> OperationRoundResult:
+        """子操作已取得本局失败结论，由应用决定退出和结算。"""
+        return self.round_success(self.STATUS_ROUND_FAILED, data=BagelRecoverableFailure(reason))
 
-    def round_out_of_raid_fail(
-        self,
-        stage: str,
-        reason: str,
-        *,
-        allow_normal_world: bool = True,
-        allow_shop_dialog: bool = False,
-    ) -> OperationRoundResult:
-        """标记白名单内可复位重开的局外失败，保留原始阶段与原因。"""
-        return self.round_fail(
-            reason,
-            data=BagelOutOfRaidRetryableFailure(
-                stage=stage,
-                reason=reason,
-                allow_normal_world=allow_normal_world,
-                allow_shop_dialog=allow_shop_dialog,
-            ),
-        )
+    def retry_plan(self, result: OperationResult) -> BagelOutOfRaidRetryableFailure | None:
+        """在消费端按当前页面、点击和订单状态复核，硬超时沿用原有白名单。"""
+        if not result.success:
+            return self.out_of_raid_retry_failure(result)
+        if result.status != self.STATUS_RESET_REQUIRED or not isinstance(result.data, BagelOutOfRaidRetryableFailure):
+            return None
+        expected = self.out_of_raid_retry_failure(self.op_fail(result.data.reason))
+        return expected if expected == result.data else None
+
+    def round_ui_failure(self, reason: str) -> OperationRoundResult:
+        """仅显式业务预算用此入口。框架重试耗尽和硬超时仍走原始失败。"""
+        failure = self.out_of_raid_retry_failure(self.op_fail(reason))
+        if failure is None:
+            return self.round_fail(reason)
+        return self.round_success(self.STATUS_RESET_REQUIRED, data=failure)
+
+    def out_of_raid_retry_failure(self, result: OperationResult) -> BagelOutOfRaidRetryableFailure | None:
+        """子类按当前页面和交易进度决定是否允许复位。"""
+        return None
 
     def _settle_notice(self) -> str | None:
         """当前截图出现结算提示时返回其画面名，没有则返回 None。"""
@@ -453,17 +473,19 @@ class BagelOperation(ZOperation):
 
     def is_failure_scene(self, result: OperationResult) -> bool:
         """本次结果是否算失败现场；子类可把流程内正常的未成功结果排除。"""
-        return not result.success
+        return not result.success and not is_stop(self.ctx, result.status)
 
     def after_operation_done(self, result: OperationResult) -> None:
         """松键后保存失败现场；截图写入异常不能阻止框架释放事件监听。"""
         try:
             release_inputs_safely(self.ctx)
-            if self.is_failure_scene(result) and self.last_screenshot is not None:
-                path = screenshot.save_screenshot(
-                    self.ctx, self.last_screenshot, self.__class__.__name__,
-                )
-                log.error(f'贝果操作停止：{result.status}；原因：{result.data}；现场截图：{path}')
+            if self.is_failure_scene(result):
+                path = getattr(self, 'failure_image', None)
+                if path is None and self.last_screenshot is not None:
+                    path = screenshot.save_screenshot(self.ctx, self.last_screenshot, self.__class__.__name__)
+                parent = _parent_node.get()
+                if parent is not None:
+                    parent.failure_image = path
         except Exception:
             log.error('保存贝果失败截图时发生异常', exc_info=True)
         finally:

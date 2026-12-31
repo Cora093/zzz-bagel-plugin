@@ -356,7 +356,7 @@ def test_app_enter_out_of_raid_retry_ledger_limit_and_clear_on_success(monkeypat
         def execute(self) -> OperationResult:
             return OperationResult(False, '执行超时')
 
-        def out_of_raid_retry_failure(self, _res: OperationResult) -> BagelOutOfRaidRetryableFailure:
+        def retry_plan(self, _res: OperationResult) -> BagelOutOfRaidRetryableFailure:
             return BagelOutOfRaidRetryableFailure('选图备战', '选择地图超时', allow_normal_world=False)
 
     reset_mock = Mock()
@@ -427,7 +427,7 @@ def test_app_buy_card_pre_submit_reset_and_post_submit_forbid(monkeypatch: pytes
         def execute(self) -> OperationResult:
             return OperationResult(False, '未能呼出门禁卡兑换确认弹窗')
 
-        def out_of_raid_retry_failure(self, _res: OperationResult) -> BagelOutOfRaidRetryableFailure:
+        def retry_plan(self, _res: OperationResult) -> BagelOutOfRaidRetryableFailure:
             return BagelOutOfRaidRetryableFailure(
                 '自动买卡提交前', '未能呼出门禁卡兑换确认弹窗',
                 allow_normal_world=False, allow_shop_dialog=True,
@@ -460,7 +460,7 @@ def test_app_buy_card_pre_submit_reset_and_post_submit_forbid(monkeypatch: pytes
         def execute(self) -> OperationResult:
             return OperationResult(False, '结果不明')
 
-        def out_of_raid_retry_failure(self, _res: OperationResult) -> BagelOutOfRaidRetryableFailure:
+        def retry_plan(self, _res: OperationResult) -> BagelOutOfRaidRetryableFailure:
             return BagelOutOfRaidRetryableFailure('自动买卡提交前', '不应被采用')
 
     reset_mock.reset_mock()
@@ -485,7 +485,7 @@ def test_app_reset_failure_and_deadline_stop_immediately(monkeypatch: pytest.Mon
         def execute(self) -> OperationResult:
             return OperationResult(False, '执行超时')
 
-        def out_of_raid_retry_failure(self, _res: OperationResult) -> BagelOutOfRaidRetryableFailure:
+        def retry_plan(self, _res: OperationResult) -> BagelOutOfRaidRetryableFailure:
             return BagelOutOfRaidRetryableFailure('快捷手册入口', '未找到迷宫诡域', allow_normal_world=True)
 
     monkeypatch.setattr(bagel_app, 'BagelEnter', lambda *args, **kwargs: _FailEnter())
@@ -524,7 +524,7 @@ def test_app_enter_forbids_reset_on_non_retryable_or_buy_pending_mismatch(monkey
         def execute(self) -> OperationResult:
             return OperationResult(False, '到账张数未能核实')
 
-        def out_of_raid_retry_failure(self, _res: OperationResult) -> BagelOutOfRaidRetryableFailure:
+        def retry_plan(self, _res: OperationResult) -> BagelOutOfRaidRetryableFailure:
             return BagelOutOfRaidRetryableFailure('入场前查卡包', '不应被采用')
 
     monkeypatch.setattr(bagel_app, 'BagelEnter', lambda *args, **kwargs: _PendingMismatchEnter())
@@ -571,7 +571,7 @@ def test_back_to_home_pause_stop_and_buy_world_fallback(monkeypatch: pytest.Monk
         def execute(self) -> OperationResult:
             return OperationResult(False, '大世界进入主页面失败')
 
-        def out_of_raid_retry_failure(self, _res: OperationResult) -> BagelOutOfRaidRetryableFailure:
+        def retry_plan(self, _res: OperationResult) -> BagelOutOfRaidRetryableFailure:
             return BagelOutOfRaidRetryableFailure(
                 '自动买卡提交前', '大世界进入主页面失败',
                 allow_normal_world=True, allow_shop_dialog=False,

@@ -261,7 +261,6 @@ def test_walker_rally_candidates_and_run_over_keycard_priority() -> None:
     walker.store.pick_keycard_route.side_effect = (
         lambda sid, rooms: ('room_a', kc_route) if sid in ('sp_both', 'sp_kc') else None
     )
-    walker.round_fail = Mock(side_effect=lambda status, data=None: ('fail', status, data))
 
     # 1. 同出生点同时有跑刀与开房卡 -> 优先跑刀，不调用开房卡
     picked_both = walker._pick_rally_route(spawn_both)
@@ -274,10 +273,12 @@ def test_walker_rally_candidates_and_run_over_keycard_priority() -> None:
     assert walker.keycard_room_id == 'room_a'
 
     # 3. 该图启用了策略但出生点无可用路线 -> STATUS_ANCHOR_MISS
-    assert walker._pick_rally_route(spawn_rally_only) == ('fail', BagelRouteWalker.STATUS_ANCHOR_MISS, None)
+    no_route = walker._pick_rally_route(spawn_rally_only)
+    assert no_route.is_success and no_route.status == BagelRouteWalker.STATUS_ANCHOR_MISS
 
     # 4. 地图设为跳过 -> STATUS_ANCHOR_MISS
-    assert walker._pick_rally_route(spawn_skip) == ('fail', BagelRouteWalker.STATUS_ANCHOR_MISS, None)
+    skipped = walker._pick_rally_route(spawn_skip)
+    assert skipped.is_success and skipped.status == BagelRouteWalker.STATUS_ANCHOR_MISS
 
 
 def test_app_rally_ready_cards_out_and_multimap_locator(empty_work_dir: Path) -> None:
@@ -439,7 +440,7 @@ def test_rally_rechecks_incomplete_stock_before_buying_or_entering(
     # 没有可用卡也属于有效读数，只有整页读取失败才缺少该页的房间。
     results = [
         OperationResult(False, '读取失败') if map_id in failed_maps else
-        OperationResult(False, BagelCheckKeycard.STATUS_NONE_AVAILABLE, data=KeycardStock({room_id: 0}, (50, 200)))
+        OperationResult(True, BagelCheckKeycard.STATUS_NONE_AVAILABLE, data=KeycardStock({room_id: 0}, (50, 200)))
         for room_id, map_id in app._room_maps.items()
     ]
     with patch.object(bagel_app, 'BagelCheckKeycard') as check:
@@ -459,7 +460,7 @@ def test_rally_rechecks_incomplete_stock_before_buying_or_entering(
     config.auto_buy_keycard = False
     with patch.object(bagel_app, 'BagelEnter') as enter:
         enter.return_value.card_stock = KeycardStock({'a': 0, 'b': 2}, (50, 200))
-        enter.return_value.execute.return_value = OperationResult(True, '已入场')
+        enter.return_value.execute.return_value = OperationResult(True, f'已进入{app._entry_map_name()}{config.run_difficulty}')
         assert app.enter().is_success
         assert enter.call_args.kwargs['check_card_stock'] is True
     assert app._stock_known and app._available_rooms() == ['b']

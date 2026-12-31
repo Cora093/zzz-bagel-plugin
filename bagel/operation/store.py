@@ -65,12 +65,23 @@ _STATUS_SKIP_SLOT: str = '跳过不入箱的格子'
 _STATUS_RESELECT: str = '重新挑选'
 
 
+def store_completed(result: OperationResult) -> bool:
+    if not result.success or result.status not in (
+        BagelStoreSafe.STATUS_DONE, BagelStoreSafe.STATUS_EMPTY, BagelStoreSafe.STATUS_LOW_YIELD,
+    ):
+        return False
+    if result.status == BagelStoreSafe.STATUS_LOW_YIELD and result.data is None:
+        return True
+    return isinstance(result.data, dict) and type(result.data.get('moved')) is int
+
+
 class BagelStoreSafe(BagelOperation):
     """将金币以外的结果装入安全箱，完成后保留面板供独立关闭步骤处理。"""
 
     STATUS_EMPTY: str = '无可入箱物品'
     STATUS_DONE: str = '已装入安全箱'
     STATUS_LOW_YIELD: str = '低出货跳过'
+
     # 保留物品搬运的前后台时序，不依赖公共拖拽默认值。
     FOREGROUND_DRAG_TIMING: DragTiming = DragTiming(
         press_wait=0.3, move_duration=0.3, release_wait=0.2,
@@ -241,7 +252,7 @@ class BagelStoreSafe(BagelOperation):
         if rows is None:
             if self._has('失败', '贝果-结算'):
                 self._clear_pending()
-                return self.round_fail(self.STATUS_DEFEATED)
+                return self.round_success(self.STATUS_DEFEATED)
             deadline = self._check_collection_deadline()
             if deadline is not None:
                 return deadline
@@ -255,7 +266,7 @@ class BagelStoreSafe(BagelOperation):
                 self._interrupt_rounds += 1
                 if self._interrupt_rounds >= self.INTERRUPT_ROUNDS_LIMIT:
                     self._clear_pending()
-                    return self.round_fail(self.STATUS_INTERRUPTED)
+                    return self.round_failed_run(self.STATUS_INTERRUPTED)
             else:
                 self._interrupt_rounds = 0
         else:
@@ -273,14 +284,14 @@ class BagelStoreSafe(BagelOperation):
                 return None
         if self._result_layout_changed:
             self._clear_pending()
-            return self.round_recoverable_fail('结果格位置变化，无法沿用本次搜查登记')
+            return self.round_failed_run('结果格位置变化，无法沿用本次搜查登记')
         now = self.operation_usage_time
         if self._panel_wait_since is None:
             self._panel_wait_since = now
         if now - self._panel_wait_since < self.PANEL_WAIT_SECONDS:
             return self.round_wait('等待搜查面板到位并稳定', wait=self.PANEL_POLL_SECONDS)
         self._clear_pending()
-        return self._give_up('搜查面板状态持续不明')
+        return self.round_failed_run('搜查面板状态持续不明')
 
     def _observe_panel(self, rows: int) -> bool:
         """按已判定的「全部拾取」排数，核对格心与画面稳定。
@@ -342,7 +353,7 @@ class BagelStoreSafe(BagelOperation):
                 self.NO_PROGRESS_SECONDS, self._search_progress.summary(),
             )
             self._clear_pending()
-            return self.round_recoverable_fail(f'搜查连续{self.NO_PROGRESS_SECONDS:.0f}秒无确认进展')
+            return self.round_failed_run(f'搜查连续{self.NO_PROGRESS_SECONDS:.0f}秒无确认进展')
         return None
 
     def _finish_collection(self, status: str) -> OperationRoundResult:
@@ -647,7 +658,7 @@ class BagelStoreSafe(BagelOperation):
             return None
         self._consecutive_failures += 1
         if self._consecutive_failures >= self.CONSECUTIVE_FAILURE_LIMIT:
-            return self._give_up(
+            return self.round_failed_run(
                 f'连续 {self._consecutive_failures} 件物品搬不动（{reason}），退出本局重开',
             )
         return None
@@ -664,13 +675,8 @@ class BagelStoreSafe(BagelOperation):
         return self.round_success(_STATUS_SKIP_SLOT, wait=0.2)
 
     def _give_up(self, reason: str) -> OperationRoundResult:
-        """本步无法安全继续：报局内流程失败，由正式应用退出本局、结算后重开。
-
-        返回的状态必须是 `贝果局内流程失败`：正式应用只对它有「退出本局再重开」的
-        分支，其它自造状态会一路走到任务结束。原因放进 data，日志和现场截图都带上。
-        退出时游戏只保留安全箱物资，比把整个任务停在这里更划算；这一局照常计入连续失败。
-        """
-        return self.round_fail(self.STATUS_ROUND_FAILED, data=reason)
+        """缺少搬运证据或资产无法核对时停止，保留原始故障。"""
+        return self.round_fail(reason)
 
     def _clear_pending(self) -> None:
         """丢掉这一次拖拽的前后对照；未确认入箱的账本登记一并撤销。"""
@@ -785,7 +791,7 @@ class BagelStoreSafe(BagelOperation):
             # 对换也确认不了：这一格换不进安全箱。跳过它去看别的候选，不停机。
             return self._skip_and_reselect(source_index, '对换重拖后两格外观仍未变化')
         self._clear_pending()
-        return self._give_up('入箱画面无变化，源格和目标格都没动')
+        return self.round_failed_run('入箱画面无变化，源格和目标格都没动')
 
     def _confirm_stack(
         self,

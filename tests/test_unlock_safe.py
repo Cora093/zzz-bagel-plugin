@@ -67,8 +67,8 @@ def test_search_wait_still_fails_after_confirmed_return_to_hud(op: BagelUnlockSa
     assert op.wait_search().result == OperationRoundResultEnum.WAIT
     op.last_screenshot_time = 100.5
     result = op.wait_search()
-    assert result.is_fail
-    assert result.status == '解锁被打断，已返回局内'
+    assert result.is_success and result.status == op.STATUS_ROUND_FAILED
+    assert result.data.reason == '解锁被打断，已返回局内'
 
 
 def test_keeps_pressing_after_required_hits_while_prompt_remains(

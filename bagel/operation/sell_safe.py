@@ -226,9 +226,8 @@ class BagelSellSafeItems(BagelOperation):
     def _save_preview(self, prefix: str = 'BagelSalePreview') -> None:
         """仅异常时保存确认弹窗截图，正常流程不写盘。"""
         if self._preview_frame is not None:
-            path = screenshot.save_screenshot(self.ctx, self._preview_frame, prefix)
+            screenshot.save_screenshot(self.ctx, self._preview_frame, prefix)
             self._preview_frame = None
-            log.warning('贝果本局出售确认画面：%s', path)
 
     @operation_node(name='打开批量出售', is_start_node=True, node_max_retry_times=8, timeout_seconds=12)
     def open_sell(self) -> OperationRoundResult:

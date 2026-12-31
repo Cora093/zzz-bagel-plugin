@@ -483,6 +483,9 @@ def test_disk_management_flow(monkeypatch, disk_op, claim, craft, sale, income):
     warning = Mock()
     monkeypatch.setattr(craft_disk.log, 'warning', warning)
     result = op.execute()
+    if claim == '异常':
+        assert not result.success and result.status == '异常' and '领取识别异常' in result.data
+        return
     assert result.success and page == '主页', (result.status, result.data, page, clicks)
     expected = ['解算中心']
     if claim == '启动弹窗':
@@ -490,7 +493,7 @@ def test_disk_management_flow(monkeypatch, disk_op, claim, craft, sale, income):
     if claim == '一键领取':
         expected.append('获得确认')
         assert sale_clicks(op)[:2] == [(977, 729), (1720, 1029)]
-    if claim in ('漏识', '异常', '领取超时'):
+    if claim in ('漏识', '领取超时'):
         assert any('跳过领取' in call.args[0] for call in warning.call_args_list)
     elif claim != '暗灰':
         expected.append('一键领取')
@@ -1196,7 +1199,7 @@ def test_app_disk_trigger_decoupled_and_reset_on_skip(empty_work_dir: Path) -> N
 
         # 第 1 局入仓 2 张：2/3 不触发（且自动出售已关闭仍计数）
         mock_settle.return_value.execute.return_value = OperationResult(
-            True, '已入仓', data={'sale_completed': False, 'carried_s_disks': 2},
+            True, '已入仓并清空安全箱', data={'sale_completed': False, 'carried_s_disks': 2},
         )
         app._settle_warehouse()
         assert mock_settle.call_args.kwargs['count_carried_disks'] is True
@@ -1207,7 +1210,7 @@ def test_app_disk_trigger_decoupled_and_reset_on_skip(empty_work_dir: Path) -> N
 
         # 第 2 局入仓 1 张：3/3 触发合成并清零
         mock_settle.return_value.execute.return_value = OperationResult(
-            True, '已入仓', data={'sale_completed': False, 'carried_s_disks': 1},
+            True, '已入仓并清空安全箱', data={'sale_completed': False, 'carried_s_disks': 1},
         )
         mock_craft.return_value.execute.return_value = OperationResult(
             True, BagelCraftDisk.STATUS_CRAFTED,
@@ -1233,7 +1236,7 @@ def test_app_disk_trigger_decoupled_and_reset_on_skip(empty_work_dir: Path) -> N
         app.disks_since_craft = 3
         app._craft_pending = True
         mock_craft.return_value.execute.side_effect = RuntimeError('unexpected')
-        assert app.decide_success_rounds().is_success
+        assert app.decide_success_rounds().is_fail
         assert mock_craft.call_count == 3
         assert app.disks_since_craft == 0 and not app._craft_pending
 
@@ -1296,7 +1299,7 @@ def _verify_then_craft(app, events: list[str]) -> None:
             assert checker.call_args.kwargs['from_prepare']
         assert result.is_success and op._get_next_node(result) is None
         events.append('verified')
-        return OperationResult(True, result.status)
+        return OperationResult(True, result.status, result.data)
 
     with (
         patch.object(app, 'round_by_find_area', return_value=Mock(is_success=False)),
@@ -1328,13 +1331,13 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
     ):
         mock_settle.return_value.pre_deposit_screenshot = None
         mock_settle.return_value.execute.return_value = OperationResult(
-            True, '已入仓', data={'sale_completed': False, 'carried_s_disks': 3},
+            True, '已入仓并清空安全箱', data={'sale_completed': False, 'carried_s_disks': 3},
         )
         mock_return.return_value.execute.return_value = OperationResult(True, '已返回贝果入口')
         mock_buy.return_value.submitted = [('房间甲', 3)]
-        mock_buy.return_value.execute.side_effect = lambda: (events.append('buy'), OperationResult(True, 'ok'))[1]
+        mock_buy.return_value.execute.side_effect = lambda: (events.append('buy'), OperationResult(True, '已提交兑换，等待核对门禁卡库存'))[1]
         mock_craft.return_value.last_screenshot = None
-        mock_craft.return_value.execute.side_effect = lambda: (events.append('craft'), OperationResult(True, 'ok'))[1]
+        mock_craft.return_value.execute.side_effect = lambda: (events.append('craft'), OperationResult(True, '已合成高速迷宫存盘'))[1]
 
         app._settle_warehouse()
         assert app.return_after_success().is_success and events == []
@@ -1360,7 +1363,7 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
             events.append('buy'),
             OperationResult(False, '门禁卡兑换未完成，可能齿轮硬币不足'),
         )[1]
-        mock_craft.return_value.execute.side_effect = lambda: (events.append('craft'), OperationResult(True, 'ok'))[1]
+        mock_craft.return_value.execute.side_effect = lambda: (events.append('craft'), OperationResult(True, '已合成高速迷宫存盘'))[1]
 
         res = app2.auto_buy_cards()
         assert res.is_fail and '齿轮硬币不足' in res.status
@@ -1380,9 +1383,9 @@ def test_keycard_purchase_runs_before_disk_craft(empty_work_dir: Path) -> None:
     ):
         mock_return.return_value.execute.return_value = OperationResult(True, '已返回贝果入口')
         mock_buy.return_value.submitted = [('房间甲', 3)]
-        mock_buy.return_value.execute.side_effect = lambda: (events.append('buy'), OperationResult(True, 'ok'))[1]
+        mock_buy.return_value.execute.side_effect = lambda: (events.append('buy'), OperationResult(True, '已提交兑换，等待核对门禁卡库存'))[1]
         mock_craft.return_value.last_screenshot = None
-        mock_craft.return_value.execute.side_effect = lambda: (events.append('craft'), OperationResult(True, 'ok'))[1]
+        mock_craft.return_value.execute.side_effect = lambda: (events.append('craft'), OperationResult(True, '已合成高速迷宫存盘'))[1]
 
         decision = app3.decide_defeat_rounds()
         assert decision.is_success and decision.status == BagelApp.STATUS_BUY_CARDS and events == []
@@ -1408,7 +1411,8 @@ def test_purchase_verification_gates_craft(empty_work_dir: Path, actual: int | N
         patch.object(app, '_time_limit_reason', return_value='已到指定时刻' if deadline else None),
     ):
         enter.return_value.card_stock = KeycardStock({'r1': 3, 'r2': actual}, (106, 280))
-        enter.return_value.execute.return_value = OperationResult(actual == 3, '核对库存')
+        enter.return_value.execute.return_value = OperationResult(actual == 3, '已核对房卡库存', enter.return_value.card_stock)
+        craft.return_value.execute.return_value = OperationResult(True, '已合成高速迷宫存盘')
         result = app.enter()
         craft.assert_not_called()
         if actual == 3 and not deadline:

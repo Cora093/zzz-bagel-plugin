@@ -197,7 +197,7 @@ def test_only_hub_can_resume_entry_after_failure() -> None:
     op.round_by_click_area.assert_not_called()
 
 
-@pytest.mark.parametrize('status', ['人工结束', '异常', '初始化失败'])
+@pytest.mark.parametrize('status', ['人工结束', '异常', '初始化失败', '区域未配置 返回', '未知失败'])
 def test_stop_or_internal_error_does_not_start_recovery(status: str) -> None:
     op = _enter()
     with patch.object(BagelClaimAuctionCoin, 'execute', return_value=OperationResult(False, status)):

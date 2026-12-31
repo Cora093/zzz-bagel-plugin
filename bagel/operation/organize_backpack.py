@@ -46,11 +46,12 @@ from ..vision.slots import (
     slot_appearance_changed,
     slot_occupied,
 )
-from .operation import BagelOperation
+from .operation import BagelOperation, is_non_retryable_status, is_stop
 from .store import record_safe_items
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
+    from one_dragon.base.operation.operation_base import OperationResult
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
 
@@ -98,6 +99,11 @@ _QUANTITY_RECHECK_WAIT: float = 0.5
 _SUSPECT_QUANTITY: int = 10
 """件数到这个数就可疑：物品一般不会叠到两位数，「1」误读出来的正是「11」。计划里任一格读数
 不小于它时，新帧复核要连续两次一致才对换，否则一次就够。"""
+
+
+def organize_completed(result: OperationResult) -> bool:
+    return (result.success and result.status == BagelOrganizeBackpack.STATUS_DONE and isinstance(result.data, dict)
+            and all(type(result.data.get(key)) is int for key in ('moved', 'swapped', 'stacked')))
 
 
 class BagelOrganizeBackpack(BagelOperation):
@@ -480,11 +486,16 @@ class BagelOrganizeBackpack(BagelOperation):
     def close_backpack(self) -> OperationRoundResult:
         """独立背包页按 esc 关回局内；容器搜查面板模式保留面板交给关闭面板步骤。"""
         previous = self._previous_round_result
-        if previous is not None and previous.is_fail and previous.status == self.STATUS_DEFEATED:
-            return previous  # 保留已确认的阵亡画面，供应用记录失败现场。
+        if is_stop(self.ctx, previous.status if previous is not None else None):
+            return self.round_fail('人工结束')
+        if previous is not None and previous.is_fail:
+            if previous.status == self.STATUS_DEFEATED:
+                return self.round_success(self.STATUS_DEFEATED, data=previous.data)
+            if is_non_retryable_status(previous.status):
+                return previous
         self.screenshot()
         if self.is_bagel_result():
-            return self.round_fail(self.STATUS_DEFEATED)
+            return self.round_success(self.STATUS_DEFEATED)
         if self.in_search_panel:
             if previous is not None and not previous.is_success:
                 return self.round_fail(previous.status or '容器内整理背包失败', data=previous.data)
@@ -498,6 +509,8 @@ class BagelOrganizeBackpack(BagelOperation):
             )
         if (self.round_by_find_area(self.last_screenshot, '战斗画面', '按键-普通攻击').is_success
                 or self._has('按钮-退出战斗', '战斗-菜单')):
+            if previous is not None and previous.is_fail:
+                return previous
             log.info('贝果整理背包：填入安全箱 %s 件，对换 %s 件，叠放 %s 件，跳过 %s 格',
                      self.moved, self.swapped, self.stacked, len(self._skipped))
             return self.round_success(
