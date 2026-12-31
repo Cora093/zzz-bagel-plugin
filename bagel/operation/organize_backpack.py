@@ -46,11 +46,12 @@ from ..vision.slots import (
     slot_appearance_changed,
     slot_occupied,
 )
-from .operation import BagelOperation
+from .operation import BagelOperation, is_non_retryable_status, is_stop
 from .store import record_safe_items
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
+    from one_dragon.base.operation.operation_base import OperationResult
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
 
@@ -100,15 +101,31 @@ _SUSPECT_QUANTITY: int = 10
 不小于它时，新帧复核要连续两次一致才对换，否则一次就够。"""
 
 
+def organize_completed(result: OperationResult) -> bool:
+    return (result.success and result.status == BagelOrganizeBackpack.STATUS_DONE and isinstance(result.data, dict)
+            and all(type(result.data.get(key)) is int for key in ('moved', 'swapped', 'stacked')))
+
+
+def organize_incomplete_reason(result: OperationResult) -> str | None:
+    """只降级可选整理的业务失败，保留异常、停止和阵亡的原处理路径。"""
+    if result.success and result.status != BagelOrganizeBackpack.STATUS_INCOMPLETE:
+        return None
+    reason = result.data if result.success else result.status
+    if not isinstance(reason, str) or not reason or is_non_retryable_status(reason) or reason == BagelOperation.STATUS_DEFEATED:
+        return None
+    return reason
+
+
 class BagelOrganizeBackpack(BagelOperation):
     """打开局内背包页，把背包物品按优先级换进安全箱，再关掉背包页。
 
     只看定位时完整可见的几排；滚不到的排不参与整理。品质认不出的格子不拖，
     格心没对准时格子会被读成未知品质，不能拿它去换安全箱里的东西。
-    任何一步失败都只影响整理本身：调用方照常退出，安全箱里已有的物资不受影响。
+    整理未完成时调用方照常退出；阵亡、主动停止和程序故障单独处理。
     """
 
     STATUS_DONE: str = '背包整理完成'
+    STATUS_INCOMPLETE: str = '背包整理未完成'
     FOREGROUND_DRAG_TIMING: DragTiming = DragTiming(press_wait=0.3, move_duration=0.3, release_wait=0.2)
     BACKGROUND_DRAG_TIMING: DragTiming = DragTiming(press_wait=0.02, move_duration=0.6, release_wait=0.2)
     DRAG_REPEAT_LIMIT: int = 1
@@ -155,6 +172,7 @@ class BagelOrganizeBackpack(BagelOperation):
         self._plan: list[StoreChoice] | None = None
         """还没执行的填空和对换；None 表示还在计划前的叠放阶段。"""
         self._panel_wait: int = 0
+        self._close_wait: int = 0
         self._pending_before: MatLike | None = None
         self._pending_source: int | None = None
         self._pending_dest: int | None = None
@@ -183,6 +201,7 @@ class BagelOrganizeBackpack(BagelOperation):
         self._stack_blocked = set()
         self._plan = None
         self._panel_wait = 0
+        self._close_wait = 0
         self._pressed_at = None
         self._esc_at = None
         self._centers = ()
@@ -219,6 +238,7 @@ class BagelOrganizeBackpack(BagelOperation):
         if self.is_bagel_result():
             return self.round_fail(self.STATUS_DEFEATED)
         if self._backpack_open():
+            self._panel_wait = 0
             return self.round_success('背包已打开')
         if self.in_search_panel:
             return self.round_fail('搜查面板已关闭，无法在容器内整理背包')
@@ -227,11 +247,14 @@ class BagelOrganizeBackpack(BagelOperation):
             return self.round_wait('先关闭搜查面板', wait=0.5)
         if self._pressed_at is not None and time.monotonic() - self._pressed_at < _REPRESS_SECONDS:
             return self.round_wait('等待背包页', wait=_PAGE_POLL_SECONDS)
-        if self.round_by_find_area(self.last_screenshot, '战斗画面', '按键-普通攻击').is_success:
+        hud = self.round_by_find_area(self.last_screenshot, '战斗画面', '按键-普通攻击')
+        if is_non_retryable_status(hud.status):
+            return hud
+        if hud.is_success:
             self.ctx.controller.btn_press(BACKPACK_KEY, press_time=0.1)
             self._pressed_at = time.monotonic()
             return self.round_wait('已按 B 打开背包', wait=_PAGE_POLL_SECONDS)
-        return self.round_retry('未识别局内画面，无法打开背包', wait=0.5)
+        return self._wait_panel('未识别局内画面，无法打开背包')
 
     def _find_header(self) -> tuple[int, int] | None:
         """在左栏找「背包(n/20)」标题，返回（标题行心纵坐标, 件数）；找不到为 None。"""
@@ -480,14 +503,19 @@ class BagelOrganizeBackpack(BagelOperation):
     def close_backpack(self) -> OperationRoundResult:
         """独立背包页按 esc 关回局内；容器搜查面板模式保留面板交给关闭面板步骤。"""
         previous = self._previous_round_result
-        if previous is not None and previous.is_fail and previous.status == self.STATUS_DEFEATED:
-            return previous  # 保留已确认的阵亡画面，供应用记录失败现场。
+        if is_stop(self.ctx, previous.status if previous is not None else None):
+            return self.round_fail('人工结束')
+        if previous is not None and previous.is_fail:
+            if previous.status == self.STATUS_DEFEATED:
+                return self.round_success(self.STATUS_DEFEATED, data=previous.data)
+            if is_non_retryable_status(previous.status):
+                return previous
         self.screenshot()
         if self.is_bagel_result():
-            return self.round_fail(self.STATUS_DEFEATED)
+            return self.round_success(self.STATUS_DEFEATED)
         if self.in_search_panel:
-            if previous is not None and not previous.is_success:
-                return self.round_fail(previous.status or '容器内整理背包失败', data=previous.data)
+            if previous is not None and previous.is_fail:
+                return self.round_success(self.STATUS_INCOMPLETE, data=previous.status or '容器内整理背包失败')
             if self._backpack_open():
                 self._record_safe_items()
             log.info('贝果整理背包（容器内）：填入安全箱 %s 件，对换 %s 件，叠放 %s 件，跳过 %s 格',
@@ -496,8 +524,12 @@ class BagelOrganizeBackpack(BagelOperation):
                 self.STATUS_DONE,
                 data={'moved': self.moved, 'swapped': self.swapped, 'stacked': self.stacked},
             )
-        if (self.round_by_find_area(self.last_screenshot, '战斗画面', '按键-普通攻击').is_success
-                or self._has('按钮-退出战斗', '战斗-菜单')):
+        hud = self.round_by_find_area(self.last_screenshot, '战斗画面', '按键-普通攻击')
+        if is_non_retryable_status(hud.status):
+            return hud
+        if hud.is_success or self._has('按钮-退出战斗', '战斗-菜单'):
+            if previous is not None and previous.is_fail:
+                return self.round_success(self.STATUS_INCOMPLETE, data=previous.status or '整理背包失败')
             log.info('贝果整理背包：填入安全箱 %s 件，对换 %s 件，叠放 %s 件，跳过 %s 格',
                      self.moved, self.swapped, self.stacked, len(self._skipped))
             return self.round_success(
@@ -512,7 +544,11 @@ class BagelOrganizeBackpack(BagelOperation):
             self.ctx.controller.btn_press('esc', press_time=0.1)
             self._esc_at = now
             return self.round_wait('关闭背包页', wait=_PAGE_POLL_SECONDS)
-        return self.round_retry('等待回到局内画面', wait=0.5)
+        self._close_wait += 1
+        if self._close_wait >= self.PANEL_WAIT_LIMIT:
+            reason = previous.status if previous is not None and previous.is_fail else '未确认回到局内画面'
+            return self.round_success(self.STATUS_INCOMPLETE, data=reason)
+        return self.round_wait('等待回到局内画面', wait=0.5)
 
     def _record_safe_items(self) -> None:
         """失败也可能经关闭背包回到局内，仅正常完成且没有待核对拖拽时采信。"""

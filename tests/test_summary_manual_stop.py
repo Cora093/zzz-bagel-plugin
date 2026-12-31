@@ -122,6 +122,7 @@ def test_merged_summary_arrives_before_framework_notification_and_resets_between
 def test_missing_cards_before_entry_does_not_add_unfinished_round(status: str) -> None:
     """复现 #216，11 次入场后卡用完或需要先买卡时，不多记第 12 局。"""
     app = _app(MODE_KEYCARD)
+    app.ctx.run_context.is_context_stop = False
     for outcome in [OUTCOME_SUCCESS] * 4 + [OUTCOME_FAILED] + [OUTCOME_UNSUPPORTED] * 6:
         app.attempts += 1
         app._stats.start_round(app.attempts)
@@ -129,7 +130,7 @@ def test_missing_cards_before_entry_does_not_add_unfinished_round(status: str) -
         app._close_round()
     with patch.object(bagel_app, 'BagelEnter') as enter:
         enter.return_value.card_stock = None
-        enter.return_value.execute.return_value = OperationResult(False, status)
+        enter.return_value.execute.return_value = OperationResult(True, status, bagel_app.KeycardStock({}, None))
         assert app.enter().status == app.STATUS_CARDS_OUT
     assert app._stats.current is None
     lines = _finish(app, OperationResult(True, app.STATUS_CARDS_OUT))
@@ -138,8 +139,40 @@ def test_missing_cards_before_entry_does_not_add_unfinished_round(status: str) -
     assert app._route_recorder.append.call_count == 11
 
 
+@pytest.mark.parametrize('context_stop', [False, True])
+def test_pending_cancel_keeps_framework_status_and_one_summary(context_stop):
+    app = _app(MODE_KEYCARD)
+    app.ctx.run_context.is_context_stop = context_stop
+    app._room_names = {'a': '甲'}
+    app._buy_pending = {'a': (0, 1)}
+    raw = OperationResult(False, '人工结束')
+
+    def stop():
+        app.after_operation_done(raw)
+        assert raw.status == '人工结束'
+        return raw
+
+    with (
+        patch.object(bagel_app.ZApplication, 'execute', side_effect=stop),
+        patch.object(bagel_app.ZApplication, 'after_operation_done') as finish,
+        patch.object(bagel_app, 'release_flow_inputs'),
+        patch.object(bagel_app, 'log') as logger,
+        patch.object(bagel_app.screenshot, 'save_screenshot') as save,
+    ):
+        result = app.execute()
+    finish.assert_called_once_with(raw)
+    assert raw.status == '人工结束' and not raw.success
+    assert result.status.startswith('人工结束') and result.status.count('核对门禁卡和齿轮硬币') == 1
+    lines = [call.args[0] % call.args[1:] for call in logger.info.call_args_list]
+    assert sum('[贝果任务总结]' in line for line in lines) == 1
+    assert sum('核对门禁卡和齿轮硬币' in line for line in lines) == 1
+    logger.error.assert_not_called()
+    save.assert_not_called()
+
+
 def test_settlement_timeout_preserves_real_entry_and_preparation_time() -> None:
     app = _app()
+    app.ctx.run_context.is_context_stop = False
     with patch.object(bagel_app, 'BagelEnter') as enter, patch.object(app._stats, 'clock', return_value=22.0):
         enter.return_value.card_stock = None
         enter.return_value.execute.return_value = OperationResult(True, '已进入城郊幻境高危')
@@ -156,6 +189,7 @@ def test_settlement_timeout_preserves_real_entry_and_preparation_time() -> None:
 
 def test_rally_uses_actual_route_and_lists_skipped_and_unknown_separately() -> None:
     app = _app(MODE_RALLY, NotifyDetailMode.MERGE.value.value)
+    app.ctx.run_context.is_context_stop = False
     app._room_names = {'a': '房间甲', 'b': '房间乙'}
     app._map_layers = []
     app._available_rooms = Mock(return_value=('a', 'b'))
@@ -175,7 +209,9 @@ def test_rally_uses_actual_route_and_lists_skipped_and_unknown_separately() -> N
             op.card_swiped = room_id is not None
             assert app.run_flow().is_success
             app._stats.set_outcome(outcome)
+            app.ctx.run_context.is_context_stop = True
             app._close_round()
+            app.ctx.run_context.is_context_stop = False
     lines = _finish(app, OperationResult(True, '已成功 1 局'))
     assert '拉力模式 · 高危' in lines[2] and MAP_OUTSKIRTS not in lines[2]
     assert '入场 4 次 · 成功 1 局 · 失败 2 局 · 跳过 1 局' in lines

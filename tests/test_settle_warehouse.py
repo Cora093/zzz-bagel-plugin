@@ -20,6 +20,7 @@ def test_defeat_during_exit_organize_uses_failure_path(monkeypatch: pytest.Monke
     """在整理阶段阵亡，沿用阵亡帧和失败边，成功分支不能再读 HUD 或退出。"""
     app = bagel_app.BagelApp(Mock(), Mock(), Mock())
     app._round_needs_organize = True
+    app.config.max_consecutive_failures = 1
     app._init_network()
     app._current_node = app._node_map['正常局退出']
     organizer = BagelOrganizeBackpack(Mock())
@@ -28,7 +29,8 @@ def test_defeat_during_exit_organize_uses_failure_path(monkeypatch: pytest.Monke
     organizer._previous_round_result = organizer.round_fail(organizer.STATUS_DEFEATED)
     failure = organizer.close_backpack()
     organizer.ctx.controller.screenshot.assert_not_called()
-    monkeypatch.setattr(organizer, 'execute', lambda: OperationResult(False, failure.status))
+    assert failure.is_success
+    monkeypatch.setattr(organizer, 'execute', lambda: OperationResult(True, failure.status))
     monkeypatch.setattr(bagel_app, 'BagelOrganizeBackpack', lambda *args, **kwargs: organizer)
     monkeypatch.setattr(bagel_app, 'release_flow_inputs', Mock())
     exit_op = Mock()
@@ -264,7 +266,7 @@ def _counting_app(monkeypatch: pytest.MonkeyPatch, max_success: int, statuses: l
     app.config = Mock(
         max_success_rounds=max_success, sell_interval=5, auto_clean_warehouse=True, is_keycard=False,
     )
-    results = iter(OperationResult(True, status) for status in statuses)
+    results = iter(OperationResult(True, status, {}) for status in statuses)
     settle_op = Mock()
     settle_op.return_value.execute.side_effect = lambda: next(results)
     monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', settle_op)
@@ -510,7 +512,7 @@ def test_starting_settlement_retains_reward_check_when_return_text_disappears(
     monkeypatch.setattr(enter, 'read_area', lambda *_: f'全部({used}/280)')
     monkeypatch.setattr(settle.screen, 'read_area', enter.read_area)
     back = Mock()
-    back.return_value.execute.return_value = OperationResult(True, '已返回')
+    back.return_value.execute.return_value = OperationResult(True, '已返回贝果入口')
     monkeypatch.setattr(enter, 'BagelReturn', back)
 
     def verify(child):

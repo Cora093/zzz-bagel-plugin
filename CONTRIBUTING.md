@@ -24,6 +24,6 @@ PR 描述里写清楚：出生点、走法要点（为什么这样绕）、适�
 | 自定义路线 | 工作目录 `plugin_data/bagel/routes/custom_*.route.json` |
 | 当前开启的路线 | 工作目录 `plugin_data/bagel/route_settings.yml` |
 | 路线数据记录（保留 7 天） | 工作目录 `plugin_data/bagel/route_records.jsonl` |
-| 失败现场截图（保留 3 天，总量不超过 500 MB） | 工作目录 `plugin_data/bagel/screenshots/` |
+| 故障、连续失败达限及核账等业务截图（启动时清理超过 3 天的图片，总量目标 500 MiB） | 工作目录 `plugin_data/bagel/screenshots/` |
 
 运行期数据放在工作目录的 `plugin_data/bagel/`，与插件目录分开。插件升级会替换整个插件目录，但不会动 `plugin_data/bagel/`。

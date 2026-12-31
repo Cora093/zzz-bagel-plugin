@@ -244,7 +244,7 @@ class _InstantChannel:
             self._stopping = True
             self._queue.clear()
         self._wake.set()
-        self._thread.join(timeout=1.0)
+        self._thread.join(timeout=None)
 
     def _loop(self) -> None:
         """依次执行队列里的指令。"""
@@ -462,7 +462,8 @@ class _TurnWorker:
 
     def stop(self) -> None:
         """停止线程。"""
-        with self._dispatch_lock, self._lock:
+        # 先禁后续分段，已派发的分段随线程一起等待。
+        with self._lock:
             self._stopping = True
             self._feed = _HeadingFeed()
             self._pending = None
@@ -477,7 +478,7 @@ class _TurnWorker:
             self._outlier_streak = 0
             self._clamp_streak = 0
         self._wake.set()
-        self._thread.join(timeout=1.0)
+        self._thread.join(timeout=None)
 
     @staticmethod
     def _stable(history: list[float]) -> bool:
@@ -867,8 +868,17 @@ class BagelInputWorker:
         """实际状态：S 键现在是否真的按着。"""
         self._backward_lock: threading.Lock = threading.Lock()
         self._stopping: bool = False
+        self._stopped = threading.Event()
         self._action_epoch: int = 0
         """即时动作的版本号：暂停时加一，入队早于暂停的指令随之作废。"""
+        self._action_lock: threading.Lock = threading.Lock()
+        """统一保护动作版本号、停止标记与取消事件。"""
+        self._instant_lock: threading.Lock = threading.Lock()
+        """即时动作执行互斥锁：校验与发键在同一临界区内完成。"""
+        self._release_lock: threading.Lock = threading.Lock()
+        """串行化全部松键/取消流程，避免并发取消互相清掉取消事件。"""
+        self._cancel_event: threading.Event = threading.Event()
+        """置位时在途的可中断即时动作立刻松键退出。"""
         self._mouse_lock: threading.Lock = threading.Lock()
         """转向与滚轮共用的鼠标输入锁。"""
         self._turn_enabled: bool = False
@@ -894,8 +904,11 @@ class BagelInputWorker:
 
     def hold_forward(self) -> bool:
         """持续前进并取消旧短按；返回是否改变了前进意图。"""
+        epoch = self._action_epoch
+        if self._cancel_event.is_set():
+            return False
         with self._forward_lock:
-            if self._stopping:
+            if not self._action_valid(epoch):
                 return False
             changed = not self._forward_want or self._forward_step_duration is not None
             self._forward_step_duration = None
@@ -926,8 +939,11 @@ class BagelInputWorker:
         """
         if duration <= 0:
             raise ValueError('前进短按时长必须大于零')
+        epoch = self._action_epoch
+        if self._cancel_event.is_set():
+            return False
         with self._forward_lock:
-            if self._stopping or self._forward_step_duration is not None:
+            if not self._action_valid(epoch) or self._forward_step_duration is not None:
                 return False
             self._forward_step_duration = duration
             self._forward_step_until = None
@@ -956,8 +972,12 @@ class BagelInputWorker:
 
     def hold_backward(self) -> None:
         """希望一直按住后退（S）；线程会把它对齐到真实按键状态。"""
+        epoch = self._action_epoch
+        if self._cancel_event.is_set():
+            return
         with self._backward_lock:
-            self._backward_want = True
+            if self._action_valid(epoch):
+                self._backward_want = True
 
     def stop_backward(self) -> None:
         """松开后退。"""
@@ -977,15 +997,27 @@ class BagelInputWorker:
             cruise_only: 近距离只做边走边转，单次幅度受 CRUISE_TURN_CAP 限制。
             deadband: 本次目标的对准死区；快速移动传 2 度，其余用默认 5 度。
         """
+        epoch = self._action_epoch
+        if self._cancel_event.is_set():
+            return
         enabled = target is not None
         if enabled != self._turn_enabled:
             with self._mouse_lock:
+                if not self._action_valid(epoch):
+                    return
                 self._turn_enabled = enabled
-        self._turn_worker.submit(target, cruise_only=cruise_only, deadband=deadband, sample=sample)
+        with self._action_lock:
+            if epoch == self._action_epoch and not self._cancel_event.is_set():
+                self._turn_worker.submit(target, cruise_only=cruise_only, deadband=deadband, sample=sample)
 
     def set_turn_paused(self, paused: bool) -> None:
         """作废暂停边界前的朝向、目标和在途输入。"""
-        self._turn_worker.set_paused(paused)
+        if paused:
+            self.cancel_pending_inputs()
+            return
+        with self._release_lock:
+            self._turn_worker.set_paused(False)
+            self._resume_inputs()
 
     @property
     def turn_ratio(self) -> float:
@@ -1000,7 +1032,10 @@ class BagelInputWorker:
     def _enqueue(self, command: _Command) -> None:
         """入队时记下当前版本号，暂停后这条指令就不再执行。"""
         command.epoch = self._action_epoch
-        self._instant_channel.put(command)
+        with self._action_lock:
+            if self._cancel_event.is_set() or command.epoch != self._action_epoch:
+                return
+            self._instant_channel.put(command)
 
     @property
     def instant_idle(self) -> bool:
@@ -1050,44 +1085,116 @@ class BagelInputWorker:
 
     def scroll_prompt(self, down: bool) -> None:
         """在当前位置同步发送一格滚轮。返回时可开始等待输入后的新截图。"""
+        epoch = self._action_epoch
         with self._mouse_lock:
-            scroll_interaction_row(self.ctx, down)
+            if self._action_valid(epoch):
+                scroll_interaction_row(self.ctx, down)
 
     def release_all(self) -> None:
-        """暂停时调用：作废排队中的即时动作，并立刻松开全部按键。"""
-        self._action_epoch += 1
-        self._instant_channel.clear()
-        self.stop_forward()
-        self.stop_backward()
-        self._release_all_keys()
+        """一次性松键，保留原有的暂停状态。"""
+        self._cancel_inputs(pause=False)
+
+    def cancel_pending_inputs(self) -> None:
+        """失焦时调用：作废转向目标、排队即时动作与前进/后退，并松开全部按键。
+
+        暂停转向线程会清空在途样本并递增其代次；恢复后调用 ``set_turn_paused(False)``
+        才会接受新目标，失焦期间不会把旧目标或旧队列继续发出去。
+        """
+        self._cancel_inputs(pause=True)
+
+    def _cancel_inputs(self, pause: bool) -> None:
+        """先封住投递，再等调度锁和控制器；等待期间不占用动作锁。"""
+        with self._release_lock:
+            with self._action_lock:
+                if self._stopping:
+                    return
+                was_paused = self._cancel_event.is_set()
+                self._action_epoch += 1
+                self._cancel_event.set()
+            self._instant_channel.clear()
+            if pause:
+                self._turn_worker.set_paused(True)
+                with self._mouse_lock:
+                    self._turn_enabled = False
+            with self._instant_lock:
+                self._release_all_keys()
+            if not pause and not was_paused:
+                self._resume_inputs()
+
+    def _resume_inputs(self) -> None:
+        """恢复前再换代，拦下暂停期间开始、延迟到恢复后才拿到锁的请求。"""
+        with self._action_lock:
+            if not self._stopping:
+                self._action_epoch += 1
+                self._cancel_event.clear()
+
+    def _release_forward_sync(self) -> None:
+        """持前进锁同步松开 W 并归零账本，避免松键后状态错位。"""
+        with self._forward_lock:
+            self._forward_want = False
+            self._forward_step_duration = None
+            self._forward_step_until = None
+            try:
+                self.ctx.controller.move_w(release=True)
+            except Exception:
+                log.error('贝果输入线程松开前进键失败', exc_info=True)
+            if self._forward_down:
+                self._forward_down = False
+                self._forward_pressed_at = None
+                self._forward_released_at = time.time()
+
+    def _release_backward_sync(self) -> None:
+        """持后退锁同步松开 S 并归零账本。"""
+        with self._backward_lock:
+            self._backward_want = False
+            try:
+                self.ctx.controller.move_s(release=True)
+            except Exception:
+                log.error('贝果输入线程松开后退键失败', exc_info=True)
+            self._backward_down = False
 
     def _release_all_keys(self) -> None:
         """逐个松开本模块会按的 W/S/A/D/F；一个键失败不影响其余键。"""
+        self._release_forward_sync()
+        self._release_backward_sync()
         controller = self.ctx.controller
-        for release in (
-            controller.move_w, controller.move_s, controller.move_a,
-            controller.move_d, controller.interact,
-        ):
+        for release in (controller.move_a, controller.move_d, controller.interact):
             try:
                 release(release=True)
             except Exception:
                 log.error('贝果输入线程松开按键失败', exc_info=True)
 
     def _action_valid(self, epoch: int) -> bool:
-        """这条即时动作是否仍有效：停止后全部无效，暂停过的旧版本号无效。"""
-        return not self._stopping and epoch == self._action_epoch
+        """这条即时动作是否仍有效：停止或取消后全部无效，暂停过的旧版本号无效。"""
+        with self._action_lock:
+            return (
+                not self._stopping
+                and not self._cancel_event.is_set()
+                and epoch == self._action_epoch
+            )
 
-    def shutdown(self) -> None:
-        """停止全部通道并松开全部按键；退出路径必须调用，重复调用时直接返回。"""
-        if self._stopping:
-            return
-        self._stopping = True
-        self._turn_worker.stop()
-        self.stop_forward()
-        self._forward_thread.join(timeout=1.0)
-        self._backward_thread.join(timeout=1.0)
+    def shutdown(self, timeout: float | None = 1.0) -> bool:
+        """所有通道共用一次超时；超时后仍继续收尾，重复调用等待同一次退出。"""
+        with self._action_lock:
+            if not self._stopping:
+                self._stopping = True
+                self._action_epoch += 1
+                self._cancel_event.set()
+                threading.Thread(target=self._finish_shutdown, name='bagel-shutdown', daemon=True).start()
+        if not self._stopped.wait(timeout):
+            log.error('贝果停止输入超时，正在等待按键释放')
+            return False
+        return True
+
+    def _finish_shutdown(self) -> None:
+        """等待可能阻塞的按键调用返回后再松键，转向阻塞也不推迟按键释放。"""
         self._instant_channel.stop()
-        self._release_all_keys()
+        self._forward_thread.join()
+        self._backward_thread.join()
+        with self._release_lock:
+            self._release_all_keys()
+        self._turn_worker.stop()
+        self._stopped.set()
 
     # ---------- 前进通道 ----------
 
@@ -1116,7 +1223,7 @@ class BagelInputWorker:
                         self._forward_down = False
                         self._forward_pressed_at = None
                         self._forward_released_at = time.time()
-                    want = self._forward_want
+                    want = self._forward_want and not self._cancel_event.is_set()
                     if want and not self._forward_down and self._step_resting():
                         # 短按的停顿未满：先不按，下一片再看。
                         want = False
@@ -1154,7 +1261,7 @@ class BagelInputWorker:
         """
         while not self._stopping:
             with self._backward_lock:
-                want = self._backward_want
+                want = self._backward_want and not self._cancel_event.is_set()
                 if want != self._backward_down:
                     try:
                         if want:
@@ -1210,7 +1317,7 @@ class BagelInputWorker:
             angle: 转向角度（度）。
         """
         with self._mouse_lock:
-            if self._turn_enabled:
+            if self._turn_enabled and not self._cancel_event.is_set():
                 self.ctx.controller.turn_by_angle_diff(angle)
 
     # ---------- 即时通道 ----------
@@ -1227,7 +1334,7 @@ class BagelInputWorker:
         会以为已经按着，再也不补这一下。
         """
         with self._forward_lock:
-            if not self._forward_want or self._forward_down or self._step_resting():
+            if self._cancel_event.is_set() or not self._forward_want or self._forward_down or self._step_resting():
                 return
             try:
                 self.ctx.controller.move_w(press=True)
@@ -1239,41 +1346,49 @@ class BagelInputWorker:
                 log.error('贝果冲刺前补按前进键失败', exc_info=True)
 
     def _run_instant(self, command: _Command) -> None:
-        """执行一条即时动作。
+        """在即时动作执行锁内校验版本并完成一条动作。
+
+        持锁期间取消流程会等待在途动作退出后才松键；可中断的按住动作通过
+        取消事件立刻唤醒并在 finally 里松开按键，保证松键后不再补发输入。
 
         Args:
             command: 要执行的指令。
         """
-        if command.kind != RELEASE_INTERACT and not self._action_valid(command.epoch):
-            # 入队早于暂停或停止：按键已在 release_all / shutdown 里松开，不再补按。
-            # 松开 F 不拦：多松一次无害。
-            return
-        controller = self.ctx.controller
-        if command.kind == TAP_INTERACT:
-            controller.interact(press=True)
-            time.sleep(command.duration or 0.0)
-            controller.interact(release=True)
-            return
-        if command.kind == TAP_CENTER:
-            # 电梯、门的选项靠点击对话推进才弹出，按 F 没用。
-            controller.click(SCREEN_CENTER, press_time=command.duration or 0.08)
-            return
-        if command.kind == HOLD_INTERACT:
-            controller.interact(press=True)
-            return
-        if command.kind == RELEASE_INTERACT:
-            controller.interact(release=True)
-            return
-        if command.kind == DODGE:
-            # 冲刺是「按住前进再连点闪避」，顺序反了会变成静止闪避。
-            self._ensure_forward_down()
-            controller.dodge()
-            return
-        if command.kind == SIDE_STEP:
-            # 侧移方向由 angle 给出：-1 向左（A），1 向右（D）。
-            # 前进键保持按住，侧移变成斜向，能顺着墙滑出卡位。
-            key = controller.move_a if command.angle < 0 else controller.move_d
-            key(press=True)
-            time.sleep(command.duration or 0.0)
-            key(release=True)
-            return
+        with self._instant_lock:
+            if not self._action_valid(command.epoch):
+                # 入队早于暂停、失焦或停止：按键已在 release_all / shutdown 里松开，不再补按。
+                return
+            controller = self.ctx.controller
+            if command.kind == TAP_INTERACT:
+                controller.interact(press=True)
+                try:
+                    self._cancel_event.wait(command.duration or 0.0)
+                finally:
+                    controller.interact(release=True)
+                return
+            if command.kind == TAP_CENTER:
+                # 电梯、门的选项靠点击对话推进才弹出，按 F 没用。
+                controller.click(SCREEN_CENTER, press_time=command.duration or 0.08)
+                return
+            if command.kind == HOLD_INTERACT:
+                controller.interact(press=True)
+                return
+            if command.kind == RELEASE_INTERACT:
+                controller.interact(release=True)
+                return
+            if command.kind == DODGE:
+                # 冲刺是「按住前进再连点闪避」，顺序反了会变成静止闪避。
+                self._ensure_forward_down()
+                if self._action_valid(command.epoch):
+                    controller.dodge()
+                return
+            if command.kind == SIDE_STEP:
+                # 侧移方向由 angle 给出：-1 向左（A），1 向右（D）。
+                # 前进键保持按住，侧移变成斜向，能顺着墙滑出卡位。
+                key = controller.move_a if command.angle < 0 else controller.move_d
+                key(press=True)
+                try:
+                    self._cancel_event.wait(command.duration or 0.0)
+                finally:
+                    key(release=True)
+                return

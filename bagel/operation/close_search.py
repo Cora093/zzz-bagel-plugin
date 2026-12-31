@@ -27,6 +27,8 @@ CLOSE_POLL_SECONDS: float = 0.1
 class BagelCloseSearch(BagelOperation):
     """按调用方要求关闭面板，并确认回到局内；不判断物品是否已收集完整。"""
 
+    STATUS_DONE: str = '已关闭搜查面板'
+
     def __init__(self, ctx: ZContext) -> None:
         """只处理已打开的搜查面板。"""
         super().__init__(ctx, op_name='贝果-关闭搜查面板', timeout_seconds=30)
@@ -42,13 +44,13 @@ class BagelCloseSearch(BagelOperation):
     def close_panel(self) -> OperationRoundResult:
         """确认面板后点击返回，必须看到局内画面才完成关闭。"""
         if self.is_bagel_result():
-            return self.round_fail(self.STATUS_DEFEATED)
+            return self.round_success(self.STATUS_DEFEATED)
         has_title = self._has('搜查容器标题') or self._has('电子保险箱标题')
         if not has_title:
             if self.round_by_find_area(
                 self.last_screenshot, '战斗画面', '按键-普通攻击'
             ).is_success:
-                return self.round_success('已关闭搜查面板')
+                return self.round_success(self.STATUS_DONE)
             return self.round_wait('等待回到局内', wait=CLOSE_POLL_SECONDS)
         now = time.monotonic()
         if self._clicked_at is not None and now - self._clicked_at < CLOSE_WAIT_SECONDS:

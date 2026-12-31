@@ -46,6 +46,7 @@ from .operation import (
     execute_foreign_operation,
     is_context_stopped,
     is_non_retryable_status,
+    is_stop,
 )
 from .settle import BagelSettleWarehouse
 from .store_carried import read_carried_backpack
@@ -230,7 +231,7 @@ class BagelEnter(BagelOperation):
             return None
         if node == '核对零携带':
             if (not self.zero_checked and not self.node_clicked
-                    and (self._loadout_read_timed_out
+                    and ((self._loadout_read_timed_out and status.startswith('无法完整识别携带，'))
                          or status in (self.STATUS_TIMEOUT, '未识别备战页', '未找到 前往空洞'))):
                 return BagelOutOfRaidRetryableFailure('备战核对携带', status, allow_normal_world=False)
             return None
@@ -318,6 +319,10 @@ class BagelEnter(BagelOperation):
         """复用正常退出，子操作结束后的新截图交给下一节点处理仓库。"""
         log.info('贝果启动恢复：正常退出遗留局，仅保留安全箱，不续原路线')
         result = BagelExit(self.ctx).execute()
+        if is_stop(self.ctx, result.status):
+            return self.round_fail('人工结束')
+        if result.success and (result.status != '已到结算仓库' or result.data is not None):
+            return self.round_fail(f'启动退出后未确认仓库：{result.status}')
         self.screenshot()
         if not result.success:
             return self.round_by_op_result(result)
@@ -351,12 +356,21 @@ class BagelEnter(BagelOperation):
             stored = BagelSettleWarehouse(
                 self.ctx, False, starting=True, starting_settlement=settlement,
             ).execute()
+        if is_stop(self.ctx, stored.status):
+            return self.round_fail('人工结束')
+        if stored.success and (stored.status not in ('已入仓并清空安全箱', '安全箱已空')
+                               or not isinstance(stored.data, dict)):
+            return self.round_fail(f'启动仓库结算返回未知结果：{stored.status}')
         self.screenshot()
         if not stored.success:
             return self.round_by_op_result(stored)
         if not settlement:
             return self.round_success('启动仓库返回')
         result = BagelReturn(self.ctx).execute()
+        if is_stop(self.ctx, result.status):
+            return self.round_fail('人工结束')
+        if result.success and (result.status not in ('已返回贝果入口', '已返回大世界') or result.data is not None):
+            return self.round_fail(f'启动仓库返回未知落点：{result.status}')
         self.screenshot()
         return self.round_by_op_result(result)
 
@@ -446,10 +460,20 @@ class BagelEnter(BagelOperation):
     def enter_by_compendium(self) -> OperationRoundResult:
         """传送成功后才打开快捷手册，完整识别主页面后继续。"""
         operation = BagelOpenCompendium(self.ctx)
+        operation.reset_stage = '快捷手册入口'
         operation.timeout_seconds = min(90, max(0, self.timeout_seconds - self.operation_usage_time))
-        return self.round_by_op_result(operation.execute())
+        result = operation.execute()
+        if is_stop(self.ctx, result.status):
+            return self.round_fail('人工结束')
+        if not result.success:
+            return self.round_by_op_result(result)
+        if result.status == self.STATUS_RESET_REQUIRED and isinstance(result.data, BagelOutOfRaidRetryableFailure):
+            return self.round_ui_failure(result.data.reason)
+        if result.status != '已到贝果入口' or result.data is not None:
+            return self.round_fail(f'快捷手册返回未知结果：{result.status}')
+        return self.round_success(result.status)
 
-    @node_from(from_name='从快捷手册进入贝果')
+    @node_from(from_name='从快捷手册进入贝果', status='已到贝果入口')
     @node_from(from_name='打开贝果主页面')
     @operation_node(name='领取每日竞拍硬币', screenshot_before_round=False)
     def claim_daily_auction_coin_step(self) -> OperationRoundResult:
@@ -460,12 +484,22 @@ class BagelEnter(BagelOperation):
         if not self._at_main_page():
             return self.round_success()
         result = BagelClaimAuctionCoin(self.ctx).execute()
+        if is_stop(self.ctx, result.status):
+            return self.round_fail('人工结束')
         if result.success:
+            if result.status not in (
+                BagelClaimAuctionCoin.STATUS_CLAIMED, BagelClaimAuctionCoin.STATUS_ALREADY_CLAIMED,
+                BagelClaimAuctionCoin.STATUS_SKIPPED,
+            ) or result.data is not None:
+                return self.round_fail(f'领币返回未知结果：{result.status}')
             self.auction_coin_claimed = result.status in (
                 BagelClaimAuctionCoin.STATUS_CLAIMED, BagelClaimAuctionCoin.STATUS_ALREADY_CLAIMED,
             )
             return self.round_success(result.status)
-        if result.status in ('人工结束', '异常', '初始化失败') or self.ctx.run_context.is_context_stop:
+        if result.status not in (
+            self.STATUS_TIMEOUT, '未识别贝果计划-主页面', '当前在贝果选图页，不在贝果计划-主页面',
+            '多次点击竞拍硬币确认按钮后弹窗仍未关闭',
+        ):
             return self.round_by_op_result(result)
         return self.round_fail(self.STATUS_RECOVER_AUCTION, data=result.status)
 
@@ -635,7 +669,7 @@ class BagelEnter(BagelOperation):
             if self.loadout_misses < 5:
                 return self.round_wait(f'携带识别不完整，重新核对 {values}，槽位 {states}', wait=0.5)
             self._loadout_read_timed_out = True
-            return self.round_fail(f'无法完整识别携带，停止并保留现场 {values}，槽位 {states}')
+            return self.round_ui_failure(f'无法完整识别携带，停止并保留现场 {values}，槽位 {states}')
         self.loadout_misses = 0
         self._loadout_read_timed_out = False
         carrying = not zero_containers(values) or any(states)
@@ -669,26 +703,6 @@ class BagelEnter(BagelOperation):
         # 有状态的成功结果结束本操作，默认无状态的成功结果继续核对零携带。
         status = '已核对房卡库存' if self.stop_after_stock else None
         groups = self.card_rooms_by_map or ((self.map_name, self.card_rooms),)
-        if len(groups) == 1:
-            stock_map, stock_rooms = groups[0]
-            check_op = BagelCheckKeycard(
-                self.ctx, stock_map, stock_rooms, from_prepare=True,
-                reserve=self.card_reserve, unavailable=self.card_unavailable, need_groups=self.card_need_groups,
-                buy_pending=self.card_buy_pending,
-            )
-            result = check_op.execute()
-            self.screenshot()
-            if isinstance(result.data, KeycardStock):
-                self.card_stock = result.data
-            if not result.success:
-                if not self.card_buy_pending and result.status not in BagelCheckKeycard.STOP_STATUSES:
-                    checker = getattr(check_op, 'out_of_raid_retry_failure', None)
-                    retry_failure = checker(result) if callable(checker) else None
-                    if isinstance(retry_failure, BagelOutOfRaidRetryableFailure):
-                        self._stock_retry_failure = retry_failure
-                return self.round_fail(result.status, data=result.data)
-            return self.round_success(status, wait=0.5)
-
         merged_counts: dict[str, int | None] = {}
         capacity: tuple[int, int] | None = None
         for stock_map, stock_rooms in groups:
@@ -696,24 +710,35 @@ class BagelEnter(BagelOperation):
             pending = {room_id: expected for room_id, expected in self.card_buy_pending.items() if room_id in room_ids}
             check_op = BagelCheckKeycard(
                 self.ctx, stock_map, stock_rooms, from_prepare=True,
-                reserve=self.card_reserve, unavailable=self.card_unavailable, need_groups=(),
-                buy_pending=pending,
+                reserve=self.card_reserve, unavailable=self.card_unavailable, need_groups=self.card_need_groups if len(groups) == 1 else (),
+                buy_pending=pending, allow_reset=not self.card_buy_pending,
             )
             result = check_op.execute()
-            self.screenshot()
+            if is_stop(self.ctx, result.status):
+                return self.round_fail('人工结束')
+            if getattr(check_op, 'last_screenshot', None) is not None:
+                self.last_screenshot = check_op.last_screenshot
+                self.last_screenshot_time = check_op.last_screenshot_time
+            if result.success and result.status != self.STATUS_RESET_REQUIRED and not BagelCheckKeycard.is_stock_result(result):
+                return self.round_fail(f'房卡库存返回未知结果：{result.status}')
             if isinstance(result.data, KeycardStock):
                 merged_counts.update(result.data.counts)
                 if result.data.capacity is not None:
                     capacity = result.data.capacity
-            if not result.success and result.status not in BagelCheckKeycard.STOP_STATUSES:
+            if not result.success or result.status == self.STATUS_RESET_REQUIRED:
                 self.card_stock = KeycardStock(merged_counts, capacity) if merged_counts else None
                 if not self.card_buy_pending:
-                    checker = getattr(check_op, 'out_of_raid_retry_failure', None)
-                    retry_failure = checker(result) if callable(checker) else None
-                    if isinstance(retry_failure, BagelOutOfRaidRetryableFailure):
-                        self._stock_retry_failure = retry_failure
-                return self.round_fail(result.status, data=self.card_stock)
+                    self._stock_retry_failure = check_op.retry_plan(result)
+                    if isinstance(self._stock_retry_failure, BagelOutOfRaidRetryableFailure):
+                        return self.round_success(self.STATUS_RESET_REQUIRED, data=self._stock_retry_failure)
+                if result.success:
+                    reason = (result.data.reason if isinstance(result.data, BagelOutOfRaidRetryableFailure)
+                              else '查卡复位条件不符，停止任务')
+                    return self.round_fail(reason, data=self.card_stock)
+                return self.round_fail(result.status, data=self.card_stock or result.data)
         self.card_stock = KeycardStock(merged_counts, capacity)
+        if len(groups) == 1 and result.status in BagelCheckKeycard.STOP_STATUSES:
+            return self.round_success(result.status, data=self.card_stock)
 
         def _usable(room_id: str) -> bool:
             if room_id in self.card_unavailable:
@@ -722,10 +747,10 @@ class BagelEnter(BagelOperation):
             return count is None or count > self.card_reserve
 
         if not any(_usable(room_id) for room_id in merged_counts):
-            return self.round_fail(BagelCheckKeycard.STATUS_NONE_AVAILABLE, data=self.card_stock)
+            return self.round_success(BagelCheckKeycard.STATUS_NONE_AVAILABLE, data=self.card_stock)
         if any(not any(_usable(room_id) for room_id in group) for group in self.card_need_groups):
-            return self.round_fail(BagelCheckKeycard.STATUS_NEED_BUY, data=self.card_stock)
-        return self.round_success(status, wait=0.5)
+            return self.round_success(BagelCheckKeycard.STATUS_NEED_BUY, data=self.card_stock)
+        return self.round_success(status, data=self.card_stock if self.stop_after_stock else None, wait=0.5)
 
     @node_from(from_name='核对零携带', status='需要清空启动战备')
     @operation_node(name='清空启动战备', screenshot_before_round=False)
@@ -735,6 +760,13 @@ class BagelEnter(BagelOperation):
             return self.round_fail('本次入场不允许再次清空战备')
         self.clear_attempted = True
         result = BagelClearLoadout(self.ctx).execute()
+        if is_stop(self.ctx, result.status):
+            return self.round_fail('人工结束')
+        if result.success and not (
+            (result.status == '已是零携带' and result.data is None)
+            or (result.status == '战备已全部清空' and isinstance(result.data, dict))
+        ):
+            return self.round_fail(f'未确认启动战备已清空：{result.status}')
         self.screenshot()
         return self.round_by_op_result(result)
 

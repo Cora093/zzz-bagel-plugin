@@ -196,7 +196,7 @@ HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         '停止与反馈',
         (
-            ('看原因', '日志里有停止原因、处理建议和现场截图路径。'),
+            ('看原因', '日志里有停止原因和处理建议。保存了现场截图时，日志会列出路径。'),
             ('反馈与建议', f'反馈问题或提功能建议，都到 GitHub 提 issue：{ISSUES_URL}。{FEEDBACK_ATTACH_HINT}'),
         ),
     ),
@@ -429,7 +429,7 @@ def stop_guidance(status: str | None) -> str:
     if '仅部分入仓' in reason:
         return '只存进了部分物品，携带物还有剩余。请核对安全箱、背包和仓库，腾出空位后再重新启动。'
     if '已完成仓库结算，停止自动重开' in reason:
-        return '连续失败达到上限，已结算并停在仓库。请根据日志和现场截图检查失败原因。'
+        return '连续失败达到上限，任务已停止。请根据日志和现场截图检查失败原因。'
     if '自定义出售每一步都要同时选择类型和品质' in reason:
         return INCOMPLETE_SALE_HINT
     if reason == '人工结束':
