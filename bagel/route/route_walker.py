@@ -45,7 +45,12 @@ from ..defs import (
 )
 from ..diag import diag
 from ..operation.close_search import BagelCloseSearch
-from ..operation.operation import BagelOperation
+from ..operation.operation import (
+    BagelOperation,
+    is_context_paused,
+    is_context_stopped,
+    release_flow_inputs,
+)
 from ..operation.organize_backpack import BagelOrganizeBackpack
 from ..operation.store import BagelStoreSafe
 from ..operation.unlock_safe import BagelUnlockSafe
@@ -107,6 +112,17 @@ from .spawn import (
     SPAWN_MISS,
     BagelSpawnMatch,
     match_spawn,
+)
+from .window_focus import (
+    current_process_id,
+    force_foreground_window,
+    get_foreground_hwnd,
+    get_window_pid,
+    get_window_process_name,
+    get_window_title,
+    is_window_iconic,
+    restore_window,
+    safe_window_title,
 )
 
 if TYPE_CHECKING:
@@ -556,6 +572,35 @@ SELECT_TIMEOUT: float = 8.0
 STRAY_UNLOCK_ESC_LIMIT: int = 2
 """移动中误开了非目标电子保险箱的解锁界面时，同一个点最多按几次 esc 退出。"""
 
+FOREGROUND_LOST_WAIT_SECONDS: float = 2.0
+"""游戏失焦后先松开全部输入并静等自行回到前台的时长（秒）。"""
+
+FOREGROUND_POLL_SECONDS: float = 0.1
+"""失焦静等与拉回确认的轮询间隔（秒），每次轮询都响应停止与暂停。"""
+
+FOREGROUND_REFOCUS_CONFIRM_SECONDS: float = 0.5
+"""自动拉回后二次确认前台的最长等待（秒）。"""
+
+FOREGROUND_MAX_REFOCUS_PER_RAID: int = 3
+"""单局最多自动拉回游戏窗口的次数；新开一局重新从 0 计。"""
+
+FOREGROUND_STOP_SELF_WINDOW: str = 'self_window'
+FOREGROUND_STOP_REFOCUS_FAILED: str = 'refocus_failed'
+FOREGROUND_STOP_LIMIT_REACHED: str = 'refocus_limit_reached'
+
+_FOREGROUND_OK: str = 'ok'
+_FOREGROUND_RECOVERED: str = 'recovered'
+_FOREGROUND_CANCELLED: str = 'cancelled'
+_FOREGROUND_FAILED: str = 'failed'
+
+
+def _format_hwnd(hwnd: object) -> str:
+    """日志里的窗口句柄统一写成十六进制；非法值降级为 unknown。"""
+    try:
+        return f'0x{int(hwnd):X}'
+    except (TypeError, ValueError):
+        return 'unknown'
+
 
 def _closest_on_segment(
     start: BagelRoutePoint, end: BagelRoutePoint, position: tuple[float, float],
@@ -879,6 +924,18 @@ class BagelRouteWalker(BagelOperation):
             ctx, initial_turn_ratio=initial_ratio, trust_initial_ratio=trust_initial, stats=self.capture_stats,
         )
         """按键单独线程：主线投递即返回；同种操作不打断自己，不同操作打断旧的。"""
+        self.refocus_count: int = 0
+        """本局尝试自动拉回游戏窗口的次数；新开一局重新从 0 计。"""
+        self.foreground_stop_reason: str | None = None
+        """最近一次因失焦停机的分类；正常前台时为 None。"""
+        self.foreground_stop_window: dict[str, object] = {}
+        """最近一次失焦停机时记录的抢焦窗口信息，只用于运行日志。"""
+        self._foreground_interrupt: OperationRoundResult | None = None
+        """当前节点内检测到失焦后，待向上返回的轮次结果。"""
+        self.foreground_recovery_serial: int = 0
+        """前台恢复后现场重置的序号，供子操作判断是否需要清掉自己的画面缓存。"""
+        self._lost_focus_since: float | None = None
+        """未完成现场重置的失焦起点，使用已扣除暂停时长的路线时钟。"""
         self.ledger: BagelSafeLedger = BagelSafeLedger()
         """本局安全箱物品，只用于统计日志。"""
         self.survey_value: int = 0
@@ -928,16 +985,19 @@ class BagelRouteWalker(BagelOperation):
     def _execute_one_round(self) -> OperationRoundResult:
         """每轮前先确认游戏在前台，结束后更新决策文字。
 
-        用户切出游戏时，按键会打进别的窗口，必须先松键并停下，
-        否则会在后台一直空转。
+        失焦后先松开全部输入并短等，必要时限次自动拉回；拉回成功或自行
+        回到前台后本轮直接等待，下一轮用新截图重新观察画面。
         """
         self.capture_stats.start()
         self.perf.start()
-        if not self._game_in_foreground():
-            self._release_forward()
-            self.decision = '游戏不在前台 · 已停止'
-            return self.round_fail(self.STATUS_NOT_FOREGROUND)
+        blocked = self._foreground_gate()
+        if blocked is not None:
+            self.capture_stats.finish_round('其他', close=True)
+            return blocked
         result = super()._execute_one_round()
+        interrupted = self._take_foreground_interrupt()
+        if interrupted is not None:
+            return interrupted
         node_name = '未知' if self._current_node is None else self._current_node.cn
         status = result.status or result.status_display or ''
         self.decision = f'{node_name} · {status}' if status else node_name
@@ -1015,6 +1075,246 @@ class BagelRouteWalker(BagelOperation):
         if hwnd is None:
             return True
         return is_foreground(hwnd)
+
+    # ---------- 前台检查与失焦恢复 ----------
+
+    def _foreground_gate(self) -> OperationRoundResult | None:
+        """统一前台检查：前台返回 None，失焦恢复/停机时返回要交回的轮次结果。"""
+        outcome = self._ensure_game_foreground()
+        if outcome == _FOREGROUND_OK:
+            return None
+        if outcome == _FOREGROUND_RECOVERED:
+            self.decision = '游戏曾失焦 · 已回到前台，重新观察'
+            return self.round_wait('游戏回到前台，按新画面重新观察', wait=0.05)
+        if outcome == _FOREGROUND_CANCELLED:
+            return self.round_wait('游戏失焦恢复已中止，等待任务状态', wait=0.1)
+        self.decision = '游戏不在前台 · 已停止'
+        return self.round_fail(self.STATUS_NOT_FOREGROUND)
+
+    def _take_foreground_interrupt(self) -> OperationRoundResult | None:
+        """取出节点内失焦检查留下的轮次结果，避免重复执行节点或继续发输入。"""
+        result = self._foreground_interrupt
+        self._foreground_interrupt = None
+        return result
+
+    def _ensure_game_foreground(self) -> str:
+        """确认前台；失焦时按「全停输入 → 静等 → 护栏 → 分层拉回 → 重置现场」处理。
+
+        Returns:
+            ``_FOREGROUND_OK`` / ``_FOREGROUND_RECOVERED`` /
+            ``_FOREGROUND_CANCELLED``（停止或暂停）/ ``_FOREGROUND_FAILED``。
+        """
+        if self._context_waiting():
+            return _FOREGROUND_CANCELLED
+        hwnd = self.ctx.controller.game_win.get_hwnd()
+        if hwnd is None or is_foreground(hwnd):
+            if self._lost_focus_since is None:
+                return _FOREGROUND_OK
+            self._reset_after_foreground_recovery()
+            return _FOREGROUND_RECOVERED
+
+        if self._lost_focus_since is None:
+            self._lost_focus_since = self._route_time()
+        self._release_all_inputs_for_lost_focus()
+        log.info(
+            '贝果失焦：游戏窗口不在前台，已松开全部输入，先静等 %.1fs 自行切回',
+            FOREGROUND_LOST_WAIT_SECONDS,
+        )
+        outcome = self._wait_for_foreground(hwnd, FOREGROUND_LOST_WAIT_SECONDS)
+        if outcome == _FOREGROUND_RECOVERED:
+            log.info('贝果失焦：游戏窗口在静等期间自行回到前台，不消耗自动拉回次数')
+            self._reset_after_foreground_recovery()
+            return _FOREGROUND_RECOVERED
+        if outcome == _FOREGROUND_CANCELLED:
+            log.info('贝果失焦：静等期间任务已停止或暂停，暂不处理')
+            return _FOREGROUND_CANCELLED
+        if self._context_waiting():
+            return _FOREGROUND_CANCELLED
+
+        window_info = self._foreground_window_info()
+        blocked = self._activation_guard(hwnd)
+        if blocked is not None:
+            if blocked == _FOREGROUND_RECOVERED:
+                self._reset_after_foreground_recovery()
+            return blocked
+        if self.refocus_count >= FOREGROUND_MAX_REFOCUS_PER_RAID:
+            self._log_foreground_stop(FOREGROUND_STOP_LIMIT_REACHED, hwnd, window_info)
+            return _FOREGROUND_FAILED
+
+        self.refocus_count += 1
+        log.info(
+            '贝果失焦：开始第 %s/%s 次自动拉回游戏窗口（当前前台 %s，标题「%s」，进程 %s）',
+            self.refocus_count, FOREGROUND_MAX_REFOCUS_PER_RAID,
+            _format_hwnd(window_info.get('hwnd')),
+            window_info.get('title') or 'unknown',
+            window_info.get('process') or 'unknown',
+        )
+        outcome = self._refocus_game_window(hwnd)
+        if outcome is None:
+            outcome = self._wait_for_foreground(hwnd, FOREGROUND_REFOCUS_CONFIRM_SECONDS, confirming=True)
+        if outcome == _FOREGROUND_FAILED:
+            return outcome
+        if outcome == _FOREGROUND_RECOVERED:
+            log.info(
+                '贝果失焦：已自动切回游戏（本局第 %s/%s 次尝试）',
+                self.refocus_count, FOREGROUND_MAX_REFOCUS_PER_RAID,
+            )
+            self._reset_after_foreground_recovery()
+            return _FOREGROUND_RECOVERED
+        if outcome == _FOREGROUND_CANCELLED:
+            log.info('贝果失焦：拉回确认期间任务已停止或暂停，暂不处理')
+            return _FOREGROUND_CANCELLED
+        if self._context_waiting():
+            return _FOREGROUND_CANCELLED
+        self._log_foreground_stop(
+            FOREGROUND_STOP_REFOCUS_FAILED, hwnd, self._foreground_window_info(),
+        )
+        return _FOREGROUND_FAILED
+
+    def _context_waiting(self) -> bool:
+        """任务已停止或暂停时，等待循环应立刻让出控制权。"""
+        return is_context_stopped(self.ctx) or is_context_paused(self.ctx)
+
+    def _wait_for_foreground(self, hwnd: int, seconds: float, *, confirming: bool = False) -> str | None:
+        """静等期允许自行切回，拉回确认期遇自身窗口立即停机。超时返回 None。"""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            if confirming:
+                if (blocked := self._activation_guard(hwnd)) is not None:
+                    return blocked
+            elif self._context_waiting():
+                return _FOREGROUND_CANCELLED
+            elif is_foreground(hwnd):
+                return _FOREGROUND_RECOVERED
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(FOREGROUND_POLL_SECONDS, remaining))
+
+    def _release_all_inputs_for_lost_focus(self) -> None:
+        """失焦瞬间释放前进/后退、转向、排队即时动作与流程输入。"""
+        try:
+            self.input_worker.cancel_pending_inputs()
+        except Exception:
+            log.error('贝果失焦：停止输入线程失败', exc_info=True)
+        self._release_forward()
+        try:
+            release_flow_inputs(self.ctx)
+        except Exception:
+            log.error('贝果失焦：释放流程输入失败', exc_info=True)
+
+    def _activation_guard(self, hwnd: int) -> str | None:
+        """激活前重读前台；等待时的窗口信息可能已经过期。"""
+        if self._context_waiting():
+            return _FOREGROUND_CANCELLED
+        foreground = get_foreground_hwnd()
+        if foreground == hwnd:
+            return _FOREGROUND_RECOVERED
+        pid = get_window_pid(foreground)
+        if pid and pid == current_process_id():
+            self._log_foreground_stop(FOREGROUND_STOP_SELF_WINDOW, hwnd, self._foreground_window_info(foreground))
+            return _FOREGROUND_FAILED
+        return _FOREGROUND_CANCELLED if self._context_waiting() else None
+
+    def _refocus_game_window(self, hwnd: int) -> str | None:
+        """分层拉回：还原最小化 → ``game_win.active()`` → Win32 线程输入挂接。"""
+        if is_window_iconic(hwnd):
+            if (blocked := self._activation_guard(hwnd)) is not None:
+                return blocked
+            restore_window(hwnd)
+        game_win = self.ctx.controller.game_win
+        active = getattr(game_win, 'active', None)
+        if callable(active):
+            if (blocked := self._activation_guard(hwnd)) is not None:
+                return blocked
+            try:
+                active()
+            except Exception:
+                log.debug('贝果失焦：调用游戏窗口激活失败', exc_info=True)
+        if (blocked := self._activation_guard(hwnd)) is not None:
+            return blocked
+        return force_foreground_window(hwnd, guard=lambda: self._activation_guard(hwnd))
+
+    def _reset_after_foreground_recovery(self) -> None:
+        """回前台后作废旧选行、缓存的画面结论与待发动作，下一轮必须重拍新帧。"""
+        if self._lost_focus_since is not None:
+            elapsed = self._route_time() - self._lost_focus_since
+            self._lost_focus_since = None
+            # 保留失焦前已用的确认时间和重试进度。
+            if self.card_verify_since is not None:
+                self.card_verify_since += elapsed
+            if self.card_released_at is not None:
+                self.card_released_at += elapsed
+            if self.card_spent_since is not None:
+                self.card_spent_since += elapsed
+            if self.elevator_near_since is not None:
+                self.elevator_near_since += elapsed
+            if self.elevator_minimap_since is not None:
+                self.elevator_minimap_since += elapsed
+        self.prompt_frame = None
+        self._captured_frame = None
+        self._text_regions.clear()
+        self.scanned_rows.clear()
+        self.turning_in_place = False
+        self.select_since = None
+        self.target_wait_since = None
+        self.door_missing_at = None
+        self.card_stable_since = None
+        self.card_count_wait_since = None
+        self.card_hold_lost_since = None
+        if self.card_hold_started is not None:
+            self.card_hold_started = None
+            self.card_hold_title = ''
+            self.card_held = False
+        self.mechanical_hold_until = None
+        self.mechanical_lost_since = None
+        self.prompt_lost_since = None
+        self.pickup_fast_since = None
+        # 失焦等待不算业务耗时：重置短超时计时器，回前台后重新累计。
+        self.small_step_since = None
+        self.card_lost_since = None
+        self.cleanup_since = None
+        self.slow_stuck_since = None
+        self.locate_miss_since = None
+        self.angle_miss_since = None
+        self._target_row = None
+        self.last_input_frame = max(time.time(), self.last_screenshot_time)
+        self.selection.reset(self.last_input_frame)
+        self.foreground_recovery_serial += 1
+        if not self._context_waiting():
+            self.input_worker.set_turn_paused(False)
+
+    def _foreground_window_info(self, fg_hwnd: int | None = None) -> dict[str, object]:
+        """读取当前抢占前台窗口的句柄、PID、标题与进程名，失败降级为 unknown。"""
+        try:
+            if fg_hwnd is None:
+                fg_hwnd = get_foreground_hwnd()
+            pid = get_window_pid(fg_hwnd)
+            title = safe_window_title(get_window_title(fg_hwnd)) or 'unknown'
+            process = get_window_process_name(pid) if pid else 'unknown'
+            return {
+                'hwnd': fg_hwnd,
+                'pid': pid,
+                'title': title or 'unknown',
+                'process': process or 'unknown',
+            }
+        except Exception:
+            log.debug('读取抢焦窗口信息失败，降级为 unknown', exc_info=True)
+            return {'hwnd': 0, 'pid': 0, 'title': 'unknown', 'process': 'unknown'}
+
+    def _log_foreground_stop(
+        self, reason: str, game_hwnd: int, window_info: dict[str, object],
+    ) -> None:
+        """停机日志记录失焦原因、本局拉回次数与抢占前台窗口信息。"""
+        self.foreground_stop_reason = reason
+        self.foreground_stop_window = dict(window_info)
+        log.warning(
+            '贝果失焦停机：原因=%s，本局已尝试 %s/%s 次，游戏窗口=%s，抢焦窗口=%s，窗口标题=%s，进程=%s',
+            reason, self.refocus_count, FOREGROUND_MAX_REFOCUS_PER_RAID,
+            _format_hwnd(game_hwnd), _format_hwnd(window_info.get('hwnd')),
+            window_info.get('title') or 'unknown',
+            window_info.get('process') or 'unknown',
+        )
 
     # ---------- 定位 ----------
 
@@ -1616,21 +1916,49 @@ class BagelRouteWalker(BagelOperation):
     def _run_unlock_safe(self) -> OperationRoundResult:
         """电子保险箱：光圈解锁子操作。"""
         self._release_forward()
-        op = BagelUnlockSafe(self.ctx, prepare_open=self._prepare_safe_open)
+        op = BagelUnlockSafe(
+            self.ctx, prepare_open=self._prepare_safe_open, check_foreground=self._check_safe_foreground,
+        )
         result = op.execute()
         self._adopt_screenshot(op)
         if result.success:
             return self.round_success('电子保险箱已解锁')
-        if result.status == self.STATUS_DEFEATED:
-            return self.round_fail(self.STATUS_DEFEATED)
+        if result.status in (self.STATUS_DEFEATED, self.STATUS_NOT_FOREGROUND):
+            return self.round_fail(result.status)
         return self.round_recoverable_fail(f'电子保险箱解锁失败：{result.status}')
+
+    def _sync_op_recovery_frame(self, op: BagelOperation) -> None:
+        """失焦恢复后同步子操作的旧帧门槛，避免恢复前旧帧被当作新帧。"""
+        recovery = getattr(op, 'recovery', None)
+        if recovery is not None and self.last_input_frame is not None and (
+            recovery.last_input_frame is None or recovery.last_input_frame < self.last_input_frame
+        ):
+            recovery.last_input_frame = self.last_input_frame
+
+    def _check_safe_foreground(self, op: BagelOperation) -> OperationRoundResult | None:
+        """开箱与光圈点按共用前台检查，同步恢复后的截图门槛。"""
+        self._adopt_screenshot(op)
+        blocked = self._foreground_gate()
+        if self.foreground_recovery_serial:
+            self._sync_op_recovery_frame(op)
+        if blocked is not None:
+            regions = getattr(op, '_text_regions', None)
+            if isinstance(regions, dict):
+                regions.clear()
+        return blocked
 
     def _prepare_safe_open(self, op: BagelOperation) -> OperationRoundResult | None:
         """首次开箱与每次补按都用子操作本轮的新截图选行。"""
-        self._adopt_screenshot(op)
-        if not self._game_in_foreground():
-            return self.round_fail(self.STATUS_NOT_FOREGROUND)
+        blocked = self._check_safe_foreground(op)
+        if blocked is not None:
+            return blocked
+        serial = self.foreground_recovery_serial
         waiting = self._prepare_interaction('electronic_safe')
+        if self.foreground_recovery_serial != serial:
+            regions = getattr(op, '_text_regions', None)
+            if isinstance(regions, dict):
+                regions.clear()
+            self._sync_op_recovery_frame(op)
         if waiting is None:
             self.selection.reset(self.last_screenshot_time)
         return waiting
@@ -2141,6 +2469,9 @@ class BagelRouteWalker(BagelOperation):
         if lost is not None:
             return lost
         if not self._ready(frame):
+            blocked = self._take_foreground_interrupt()
+            if blocked is not None:
+                return blocked
             return self.round_wait('等待选中行稳定', wait=0.1)
         step = frame.step_toward(kind)
         if step == 0:
@@ -2153,9 +2484,12 @@ class BagelRouteWalker(BagelOperation):
         return self._scroll(step > 0)
 
     def _ready(self, frame: PromptFrame) -> bool:
-        """在真实的新截图上确认选中行，输入通道空闲才接受本帧。"""
-        return (self.selection.observe(frame) and self.input_worker.instant_idle
-                and self._game_in_foreground())
+        """在真实的新截图上确认选中行，输入通道空闲且游戏在前台才接受本帧。"""
+        blocked = self._foreground_gate()
+        if blocked is not None:
+            self._foreground_interrupt = blocked
+            return False
+        return self.selection.observe(frame) and self.input_worker.instant_idle
 
     def _scan_more(self) -> OperationRoundResult | None:
         """三行视窗可能还有隐藏项。向下遍历，回到已见条目即结束。"""
@@ -2164,6 +2498,9 @@ class BagelRouteWalker(BagelOperation):
         if len(frame.rows) < 3 or row is None:
             return None
         if not self._ready(frame):
+            blocked = self._take_foreground_interrupt()
+            if blocked is not None:
+                return blocked
             return self.round_wait('等待滚动后的列表稳定', wait=0.1)
         key = (row.kind, row.text, row.y // 10)
         if key in self.scanned_rows or len(self.scanned_rows) >= 16:
@@ -2251,6 +2588,9 @@ class BagelRouteWalker(BagelOperation):
         """
         frame = self._prompts()
         stable = self._ready(frame)
+        blocked = self._take_foreground_interrupt()
+        if blocked is not None:
+            return blocked
         row = frame.selected
         if self.pickup_text and stable and row is not None and (row.kind != 'pickup' or row.text != self.pickup_text):
             self.pickups += 1
@@ -2672,7 +3012,9 @@ class BagelRouteWalker(BagelOperation):
             door = self._open_blocking_door()
             if door is not None:
                 return door
-        self._try_pickup(moving=True)
+        pickup = self._try_pickup(moving=True)
+        if pickup is not None:
+            return pickup
         if self.retreat_point is not None:
             return self._retreat(position)
         if distance <= SPRINT_DISTANCE and self.sprinting:
@@ -2814,7 +3156,9 @@ class BagelRouteWalker(BagelOperation):
             self._end_pickup_fast('条件不满足')
             return None
         presses = self.pickup_presses
-        self._try_pickup(moving=True)
+        pickup = self._try_pickup(moving=True)
+        if pickup is not None:
+            return pickup
         row = self._prompts().selected
         if row is not None:
             in_play = row.kind == 'pickup' and row.text not in self.pickup_ignored
@@ -3739,12 +4083,12 @@ class BagelRouteWalker(BagelOperation):
 
         暂停期间主线不再提交，靠提交新鲜度线程 1 秒后也会自己停；
         这里主动清一次，不等那 1 秒，避免暂停瞬间按旧目标转镜头。
-        排队中的侧移、长按 F 等即时动作随 ``release_all`` 作废，暂停期间不会再按下。
+        排队中的侧移、长按 F 等即时动作同时作废，暂停期间拒绝新请求。
         """
         with self._clock_lock:
             if self._pause_since is None:
                 self._pause_since = time.monotonic()
-        self.input_worker.set_turn_paused(True)
+        self.input_worker.cancel_pending_inputs()
         self._release_forward()
         self.turning_in_place = False
         self.selection.reset(self.last_screenshot_time)
@@ -3763,8 +4107,6 @@ class BagelRouteWalker(BagelOperation):
         self.pickup_fast_since = None
         self._flush_decision_log()
         self.capture_stats.finish_round('其他', close=True)
-        self.input_worker.release_all()
-        self.input_worker.submit_turn(None)
         super().handle_pause()
 
     def handle_resume(self) -> None:
@@ -3774,7 +4116,8 @@ class BagelRouteWalker(BagelOperation):
                 self._paused_seconds += time.monotonic() - self._pause_since
                 self._pause_since = None
         self._turn_resume_at = time.perf_counter()
-        self.input_worker.set_turn_paused(False)
+        if self._lost_focus_since is None:
+            self.input_worker.set_turn_paused(False)
         super().handle_resume()
 
     def is_failure_scene(self, result: OperationResult) -> bool:
@@ -3786,12 +4129,17 @@ class BagelRouteWalker(BagelOperation):
         try:
             return super().execute()
         finally:
-            self.input_worker.shutdown()
+            self._shutdown_inputs()
             self.capture_stats.finish_route()
+
+    def _shutdown_inputs(self) -> None:
+        """控制器仍在执行旧动作时，等最终松键再交给父类或下个任务。"""
+        if self.input_worker.shutdown() is False:
+            self.input_worker.shutdown(timeout=None)
+        self.sprinting = False
 
     def after_operation_done(self, result: OperationResult) -> None:
         """退出路径统一松键，含冲刺键，并停掉输入线程。"""
         self._flush_decision_log()
-        self._stop_sprint()
-        self.input_worker.shutdown()
+        self._shutdown_inputs()
         super().after_operation_done(result)
