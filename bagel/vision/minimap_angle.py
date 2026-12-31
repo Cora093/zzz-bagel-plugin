@@ -11,7 +11,7 @@
 2. 背景污染时换严门重读：已取各圈楔外得分占全圈的平均比例超过
    0.2，说明黄门放进了大片背景（例如仓储二层的黄色海报），
    改用 H 21~26 的严门重算一遍。严门的楔外比例更低、且与黄门读数相差
-   超过 15 度时才采用；差得少说明黄门本来就没被拉偏，保留黄门读数。
+   超过 15 度时才考虑采用。拉闸图标的光环叠到采样圈时，保留离图标方向较远的读数。
 
 角度约定：正右为 0，逆时针增加，取值 0~360。
 
@@ -26,6 +26,8 @@ from functools import lru_cache
 import cv2
 import numpy as np
 from cv2.typing import MatLike
+
+from .template import load_template
 
 SECTOR_CENTER_OFFSET: tuple[float, float] = (0.0, 0.0)
 """镜头圆心相对几何中心的偏移。201 图几何中心 (100, 100)，直接使用。"""
@@ -78,6 +80,12 @@ SECTOR_TWO_DIFF: float = 3.0
 
 SECTOR_GROUP_DEGREE: float = 4.0
 """稳定组半径：3 圈互差它以内即收敛取平均。"""
+
+SWITCH_HALO_RADIUS = 29
+"""黑水基地拉闸图标光环半径，超出采样圈的不参与方向选择。"""
+
+SWITCH_MIN_SCORE = 0.8
+"""只认带双闪电的电池图标。图标被光效遮住、无法确认时沿用原判断。"""
 
 
 def _angle_delta(first: float, second: float) -> float:
@@ -194,6 +202,37 @@ def _field_estimate(
     return angle, clutter
 
 
+def _switch_direction(rgb: MatLike, center_x: float, center_y: float) -> float | None:
+    """只在两种读数有分歧时定位拉闸图标，不用光环颜色代替图标。"""
+    try:
+        template = load_template('minimap_switch')
+    except (OSError, cv2.error):
+        return None
+    if template is None:
+        return None
+    raw, _ = template
+    if raw.ndim != 3 or raw.shape[2] != 3 or raw.dtype != rgb.dtype:
+        return None
+    height, width = raw.shape[:2]
+    reach = max(SECTOR_RING_ORDER) + SWITCH_HALO_RADIUS
+    left = max(0, int(center_x) - reach - width // 2)
+    top = max(0, int(center_y) - reach - height // 2)
+    area = rgb[top:int(center_y) + reach + height // 2 + 1, left:int(center_x) + reach + width // 2 + 1]
+    if area.shape[0] < height or area.shape[1] < width:
+        return None
+    scores = cv2.matchTemplate(
+        cv2.cvtColor(area, cv2.COLOR_RGB2GRAY), cv2.cvtColor(raw, cv2.COLOR_RGB2GRAY), cv2.TM_CCOEFF_NORMED,
+    )
+    _, score, _, (x, y) = cv2.minMaxLoc(scores)
+    if score < SWITCH_MIN_SCORE:
+        return None
+    dx = left + x + width // 2 - center_x
+    dy = center_y - (top + y + height // 2)
+    if not 0 < math.hypot(dx, dy) <= reach:
+        return None
+    return math.degrees(math.atan2(dy, dx)) % 360.0
+
+
 def _sector_angle(
     rgb: MatLike, center_x: float, center_y: float,
 ) -> float | None:
@@ -207,8 +246,8 @@ def _sector_angle(
 
     仓储二层的黄色海报色相 16~19，整片落在黄门内，楔子会去罩海报，
     读数在几十到上百度之间跳。这时楔外得分占比高，换 H 21~26 严门
-    把海报拦掉。严门的楔外占比更低、且读数与黄门相差超过 15 度才采用严门；
-    否则仍用黄门的读数。
+    把海报拦掉。严门的楔外占比更低、且读数与黄门相差超过 15 度才考虑换门。
+    拉闸图标也能让严门的得分集中，但会偏向图标，此时保留离图标更远的读数。
 
     Args:
         rgb: 小地图 RGB 图，正方形。
@@ -249,6 +288,10 @@ def _sector_angle(
             return angle
         strict_angle, strict_clutter = _field_estimate(strict, center_x, center_y)
         if strict_clutter < clutter and abs(_angle_delta(strict_angle, angle)) > SECTOR_STRICT_MIN_GAP:
+            direction = _switch_direction(rgb, center_x, center_y)
+            if (direction is not None
+                    and abs(_angle_delta(angle, direction)) > abs(_angle_delta(strict_angle, direction))):
+                return angle
             return strict_angle
         return angle
     except Exception:

@@ -5,9 +5,13 @@ from functools import cache
 from pathlib import Path
 
 import numpy as np
+import pytest
 from PIL import Image
 
+from bagel.vision import minimap_angle
 from bagel.vision.minimap_angle import analyze
+
+from .tools import dataset
 
 DIRECTORY = Path(__file__).resolve().parents[1] / 'docs/materials/minimap_heading'
 FRAMES: list[dict] = json.loads((DIRECTORY / 'frames.json').read_text(encoding='utf-8'))
@@ -117,3 +121,46 @@ def test_halo_icon_beside_sector_does_not_pull_heading() -> None:
             angle = analyze(_with_halo_icon(_load_rgb(record['file']), record['reference'] + offset, icon))[2]
             errors.append(180.0 if angle is None else _error(angle, record['reference']))
         assert float(np.percentile(errors, 90)) <= 12.0, offset
+
+
+@pytest.mark.parametrize(('file', 'offset'), [
+    ('pink_282.webp', 180),  # 严门几乎指向背后的拉闸图标
+    ('misc_324.webp', 210),  # 严门比宽门更杂，不能仅按与图标的夹角换门
+])
+def test_switch_icon_must_not_steal_heading(file: str, offset: int) -> None:
+    reference = next(row['reference'] for row in FRAMES if row['file'] == file)
+    mixed = _with_halo_icon(_load_rgb(file), reference + offset, _halo_icon_pixels())
+    angle = analyze(mixed)[2]
+    assert angle is not None and _error(angle, reference) < 12, angle
+
+
+def test_missing_switch_template_keeps_strict_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    """资源缺失时仍能按原规则排除黄海报。"""
+    poster = _load_rgb('poster_085.webp')
+    baseline = analyze(poster)
+    assert baseline[2] is not None and _error(baseline[2], 85) <= 10
+    monkeypatch.setattr(minimap_angle, 'load_template', lambda _: None)
+    assert analyze(poster) == baseline
+
+
+def test_far_icon_and_clean_sector_do_not_change_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    poster = _load_rgb('poster_085.webp')
+    distant = poster.copy()
+    distant[89:112, 153:178] = _load_rgb(HALO_ICON_FILE)[105:128, 106:131]
+    assert minimap_angle._switch_direction(distant, 100, 100) is None
+    assert analyze(distant) == analyze(poster)
+    calls = []
+    monkeypatch.setattr(minimap_angle, 'load_template', calls.append)
+    assert _read('open_270.webp') is not None
+    assert calls == []
+
+
+@pytest.mark.parametrize(('sample', 'reference'), [(75, 42), (80, 46), (85, 43), (86, 42)])
+def test_heading_leaving_blackwater_safe(sample: int, reference: int) -> None:
+    """黑水基地定位难例，按可见的扇区两边目估中线，给出 15 度余量。"""
+    folder = dataset.dataset_dir('minimap')
+    if folder is None:
+        pytest.skip('未下载 minimap 评测集：运行 python tests/tools/dataset.py download minimap')
+    with Image.open(folder / 'frames' / f'locate-{sample:05d}.webp') as image:
+        angle = analyze(np.asarray(image.convert('RGB')))[2]
+    assert angle is not None and _error(angle, reference) < 15, angle
