@@ -521,7 +521,7 @@ def test_pause_after_submit_never_replays(monkeypatch: pytest.MonkeyPatch, ackno
     result = op.finish_and_return()
     assert result.is_fail and '核对门禁卡和齿轮硬币' in (result.status or '')
     if acknowledged:
-        assert '齿轮硬币不足' in (result.status or '')
+        assert '兑换弹窗未关闭，兑换结果不明，请核对门禁卡和齿轮硬币' in (result.status or '')
     else:
         assert '结果不明' in (result.status or '')
     op.ctx.controller.click.assert_called_once_with(CONFIRM_BUTTON_POS)

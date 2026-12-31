@@ -45,7 +45,7 @@ from ..vision.slots import (
     swap_visually_ok,
     transfer_visually_ok,
 )
-from .operation import BagelOperation
+from .operation import BagelOperation, is_stop
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
@@ -65,12 +65,23 @@ _STATUS_SKIP_SLOT: str = '跳过不入箱的格子'
 _STATUS_RESELECT: str = '重新挑选'
 
 
+def store_completed(result: OperationResult) -> bool:
+    if not result.success or result.status not in (
+        BagelStoreSafe.STATUS_DONE, BagelStoreSafe.STATUS_EMPTY, BagelStoreSafe.STATUS_LOW_YIELD,
+    ):
+        return False
+    if result.status == BagelStoreSafe.STATUS_LOW_YIELD and result.data is None:
+        return True
+    return isinstance(result.data, dict) and type(result.data.get('moved')) is int
+
+
 class BagelStoreSafe(BagelOperation):
     """将金币以外的结果装入安全箱，完成后保留面板供独立关闭步骤处理。"""
 
     STATUS_EMPTY: str = '无可入箱物品'
     STATUS_DONE: str = '已装入安全箱'
     STATUS_LOW_YIELD: str = '低出货跳过'
+
     # 保留物品搬运的前后台时序，不依赖公共拖拽默认值。
     FOREGROUND_DRAG_TIMING: DragTiming = DragTiming(
         press_wait=0.3, move_duration=0.3, release_wait=0.2,
@@ -171,6 +182,7 @@ class BagelStoreSafe(BagelOperation):
         """连续等不到稳定画面的起点（operation_usage_time）；None 表示没有在等。"""
         self._interrupt_rounds: int = 0
         self._safe_unknown_rounds: int = 0
+        self._unverified_transfer = False
         self._paused_usage_time: float | None = None
         self._first_pause_start_time: float | None = None
 
@@ -228,6 +240,7 @@ class BagelStoreSafe(BagelOperation):
         self._panel_wait_since = None
         self._interrupt_rounds = 0
         self._safe_unknown_rounds = 0
+        self._unverified_transfer = False
 
     def _check_search_panel(self) -> OperationRoundResult | None:
         """搜查和拖后回读共用门槛；面板就绪跳过失败检查，面板消失时先查失败再判中断。
@@ -241,7 +254,7 @@ class BagelStoreSafe(BagelOperation):
         if rows is None:
             if self._has('失败', '贝果-结算'):
                 self._clear_pending()
-                return self.round_fail(self.STATUS_DEFEATED)
+                return self.round_success(self.STATUS_DEFEATED)
             deadline = self._check_collection_deadline()
             if deadline is not None:
                 return deadline
@@ -255,7 +268,7 @@ class BagelStoreSafe(BagelOperation):
                 self._interrupt_rounds += 1
                 if self._interrupt_rounds >= self.INTERRUPT_ROUNDS_LIMIT:
                     self._clear_pending()
-                    return self.round_fail(self.STATUS_INTERRUPTED)
+                    return self.round_failed_run(self.STATUS_INTERRUPTED, interrupted=True)
             else:
                 self._interrupt_rounds = 0
         else:
@@ -273,14 +286,14 @@ class BagelStoreSafe(BagelOperation):
                 return None
         if self._result_layout_changed:
             self._clear_pending()
-            return self.round_recoverable_fail('结果格位置变化，无法沿用本次搜查登记')
+            return self.round_failed_run('结果格位置变化，无法沿用本次搜查登记')
         now = self.operation_usage_time
         if self._panel_wait_since is None:
             self._panel_wait_since = now
         if now - self._panel_wait_since < self.PANEL_WAIT_SECONDS:
             return self.round_wait('等待搜查面板到位并稳定', wait=self.PANEL_POLL_SECONDS)
         self._clear_pending()
-        return self._give_up('搜查面板状态持续不明')
+        return self.round_failed_run('搜查面板状态持续不明')
 
     def _observe_panel(self, rows: int) -> bool:
         """按已判定的「全部拾取」排数，核对格心与画面稳定。
@@ -342,7 +355,7 @@ class BagelStoreSafe(BagelOperation):
                 self.NO_PROGRESS_SECONDS, self._search_progress.summary(),
             )
             self._clear_pending()
-            return self.round_recoverable_fail(f'搜查连续{self.NO_PROGRESS_SECONDS:.0f}秒无确认进展')
+            return self.round_failed_run(f'搜查连续{self.NO_PROGRESS_SECONDS:.0f}秒无确认进展')
         return None
 
     def _finish_collection(self, status: str) -> OperationRoundResult:
@@ -374,8 +387,7 @@ class BagelStoreSafe(BagelOperation):
         self._safe_unknown_rounds += 1
         if self._safe_unknown_rounds <= self.SAFE_UNKNOWN_ROUNDS_LIMIT:
             return self.round_wait('安全箱格子暂不明确，等待下一帧', wait=self.PANEL_POLL_SECONDS)
-        self._clear_pending()
-        return self.round_fail('安全箱格子状态不明，停止并保留现场')
+        return self._give_up('安全箱格子状态不明')
 
     def _log_recognized_items(self, area: str, marks: list[BagelSlotMark]) -> None:
         """首次识别或格号、种类、品质变化时记录，避免等待期间重复打印。"""
@@ -484,7 +496,7 @@ class BagelStoreSafe(BagelOperation):
             return self._wait_for_safe_slots()
         self._safe_unknown_rounds = 0
         if current_safe.locked != safe.locked:
-            return self.round_fail('拖拽前安全箱开放格变化，停止并保留现场')
+            return self._give_up('拖拽前安全箱开放格变化')
         eligible = current_safe.empty if choice.kind == ACTION_FILL else current_safe.occupied
         if choice.dest_index not in eligible:
             return self.round_wait('目标格状态变化，重新挑选', wait=0.2)
@@ -647,7 +659,7 @@ class BagelStoreSafe(BagelOperation):
             return None
         self._consecutive_failures += 1
         if self._consecutive_failures >= self.CONSECUTIVE_FAILURE_LIMIT:
-            return self._give_up(
+            return self.round_failed_run(
                 f'连续 {self._consecutive_failures} 件物品搬不动（{reason}），退出本局重开',
             )
         return None
@@ -664,13 +676,10 @@ class BagelStoreSafe(BagelOperation):
         return self.round_success(_STATUS_SKIP_SLOT, wait=0.2)
 
     def _give_up(self, reason: str) -> OperationRoundResult:
-        """本步无法安全继续：报局内流程失败，由正式应用退出本局、结算后重开。
-
-        返回的状态必须是 `贝果局内流程失败`：正式应用只对它有「退出本局再重开」的
-        分支，其它自造状态会一路走到任务结束。原因放进 data，日志和现场截图都带上。
-        退出时游戏只保留安全箱物资，比把整个任务停在这里更划算；这一局照常计入连续失败。
-        """
-        return self.round_fail(self.STATUS_ROUND_FAILED, data=reason)
+        """停止本次拖拽，保留核验现场，按失败局退出。"""
+        self._clear_pending()
+        self._unverified_transfer = True
+        return self.round_failed_run(reason)
 
     def _clear_pending(self) -> None:
         """丢掉这一次拖拽的前后对照；未确认入箱的账本登记一并撤销。"""
@@ -710,12 +719,12 @@ class BagelStoreSafe(BagelOperation):
         )
         if (safe_before is None or destination_index is None
                 or safe.locked != safe_before.locked or destination_index in safe.locked):
-            return self.round_fail('无法核对拖拽目标的开放状态，停止并保留现场')
+            return self._give_up('无法核对拖拽目标的开放状态')
         eligible_before = safe_before.empty if kind == ACTION_FILL else safe_before.occupied
         if destination_index not in eligible_before:
-            return self.round_fail('拖拽前目标格状态不符，停止并保留现场')
+            return self._give_up('拖拽前目标格状态不符')
         if kind == ACTION_SWAP and destination_index not in safe.occupied:
-            return self.round_fail('对换后安全箱目标格不再占用，停止并保留现场')
+            return self._give_up('对换后安全箱目标格不再占用')
         if kind == ACTION_STACK:
             return self._confirm_stack(before, source, source_index, destination, destination_index)
         if destination_index in safe.occupied and self._drag_visually_ok(kind, before, source, destination):
@@ -785,7 +794,7 @@ class BagelStoreSafe(BagelOperation):
             # 对换也确认不了：这一格换不进安全箱。跳过它去看别的候选，不停机。
             return self._skip_and_reselect(source_index, '对换重拖后两格外观仍未变化')
         self._clear_pending()
-        return self._give_up('入箱画面无变化，源格和目标格都没动')
+        return self.round_failed_run('入箱画面无变化，源格和目标格都没动')
 
     def _confirm_stack(
         self,
@@ -860,11 +869,15 @@ class BagelStoreSafe(BagelOperation):
         if self.ledger is not None:
             self.ledger.confirm_transfer()
 
+    def is_failure_scene(self, result: OperationResult) -> bool:
+        return super().is_failure_scene(result) or (self._unverified_transfer and not is_stop(self.ctx, result.status))
+
     def after_operation_done(self, result: OperationResult) -> None:
         """超时和人工结束也撤销未确认的账本登记，已入箱记录保持不变。"""
         self._clear_pending()
-        if not result.success:
-            log.warning('贝果搜查未完成：%s；%s', result.status, self._search_progress.summary())
+        if self.is_failure_scene(result):
+            reason = result.data.reason if self._unverified_transfer and result.success else result.status
+            log.warning('贝果搜查未完成：%s；%s', reason, self._search_progress.summary())
         super().after_operation_done(result)
 
     def _drag_item(self, source: Point, destination: Point) -> None:

@@ -8,7 +8,7 @@ from one_dragon.utils.i18_utils import gt
 from zzz_od.operation.back_to_normal_world import BackToNormalWorld
 
 from ..vision.screen import read_area, warehouse_sale_state
-from .operation import BagelOperation, execute_foreign_operation
+from .operation import BagelOperation, execute_foreign_operation, is_stop
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -70,6 +70,8 @@ class BagelReturn(BagelOperation):
         operation = BackToNormalWorld(self.ctx, ensure_normal_world=True)
         operation.timeout_seconds = min(20, max(0, self.timeout_seconds - self.operation_usage_time))
         result = execute_foreign_operation(operation)
+        if is_stop(self.ctx, result.status):
+            return self.round_fail('人工结束')
         if not result.success:
             return self.round_fail(f'{self.recovery_reason}通用返回失败：{result.status}', data=result.data)
         return self.round_success('已返回大世界')

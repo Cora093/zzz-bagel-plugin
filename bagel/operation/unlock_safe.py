@@ -30,10 +30,12 @@ class BagelUnlockSafe(BagelContainerOperation):
     def __init__(
         self, ctx: ZContext, recovery: ContainerRecovery | None = None,
         prepare_open: Callable[[BagelContainerOperation], OperationRoundResult | None] | None = None,
+        check_foreground: Callable[[BagelContainerOperation], OperationRoundResult | None] | None = None,
     ) -> None:
         """一次完成开箱、光圈解锁和等待搜查面板。"""
         super().__init__(ctx, target='safe', op_name='贝果-解锁电子保险箱', recovery=recovery, prepare_open=prepare_open)
         self.timeout_seconds = 45
+        self.check_foreground = check_foreground
         self.hits_done: int = 0
         self.ring_armed: bool = True
         """当前光圈尚未点按；首圈与界面同时出现，开始即为真。"""
@@ -47,9 +49,23 @@ class BagelUnlockSafe(BagelContainerOperation):
         self.ring_armed = True
         self.search_hud_since = None
 
+    def _guard_frame(self) -> OperationRoundResult | None:
+        """局内由路线执行器处理失焦，独立执行也要等到交互后的新帧。"""
+        if self.check_foreground is not None:
+            blocked = self.check_foreground(self)
+            if blocked is not None:
+                self.search_hud_since = None
+                return blocked
+        stamp = self.recovery.last_input_frame
+        if stamp is not None and self.last_screenshot_time <= stamp:
+            return self.round_wait('等待交互后的新截图', wait=0.02)
+        return None
+
     def _unlock_ready(self) -> OperationRoundResult:
         """确认解锁界面的截图立即参与光圈判断，不丢掉首圈。"""
-        self._observe_ring()
+        result = self._observe_ring()
+        if not isinstance(result, str):
+            return result
         return self.round_success('已在解锁界面')
 
     def _open_container(self) -> OperationRoundResult:
@@ -68,12 +84,14 @@ class BagelUnlockSafe(BagelContainerOperation):
     @operation_node(name='进入大保险解锁', is_start_node=True)
     def enter_unlock(self) -> OperationRoundResult:
         """已有搜查或解锁面板则跳过，否则按共用预算打开保险箱。"""
+        if (blocked := self._guard_frame()) is not None:
+            return blocked
         if self._has('大保险解锁提示'):
             return self._unlock_ready()
         if self._search_ready():
             return self.round_success(self.STATUS_UNLOCKED)
         if self.is_bagel_result():
-            return self.round_fail(self.STATUS_DEFEATED)
+            return self.round_success(self.STATUS_DEFEATED)
         result = self._open_container()
         if result.is_success and result.status == '容器已打开':
             return self._unlock_ready()
@@ -83,17 +101,20 @@ class BagelUnlockSafe(BagelContainerOperation):
     @operation_node(name='等待解锁界面')
     def wait_unlock_ui(self) -> OperationRoundResult:
         """确认解锁界面；进入前允许限次补按或申请重新靠近。"""
+        if (blocked := self._guard_frame()) is not None:
+            return blocked
         if self._has('大保险解锁提示'):
             return self._unlock_ready()
         if self._search_ready():
             return self.round_success(self.STATUS_UNLOCKED)
         if self.is_bagel_result():
-            return self.round_fail(self.STATUS_DEFEATED)
+            return self.round_success(self.STATUS_DEFEATED)
         result = self._open_container()
         if result.is_success:
             if result.status == '容器已打开':
                 return self._unlock_ready()
-            return self.round_wait('电子保险箱未打开，补按一次交互')
+            if result.status == '已按F进入解锁':
+                return self.round_wait('电子保险箱未打开，补按一次交互')
         return result
 
     @node_from(from_name='进入大保险解锁', status='已在解锁界面')
@@ -106,13 +127,18 @@ class BagelUnlockSafe(BagelContainerOperation):
         解锁完成取决于进度条满，点按数只是参考，所以提示还在就继续点按。
         提示消失后进度条可能已满、面板正在切入，一律交给等待搜查面板的节点复核。
         """
+        if (blocked := self._guard_frame()) is not None:
+            return blocked
         if not self._has('大保险解锁提示'):
             if self.is_bagel_result():
-                return self.round_fail(self.STATUS_DEFEATED)
+                return self.round_success(self.STATUS_DEFEATED)
             return self.round_success(self.STATUS_UNLOCKED)
-        return self.round_wait(self._observe_ring(), wait=0.02)
+        result = self._observe_ring()
+        if not isinstance(result, str):
+            return result
+        return self.round_wait(result, wait=0.02)
 
-    def _observe_ring(self) -> str:
+    def _observe_ring(self) -> str | OperationRoundResult:
         """处理当前截图中的光圈，入口确认和持续点按共用同一判断。
 
         红黄圈判定边界一致（约 170 以下是 MISS），命中下限统一取 185；
@@ -126,6 +152,8 @@ class BagelUnlockSafe(BagelContainerOperation):
         if radius < 120:
             self.ring_armed = True
         if self.ring_armed and 185 <= radius <= 220:
+            if (blocked := self._guard_frame()) is not None:
+                return blocked
             self._press_timing()
             self.ring_armed = False
             return f'{color}圈已发送点按 {self.hits_done}（参考 {SAFE_UNLOCK_HITS}）'
@@ -137,10 +165,12 @@ class BagelUnlockSafe(BagelContainerOperation):
     @operation_node(name='等待电子保险箱搜查面板', timeout_seconds=20)
     def wait_search(self) -> OperationRoundResult:
         """等待搜查面板。解锁提示再现时恢复光圈点按，进入搜查后避免触发全部拾取。"""
+        if (blocked := self._guard_frame()) is not None:
+            return blocked
         if self._search_ready():
             return self.round_success(self.STATUS_UNLOCKED)
         if self.is_bagel_result():
-            return self.round_fail(self.STATUS_DEFEATED)
+            return self.round_success(self.STATUS_DEFEATED)
         if self._has('大保险解锁提示'):
             self.search_hud_since = None
             return self._unlock_ready()
@@ -151,7 +181,7 @@ class BagelUnlockSafe(BagelContainerOperation):
             if self.search_hud_since is None:
                 self.search_hud_since = self.last_screenshot_time
             elif self.last_screenshot_time - self.search_hud_since >= self.INTERRUPT_CONFIRM_SECONDS:
-                return self.round_recoverable_fail('解锁被打断，已返回局内')
+                return self.round_failed_run('解锁被打断，已返回局内', interrupted=True)
             return self.round_wait('疑似解锁中断，复核局内画面', wait=0.5)
         self.search_hud_since = None
         return self.round_wait('等待电子保险箱面板', wait=0.5)

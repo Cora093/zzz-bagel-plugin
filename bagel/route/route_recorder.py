@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import time
 from pathlib import Path
 from threading import Event, Lock
@@ -42,6 +41,7 @@ from .route_store import (
     BagelRouteConfigError,
     BagelRouteStore,
 )
+from .window_focus import get_foreground_hwnd
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -81,7 +81,7 @@ def is_foreground(hwnd: int) -> bool:
     Returns:
         前台时为 True。
     """
-    return int(ctypes.windll.user32.GetForegroundWindow()) == int(hwnd)
+    return get_foreground_hwnd() == int(hwnd)
 
 
 def wait_foreground(hwnd: int, timeout: float, stop: Event | None = None) -> bool:

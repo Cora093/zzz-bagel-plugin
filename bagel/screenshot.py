@@ -62,6 +62,7 @@ def save_screenshot(ctx: ZContext, image: MatLike | None, prefix: str) -> Path |
     if not written:
         log.warning('保存贝果现场截图失败：%s', path)
         return None
+    log.info('现场截图：%s', path)
     return path
 
 

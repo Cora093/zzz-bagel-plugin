@@ -231,7 +231,7 @@ def test_app_auction_settlement(monkeypatch, case):
     exit_op = BagelExit(ctx)
     exit_op.saw_auction_notice = case in ('退出提示', '退出失败有提示')
     exit_op.warehouse_confirmed = case != '未确认仓库'
-    exit_op.execute = Mock(return_value=OperationResult(not case.startswith('退出失败'), '退出'))
+    exit_op.execute = Mock(return_value=OperationResult(not case.startswith('退出失败'), '已到结算仓库'))
     monkeypatch.setattr(bagel_app, 'BagelExit', lambda _: exit_op)
     result = app._exit_to_warehouse()
     if case == '暂停':
@@ -243,7 +243,7 @@ def test_app_auction_settlement(monkeypatch, case):
     if result.success:
         op = BagelSettleWarehouse(ctx, False, starting=case == '启动转存')
         op.saw_auction_notice = case in ('结算提示', '结算失败有提示', '启动转存')
-        op.execute = Mock(return_value=OperationResult(not case.startswith('结算失败'), '结算'))
+        op.execute = Mock(return_value=OperationResult(not case.startswith('结算失败'), '已入仓并清空安全箱', {}))
         monkeypatch.setattr(bagel_app, 'BagelSettleWarehouse', lambda *args, **kwargs: op)
         app._settle_warehouse()
         app._record_auction_settlement(op, True)  # 同一次退出不能重复累计，失败也不能补计。
@@ -257,7 +257,7 @@ def test_app_refreshes_priority_on_entry_and_rechecks_on_exit(monkeypatch):
     app = bagel_app.BagelApp(Mock(), Mock(is_keycard=False, map_name='黑水基地'), record)
     monkeypatch.setattr(app, 'screenshot', Mock())
     enter = Mock(auction_coin_claimed=False)
-    enter.execute.return_value = OperationResult(True, '已入场')
+    enter.execute.return_value = OperationResult(True, f'已进入{app._entry_map_name()}{app.config.run_difficulty}')
     monkeypatch.setattr(bagel_app, 'BagelEnter', Mock(return_value=enter))
     assert app.enter().is_success
     app._map_layers = []
@@ -277,8 +277,9 @@ def test_app_refreshes_priority_on_entry_and_rechecks_on_exit(monkeypatch):
     monkeypatch.setattr(bagel_app, 'BagelOrganizeBackpack', organize)
     monkeypatch.setattr(bagel_app, 'release_flow_inputs', Mock())
     monkeypatch.setattr(app, '_record_round_income', Mock())
-    monkeypatch.setattr(app, '_exit_to_warehouse', lambda: OperationResult(True, '退出'))
+    monkeypatch.setattr(app, '_exit_to_warehouse', Mock(return_value=OperationResult(True, '退出')))
     assert app.exit_after_success().is_success
+    app._exit_to_warehouse.assert_called_once()
     assert organize.call_args.kwargs['auction_card_capped'] is True
     assert app._carried_auction_gold_card is None
     record.is_auction_card_capped.return_value = False

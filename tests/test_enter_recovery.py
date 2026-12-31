@@ -64,6 +64,24 @@ def test_recovery_failure_keeps_original_reason(entry, monkeypatch):
     assert entry._get_next_node(result) is None
 
 
+@pytest.mark.parametrize('scene', [Scene.KEEP, Scene.COIN])
+@pytest.mark.parametrize('outcome', ['人工结束', '未知结果', '额外数据'])
+def test_unexpected_child_result_stops_before_warehouse(entry, monkeypatch, scene, outcome):
+    monkeypatch.setattr(BagelWorldRecovery, 'identify', Mock(return_value=scene))
+    child = BagelWorldRecovery if scene == Scene.KEEP else BagelWaitWarehouse
+    expected = '已返回大世界' if scene == Scene.KEEP else '已到结算仓库'
+    child.execute.return_value = (OperationResult(True, expected, data={}) if outcome == '额外数据'
+                                  else OperationResult(True, outcome))
+    result = entry.recover_start()
+    assert result.is_fail and entry._get_next_node(result) is None
+    if outcome == '人工结束':
+        assert result.status == '人工结束'
+    else:
+        assert '未知' in result.status
+    BagelExit.execute.assert_not_called()
+    entry.ctx.controller.click.assert_not_called()
+
+
 @pytest.mark.parametrize(('area', 'scene'), [('提示', Scene.LOSS), ('按键-普通攻击', Scene.UNKNOWN)])
 def test_previous_loss_confirmation_path_is_never_used(entry, monkeypatch, area, scene):
     entry._has = Mock(side_effect=lambda label, *_: label == area)
@@ -170,7 +188,7 @@ def test_pause_before_map_allows_fresh_hub_but_requires_difficulty_recheck(map_e
     def pause_in_child(*_):
         op.handle_pause()
         op.handle_resume()
-        return OperationResult(True)
+        return OperationResult(True, BagelClaimAuctionCoin.STATUS_CLAIMED if step == '领币' else None)
 
     if step == '传送':
         monkeypatch.setattr(module, 'Transport', Mock())
@@ -260,7 +278,7 @@ def test_starting_reward_requires_uninterrupted_verified_return(map_entry, monke
     monkeypatch.setattr(go_back, 'warehouse_sale_state', lambda *_: None)
     monkeypatch.setattr(module, 'read_carried_backpack', lambda *_: 0)
     monkeypatch.setattr(module, 'read_area', lambda *_: '全部(270/280)')
-    stored = OperationResult(True, data={'reward_reserve': int(interrupt != '无奖励')})
+    stored = OperationResult(True, '安全箱已空', data={'reward_reserve': int(interrupt != '无奖励')})
     monkeypatch.setattr(module.BagelSettleWarehouse, 'execute', lambda _: stored)
 
     def run_return(child):
@@ -290,7 +308,13 @@ def test_starting_reward_requires_uninterrupted_verified_return(map_entry, monke
         assert result.is_fail == (interrupt != '正常')
         assert actions.count('撤离奖励确认') == int(interrupt == '正常')
         child.round_by_find_and_click_area.assert_not_called()
-        return OperationResult(not result.is_fail, result.status)
+        if result.is_fail:
+            return OperationResult(False, result.status)
+        assert result.status == '等待撤离奖励提示关闭'
+        child._at_reward = lambda: False
+        child._arrival_status = lambda: '已返回贝果入口'
+        arrived = child.wait_entry()
+        return OperationResult(arrived.is_success, arrived.status)
 
     monkeypatch.setattr(module.BagelReturn, 'execute', run_return)
     assert op.handle_starting_warehouse().is_success == (interrupt == '正常')

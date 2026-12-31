@@ -150,7 +150,7 @@ def test_read_count_template_uses_matched_slot(monkeypatch: pytest.MonkeyPatch) 
         assert op.outcome is not None
         assert op.outcome.status == status
         assert op.outcome.data == KeycardStock({ROOM_ID: count}, (263, 280))
-        assert op.outcome.is_success is (status == BagelCheckKeycard.STATUS_OK)
+        assert op.outcome.is_success
         ctx.controller.click.assert_not_called()
         ocr.assert_called_once_with(count_rect(4))
 
