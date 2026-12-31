@@ -41,6 +41,7 @@ from .route_model import (
 from .route_store import (
     BagelRouteConfigError,
     BagelRouteStore,
+    serialized,
 )
 
 if TYPE_CHECKING:
@@ -125,6 +126,9 @@ class BagelPointRecorder:
         on_angles: Callable[[float | None, float | None], None] | None = None,
         on_stats: Callable[[dict[str, Any]], None] | None = None,
         keycard: BagelKeycardTag | None = None,
+        *,
+        store: BagelRouteStore | None = None,
+        is_current: Callable[[], bool] | None = None,
     ) -> None:
         """
         Args:
@@ -141,11 +145,15 @@ class BagelPointRecorder:
             on_angles: 每帧回调（镜头朝向, 角色朝向），识别不出时为 None。
             on_stats: 每帧回调定位统计，字段见 ``_build_stats``。
             keycard: 开房卡段标记；None 表示录制跑刀路线。
+            store: 启动时绑定的路线存储。
+            is_current: 保存前和完成回调核对配置归属。
         """
         self.ctx: ZContext = ctx
         self.name: str = name
         self.spawn: BagelSpawnPoint = spawn
         self.activate: bool = activate
+        self.store = store
+        self.is_current = is_current or (lambda: True)
         self.keycard: BagelKeycardTag | None = keycard
         self.on_point: Callable[[BagelRoutePoint], None] = on_point or (lambda _p: None)
         self.on_undo: Callable[[], None] = on_undo or (lambda: None)
@@ -223,15 +231,22 @@ class BagelPointRecorder:
             self.failure = '没有打下任何点，未生成文件'
             return
         try:
-            self.saved_route = BagelRouteStore(self.ctx).create_custom_route(
-                self.name, self.spawn.spawn_id, points=list(self.route.points),
-                activate=self.activate, started_at=self.route.started_at, keycard=self.keycard,
-            )
+            self.saved_route = self._save()
         except (BagelRouteConfigError, ValueError) as error:
             log.error('贝果路线打点保存失败', exc_info=True)
             self.failure = f'保存失败：{error}'
             return
         self.on_status(self.stop_reason)
+
+    @serialized
+    def _save(self) -> BagelRoute:
+        if self.store is None:
+            raise BagelRouteConfigError('录制未绑定路线配置')
+        return self.store.create_custom_route(
+            self.name, self.spawn.spawn_id, points=list(self.route.points),
+            activate=self.activate and self.is_current(),
+            started_at=self.route.started_at, keycard=self.keycard,
+        )
 
     def _new_route(self) -> BagelRoute:
         """录制中的内存路线；标识在保存时由存储模块生成。"""

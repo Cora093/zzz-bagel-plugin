@@ -139,11 +139,7 @@ def affected_routes(store: BagelRouteStore, ref: BagelRouteRef) -> list[dict]:
         for r in catalog.routes
         if r.ref == ref or keys.intersection(r.anchors.values())
     }
-    result = [
-        {'name': r.name, 'ref': r.ref.to_dict()}
-        for r in catalog.routes
-        if r.ref in linked and r.ref != ref and r.role != 'segment'
-    ]
+    result = []
     for chain in catalog.chains:
         refs = {BagelRouteRef.from_dict(raw) for raw in chain['segments']}
         if linked & refs:
@@ -154,6 +150,11 @@ def affected_routes(store: BagelRouteStore, ref: BagelRouteRef) -> list[dict]:
                     'direct': ref in refs,
                 }
             )
+    result.extend(
+        {'name': r.name, 'ref': r.ref.to_dict()}
+        for r in catalog.routes
+        if r.ref in linked and r.ref != ref and r.source == 'custom'
+    )
     return result
 
 

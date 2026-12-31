@@ -159,7 +159,7 @@ def check(work: Path, theme: str) -> None:
         drain()
 
         # 覆盖已启用路线时服务端拒绝，Qt 预览不提供「覆盖自定义」选项。
-        impact_store = BagelRouteStore(None, work / 'pack-impact')
+        impact_store = BagelRouteStore(None, work / 'pack-impact').for_config(a)
         source = impact_store.load_route(BagelRouteRef('default', '录像店-默认'))
         custom = impact_store.copy_route(source.ref, '启用自定义路线')
         impact_store.set_active_route(custom.spawn_id, custom.ref)
@@ -179,7 +179,7 @@ def check(work: Path, theme: str) -> None:
             assert '启用' in str(error) and '另存副本' in str(error)
         else:
             raise AssertionError('覆盖已启用路线应被拒绝')
-        impact_dialog = PackDialog(impact_store, page)
+        impact_dialog = PackDialog(impact_store.for_config(b), page)
         seen = []
         details = []
 
@@ -201,6 +201,11 @@ def check(work: Path, theme: str) -> None:
             patch.object(MessageBoxBase, 'exec', fake_exec),
         ):
             impact_dialog._import()
+            saved_settings = impact_store.settings_path.read_bytes()
+            impact_store.settings_path.write_bytes(saved_settings + b'\nbad: [')
+            impact_dialog._import()
+            assert '损坏' in details[-1]
+            impact_store.settings_path.write_bytes(saved_settings)
             for kind, existing_kind, reason in (
                 ('route', 'chain', '路线名称「测试」与已有流程链重名，无法覆盖'),
                 ('chain', 'route', '流程链名称「测试」与已有路线重名，无法覆盖'),
@@ -214,7 +219,7 @@ def check(work: Path, theme: str) -> None:
                 with patch('bagel.gui.route_settings.preview_pack', return_value=preview):
                     impact_dialog._import()
                 assert reason in details[-1]
-        assert seen == [['另存副本', '跳过']] * 3
+        assert seen == [['另存副本', '跳过']] * 4
         impact_dialog.close()
         impact_dialog.deleteLater()
         drain()

@@ -305,7 +305,7 @@ class PackDialog(MessageBoxBase):
             active_affected = pack.get('affected_active') or []
             external_affected = pack.get('affected_external_routes') or []
             conflicts = pack['conflicts']
-            protected_overwrite = bool(active_affected or external_affected) or any(
+            protected_overwrite = bool(pack.get('active_error') or active_affected or external_affected) or any(
                 item.get('existing_kind', item['kind']) != item['kind'] for item in conflicts
             )
             lines = [
@@ -317,7 +317,7 @@ class PackDialog(MessageBoxBase):
                 lines.append(f'提示：{pack["active_error"]}')
             if active_affected:
                 lines.append(
-                    '覆盖会影响当前已启用的路线：'
+                    '覆盖会影响已启用的路线：'
                     + '、'.join(item['name'] for item in active_affected)
                 )
             if external_affected:

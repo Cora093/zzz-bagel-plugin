@@ -573,6 +573,73 @@ def test_pack_survives_corrupt_settings(store, empty_work_dir):
     assert store.settings_path.read_text(encoding='utf-8') == 'active_routes: ['
 
 
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('kind', ['route', 'chain', 'segment', 'room', 'entry'])
+def test_profile_overwrite(store, empty_work_dir, reverse, kind):
+    a = store.for_config(BagelConfig(0, 'alpha'))
+    b = store.for_config(BagelConfig(1, 'alpha'))
+    owner, other = (b, a) if reverse else (a, b)
+    if kind in ('room', 'entry'):
+        room = owner.load_rooms()[0]
+        selection = owner.load_catalog().keycard_selection(room.room_id)
+        spawn = next(iter(selection.entries)) if kind == 'entry' else None
+        source = selection.entries[spawn] if spawn else selection.room
+        active = target = owner.copy_route(source, '自定义房卡').ref
+    elif kind == 'route':
+        active = target = owner.copy_route(BagelRouteRef('default', '录像店-默认'), '启用').ref
+    else:
+        _, _, first, _ = make_chain(store)
+        active = BagelRouteRef('custom', 'chain', 'chain')
+        target = first.ref if kind == 'segment' else active
+    raw = export_pack(other, [target], pack_id='profile', name='共享')
+    assert not preview_pack(other, raw)['affected_active']
+    if kind in ('room', 'entry'):
+        owner.set_keycard_route(room.room_id, spawn, active)
+    else:
+        owner.set_active_route('janus_video_store', active)
+    preview = preview_pack(other, raw)
+    with pytest.raises(ValueError, match='启用'):
+        import_pack(other, raw, conflict='overwrite')
+    assert active.to_dict() in [item['ref'] for item in preview['affected_active']]
+
+
+@pytest.mark.parametrize('same', [True, False])
+def test_profile_damaged_settings(store, empty_work_dir, same):
+    a = store.for_config(BagelConfig(0, 'alpha'))
+    b = a if same else store.for_config(BagelConfig(0, 'beta'))
+    _, _, first, last = make_chain(a)
+    ref = BagelRouteRef('custom', 'chain', 'chain')
+    a.set_active_route('janus_video_store', ref)
+    raw = export_pack(b, [ref], pack_id='profile', name='共享')
+    a.settings_path.write_bytes(a.settings_path.read_bytes() + b'\nbad: [')
+    paths = [a.settings_path, a._route_path(first.ref), a._route_path(last.ref), a.chains_path]
+    before = [path.read_bytes() for path in paths]
+    preview = preview_pack(b, raw)
+    with pytest.raises(ValueError, match='启用'):
+        import_pack(b, raw, conflict='overwrite')
+    assert preview['active_error']
+    assert not import_pack(b, raw, conflict='skip')
+    assert [path.read_bytes() for path in paths] == before
+    assert import_pack(b, raw, conflict='rename')
+    assert a.settings_path.read_bytes() == before[0]
+
+
+@pytest.mark.parametrize('old,new', [('  带空格链  ', '带空格链'), ('带空格链', '  带空格链  ')])
+def test_profile_legacy_name(store, old, new):
+    anchors, chain, *_ = make_chain(store)
+    store.save_chains(anchors, [dict(chain, name=old)])
+    before = store.chains_path.read_bytes()
+    ref = BagelRouteRef('custom', 'chain', 'chain')
+    raw = export_pack(store, [ref], pack_id='legacy', name='重名')
+    raw = edit_pack(raw, lambda d: d['payload']['chains'][0].update(id='other', name=new))
+    conflicts = [c for c in preview_pack(store, raw)['conflicts'] if c['kind'] == 'chain']
+    assert [item['keys'] for item in conflicts] == [['name']]
+    assert not import_pack(store, raw, conflict='skip')
+    assert store.chains_path.read_bytes() == before
+    import_pack(store, raw, conflict='rename')
+    assert [c['name'] for c in store.load_assets().chains] == [old, '带空格链_1']
+
+
 def test_pack_guards(store):
     original = store.load_assets().routes[0]
     raw = export_pack(store, [original.ref], pack_id='test', name='测试')

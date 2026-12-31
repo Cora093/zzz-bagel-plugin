@@ -91,6 +91,8 @@ function guardUnsaved(next) {
   };
 }
 
+const editSession = crypto.randomUUID();
+
 async function saveDraft() {
   if (state.saving) return false;
   if (!hasUnsavedEdits()) return true;
@@ -110,7 +112,7 @@ async function saveDraft() {
       selectRoute(routeKey(result.data.ref),state.backKey);
       return true;
     }
-    const payload = {route_id:route.route_id,points:draft.points};
+    const payload = {route_id:route.route_id,points:draft.points,edit_session:editSession};
     let result = await call('save',payload);
     if (result.ok && result.data?.needs_confirmation) {
       const names = result.data.affected.map(item => item.name).join('\n');

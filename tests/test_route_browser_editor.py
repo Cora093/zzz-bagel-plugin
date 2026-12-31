@@ -82,6 +82,195 @@ def isolated_ctx(
         close_all_route_editors()
 
 
+@pytest.fixture
+def guard_editor(qt_app, isolated_ctx):
+    from bagel.gui.route_web_editor import BagelRouteEditor
+
+    editor = BagelRouteEditor(isolated_ctx)
+    try:
+        yield editor
+    finally:
+        editor.close()
+
+
+@pytest.mark.parametrize('switch_back', [True, False])
+def test_editor_guard_queue(guard_editor, switch_back, monkeypatch):
+    from bagel.config import BagelConfig
+
+    editor = guard_editor
+    a = editor.store.for_config(BagelConfig(0, 'alpha'))
+    b = editor.store.for_config(BagelConfig(1, 'alpha'))
+    editor.store = a
+    spawn = 'janus_video_store'
+    before = [store.load_catalog().active_ref(spawn) for store in (a, b)]
+    pending = queue.Queue()
+    monkeypatch.setattr(editor, '_dispatch_signal', Mock(emit=pending.put))
+    results = []
+    worker = threading.Thread(target=lambda: results.append(
+        editor.execute_command('activate', {'spawn_id': spawn, 'ref': None})
+    ))
+    worker.start()
+    call = pending.get(timeout=3)
+    editor.store = b
+    if switch_back:
+        editor.store = a
+    editor._run_dispatched(call)
+    worker.join(3)
+    assert not results[0]['ok'] and '配置' in results[0]['message']
+    assert before == [store.load_catalog().active_ref(spawn) for store in (a, b)]
+
+
+@pytest.mark.parametrize('switch', ['none', 'group', 'account', 'back', 'disabled'])
+def test_editor_guard_recording(guard_editor, switch, monkeypatch):
+    from bagel.config import BagelConfig
+    from bagel.gui import record_thread, route_web_editor
+    from bagel.route import route_recorder
+    from bagel.route.route_model import BagelRouteRef
+
+    editor = guard_editor
+    editor.ctx.controller = Mock()
+    a = editor.store.for_config(BagelConfig(0, 'alpha'))
+    b = editor.store.for_config(BagelConfig(1, 'alpha'))
+    group = editor.store.for_config(BagelConfig(1, 'beta'))
+    editor.store = b
+    default = BagelRouteRef('default', '录像店-默认')
+    route = b.load_route(default)
+    spawn = b.load_catalog().spawn(route.spawn_id)
+    monkeypatch.setattr(route_web_editor, 'BagelRecordOverlay', Mock())
+    monkeypatch.setattr(record_thread.BagelRecordThread, 'start', lambda self: None)
+    monkeypatch.setattr(route_recorder, 'load_map_locators', lambda: [])
+    monkeypatch.setattr(route_recorder, 'MultiMapLocator', Mock(return_value=Mock(locators=[])))
+    monkeypatch.setattr(route_recorder, 'wait_foreground', lambda *_: True)
+    editor._start_recording('账号录制', spawn, switch != 'disabled')
+    recorder = editor.recorder
+    monkeypatch.setattr(recorder, '_start_key_listener', lambda _: None)
+
+    def sample(*_):
+        recorder.route.points = list(route.points)
+        if switch == 'group':
+            editor.store = group
+        if switch in ('account', 'back'):
+            editor.store = a
+        if switch == 'back':
+            editor.store = b
+        return '结束'
+
+    monkeypatch.setattr(recorder, '_sample_loop', sample)
+    recorder.run()
+    published = Mock()
+    monkeypatch.setattr(editor, '_publish', published)
+    editor._on_recording_done(True, '结束')
+    assert recorder.failure is None
+    saved = recorder.saved_route.ref
+    assert b.load_route(saved).name == '账号录制'
+    assert a.load_catalog().active_ref(route.spawn_id) == default
+    assert group.load_catalog().active_ref(route.spawn_id) == default
+    assert b.load_catalog().active_ref(route.spawn_id) == (saved if switch == 'none' else default)
+    if switch in ('group', 'account', 'back'):
+        assert published.call_args.args[1]['select'] is None
+
+
+@pytest.mark.parametrize('change', ['replay', 'target', 'neighbor', 'chain', 'session', 'binding'])
+def test_editor_guard_confirmation(guard_editor, change):
+    from bagel.config import BagelConfig
+
+    from .test_route_v3 import make_chain
+
+    editor = guard_editor
+    store = editor.store.for_config(BagelConfig(0, 'alpha'))
+    editor.store = store
+    _, _, first, last = make_chain(store)
+
+    def request(x):
+        points = [point.to_dict() for point in first.points]
+        points[-1]['x'] = x
+        args = {'points': points, 'route_id': first.route_id, 'edit_session': 'page'}
+        _, preview = editor._cmd_save(args)
+        return dict(args, confirm_impact=True, impact_token=preview['impact_token'])
+
+    old = request(850)
+    paths = {
+        'target': store._route_path(first.ref),
+        'neighbor': store._route_path(last.ref),
+        'chain': store.chains_path,
+    }
+    if change == 'replay':
+        assert editor._cmd_save(old)[1] is None
+        assert editor._cmd_save(request(853))[1] is None
+        assert store.load_route(last.ref).points[0].x == 853
+    elif change == 'session':
+        old['edit_session'] = 'other'
+    elif change == 'binding':
+        editor.store = store.for_config(BagelConfig(1, 'alpha'))
+        editor.store = store
+    else:
+        path = paths[change]
+        path.write_bytes(path.read_bytes() + b'\n')
+    before = [path.read_bytes() for path in paths.values()]
+    _, result = editor._cmd_save(old)
+    assert result and result['needs_confirmation']
+    assert before == [path.read_bytes() for path in paths.values()]
+
+
+def test_editor_guard_shared_segments(guard_editor):
+    from .test_route_v3 import make_chain
+
+    store = guard_editor.store
+    anchors, _, first, last = make_chain(store)
+    store.save_chains(anchors, [])
+    points = [point.to_dict() for point in first.points]
+    points[-1]['x'] = 853
+    paths = [store._route_path(first.ref), store._route_path(last.ref), store.chains_path]
+    before = [path.read_bytes() for path in paths]
+    _, result = guard_editor._cmd_save({
+        'route_id': first.route_id, 'points': points, 'confirm_impact': False,
+    })
+    assert result and result['affected'][0]['ref'] == last.ref.to_dict()
+    assert before == [path.read_bytes() for path in paths]
+
+
+@pytest.mark.parametrize('missing', [True, False])
+def test_editor_guard_broken_chain(guard_editor, missing):
+    from bagel.route.route_model import BagelRouteRef
+    from bagel.route.route_pack import export_pack, import_pack
+    from bagel.route.route_store import BagelRouteConfigError
+
+    from .test_route_v3 import make_chain
+
+    store = guard_editor.store
+    anchors, chain, first, last = make_chain(store)
+    ref = BagelRouteRef('custom', 'chain', 'chain')
+    raw = export_pack(store, [ref], pack_id='test', name='测试')
+    copies = import_pack(store, raw)
+    assets = store.load_assets()
+    anchors = assets.anchors
+    valid = assets.chains[1]
+    chain = assets.chains[0]
+    store.set_active_route(first.spawn_id, ref)
+    path = store._route_path(last.ref)
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(b'{')
+    for catalog in (store.load_assets(), store.load_catalog()):
+        assert catalog.resolve(ref) is None and catalog.chains == [valid]
+        assert any('chain' in error and 'custom_b' in error for error in catalog.errors)
+    with pytest.raises(BagelRouteConfigError):
+        store.active_route(first.spawn_id)
+    payload, warning = guard_editor._build_catalog_payload()
+    assert 'chain' in warning and payload['chains'] == [valid]
+    assert any(item['route_id'] == '录像店-默认' for item in payload['routes'])
+    with pytest.raises(BagelRouteConfigError):
+        store.save_chains(anchors, [valid], [last])
+    store.save_chains(anchors, [dict(valid, name='修改有效链')])
+    assert store.load_assets().chains[0]['name'] == '修改有效链'
+    anchors[copies.anchor_id_map['mid']]['x'] = 859
+    store.save_chains(anchors, store.load_assets().chains)
+    assert store.load_route(copies.id_map[last.ref]).points[0].x == 859
+    assert store.load_assets().unavailable_chains == [chain]
+    assert not path.exists() if missing else path.read_bytes() == b'{'
+
+
 class _LocalConnection(http.client.HTTPConnection):
     """把小请求的头和正文一次发出，避免服务提前拒绝后客户端仍在发送正文。"""
 

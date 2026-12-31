@@ -2473,6 +2473,10 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             instance_idx=self.ctx.current_instance_idx,
             group_id=self.group_id,
         )
+        self.route_settings.bind(config, BagelRouteStore(self.ctx))
+        if self._route_editor is not None and self._route_editor.is_running:
+            self._route_editor.store = self.route_settings.manager.store
+            self._publish_route_changes()
         rounds = config.max_success_rounds
         try:
             config.check_success_rounds(rounds)
@@ -2481,10 +2485,6 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             self._config_error.show()
             return
         self.config = config
-        self.route_settings.bind(config, BagelRouteStore(self.ctx))
-        if self._route_editor is not None and self._route_editor.is_running:
-            self._route_editor.store = self.route_settings.manager.store
-            self._publish_route_changes()
         if previous_config is not self.config:
             self._last_single_mode = MODE_RUN
         problem = self.config.stored_mode_map_problem()

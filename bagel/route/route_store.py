@@ -138,7 +138,7 @@ class BagelKeycardSelection:
         if not isinstance(data, dict):
             raise ValueError('房间开启选择不是映射')
         room = data.get('room')
-        entries = data.get('entries') or {}
+        entries = data.get('entries', {})
         if not isinstance(entries, dict):
             raise ValueError('entries 不是映射')
         return cls(
@@ -167,6 +167,7 @@ class BagelRouteCatalog:
 
     anchors: dict = field(default_factory=dict)
     chains: list[dict] = field(default_factory=list)
+    unavailable_chains: list[dict] = field(default_factory=list)
 
     def resolve(self, ref: BagelRouteRef) -> BagelRoute | None:
         if ref.kind == 'route':
@@ -483,12 +484,38 @@ class BagelRouteStore:
         scoped.settings_path = directory / 'route_settings.yml'
         return scoped
 
-    def _check_saved_references(self, ref: BagelRouteRef) -> None:
+    def _profiles(self) -> Iterator[tuple[Path, str]]:
+        """包括首次绑定的根目录和后续账号、应用组各自的目录。"""
         owner = self.data_dir / 'route_owner.txt'
-        profiles = [(self.data_dir, owner.read_text('ascii') if owner.exists() else '')]
-        profiles.extend((p, p.name) for p in (self.data_dir / 'route_profiles').glob('*') if p.is_dir())
+        yield self.data_dir, owner.read_text('ascii') if owner.exists() else ''
+        profiles = self.data_dir / 'route_profiles'
+        if profiles.exists():
+            for directory in profiles.iterdir():
+                if directory.is_dir():
+                    yield directory, directory.name
+
+    def active_references(self) -> dict[BagelRouteRef, str]:
+        """只读所有已保存的选择，连同未登记的出生点或房间一起保护。"""
+        places = {}
+        for directory, _ in self._profiles():
+            settings = directory / 'route_settings.yml'
+            if not settings.exists():
+                continue
+            active, rooms = self._read_settings(settings)
+            for spawn_id, ref in active.items():
+                if ref is not None:
+                    places[ref] = f'出生点「{spawn_id}」'
+            for room_id, selection in rooms.items():
+                if selection.room is not None:
+                    places[selection.room] = f'房间「{room_id}」的房间段'
+                for spawn_id, ref in selection.entries.items():
+                    if ref is not None:
+                        places[ref] = f'出生点「{spawn_id}」去「{room_id}」的入口段'
+        return places
+
+    def _check_saved_references(self, ref: BagelRouteRef) -> None:
         affected = []
-        for directory, key in profiles:
+        for directory, key in self._profiles():
             try:
                 label = '原配置'
                 if key:
@@ -502,9 +529,7 @@ class BagelRouteStore:
                         affected.append(f'{label}的自由配置')
                 settings = directory / 'route_settings.yml'
                 if settings != self.settings_path and settings.exists():
-                    other = copy(self)
-                    other.settings_path = settings
-                    active, rooms = other._read_settings()
+                    active, rooms = self._read_settings(settings)
                     if ref in active.values() or any(ref == s.room or ref in s.entries.values() for s in rooms.values()):
                         affected.append(f'{label}的启用路线')
             except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as error:
@@ -599,6 +624,7 @@ class BagelRouteStore:
                 requires = chain.get('requires', []) if isinstance(chain, dict) else []
                 if strings(requires) and set(requires) - CAPABILITIES:
                     catalog.errors.append(f'流程链 {chain.get("id")} 不支持的能力：{requires}')
+                    catalog.unavailable_chains.append(chain)
                     continue
                 catalog.chains.append(chain)
         routes, errors = self._read_routes()
@@ -611,7 +637,7 @@ class BagelRouteStore:
                 catalog.errors.append(f'{route.name}：{error}')
             else:
                 catalog.routes.append(route)
-        validate_graph(catalog)
+        validate_graph(catalog, isolate=True)
         return catalog
 
     def load_routes(self) -> tuple[list[BagelRoute], list[str]]:
@@ -624,8 +650,24 @@ class BagelRouteStore:
     ) -> None:
         """整体提交锚点与流程链，可随附新建或变更的自定义段。"""
         assets = self.load_assets()
-        if assets.errors:
-            raise BagelRouteConfigError('；'.join(assets.errors))
+        unavailable = assets.unavailable_chains
+        protected_refs = set()
+        if unavailable:
+            # 未知能力可能使用新版引用格式，无法判断依赖时保留原文件。
+            if any(set(c.get('requires', [])) - CAPABILITIES for c in unavailable):
+                raise BagelRouteConfigError('；'.join(assets.errors))
+            protected_ids = {chain['id'] for chain in unavailable}
+            if any(c['id'] in protected_ids for c in chains):
+                raise BagelRouteConfigError('无法覆盖不可用的流程链')
+            protected_refs = {
+                BagelRouteRef.from_dict(raw) for chain in unavailable for raw in chain['segments']
+            }
+            protected_keys = {key for chain in unavailable for key in chain['anchors'].values()}
+            for route in assets.routes:
+                if route.ref in protected_refs:
+                    protected_keys.update(route.anchors.values())
+            if any(anchors.get(k) != assets.anchors[k] for k in protected_keys & assets.anchors.keys()):
+                raise BagelRouteConfigError('无法更改不可用流程链的锚点')
         changed_keys = {
             key for key, value in anchors.items() if value != assets.anchors.get(key)
         }
@@ -635,6 +677,8 @@ class BagelRouteStore:
             if route.source != SOURCE_CUSTOM or route.ref in pending:
                 raise ValueError('默认路线只读或路线标识重复')
             existing = assets.route(route.ref)
+            if existing is None and (self._route_path(route.ref).exists() or route.ref in protected_refs):
+                raise BagelRouteConfigError('无法覆盖损坏或缺失的路线')
             if existing and (
                 existing.map_id,
                 existing.mode,
@@ -664,7 +708,7 @@ class BagelRouteStore:
         validate_graph(assets)
         for route in pending.values():
             check_route(route, system, anchors, layers)
-        data = {'schema_version': 1, 'anchors': anchors, 'chains': chains}
+        data = {'schema_version': 1, 'anchors': anchors, 'chains': [*chains, *unavailable]}
         paths = [self._route_path(ref) for ref in pending] + [self.chains_path]
         paths.extend(self.custom_dir / '.v2_backup' / self._route_path(ref).name for ref in pending)
         with file_transaction(paths):
@@ -1017,7 +1061,7 @@ class BagelRouteStore:
             raise BagelRouteConfigError(f'路线不存在：{ref}')
         self._check_saved_references(ref)
         catalog = self.load_catalog()
-        if any(ref.to_dict() in chain['segments'] for chain in catalog.chains):
+        if any(ref.to_dict() in chain.get('segments', []) for chain in catalog.chains + catalog.unavailable_chains):
             raise BagelRouteConfigError('路线仍被流程链引用')
         changed = False
         for spawn_id, active in catalog.active.items():
@@ -1225,20 +1269,20 @@ class BagelRouteStore:
             tmp.unlink(missing_ok=True)
 
     def _read_settings(
-        self,
+        self, path: Path | None = None,
     ) -> tuple[dict[str, BagelRouteRef | None], dict[str, BagelKeycardSelection]]:
         """读出跑刀与开房卡的开启选择；损坏时报错，不回退到默认值。
 
         ``keycard_routes`` 是后加的可选项，缺少的房间由初始化与升级步骤补齐默认选择。
         """
         try:
-            data = yaml.safe_load(self.settings_path.read_text(encoding='utf-8'))
+            data = yaml.safe_load((path or self.settings_path).read_text(encoding='utf-8'))
             if not isinstance(data, dict) or data.get('version') != SETTINGS_VERSION:
                 raise ValueError('格式或版本不正确')
-            raw = data.get('active_routes') or {}
+            raw = data.get('active_routes', {})
             if not isinstance(raw, dict):
                 raise ValueError('active_routes 不是映射')
-            raw_keycard = data.get('keycard_routes') or {}
+            raw_keycard = data.get('keycard_routes', {})
             if not isinstance(raw_keycard, dict):
                 raise ValueError('keycard_routes 不是映射')
             active = {
@@ -1250,7 +1294,7 @@ class BagelRouteStore:
                 for room_id, value in raw_keycard.items()
             }
             return active, keycard
-        except (OSError, yaml.YAMLError, ValueError) as error:
+        except (OSError, yaml.YAMLError, ValueError, TypeError, RecursionError) as error:
             raise BagelRouteConfigError(
                 f'路线开启配置 {self.settings_path.name} 已损坏：{error}',
             ) from error

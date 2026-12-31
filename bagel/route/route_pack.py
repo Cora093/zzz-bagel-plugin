@@ -270,15 +270,6 @@ def _new_name(name: str, used: set[str], limit: int = 128) -> str:
         index += 1
 
 
-def _load_active_catalog(
-    store: BagelRouteStore,
-) -> tuple[BagelRouteCatalog | None, str]:
-    try:
-        return store.load_catalog(read_only=True), ''
-    except (BagelRouteConfigError, ValueError, TypeError, OSError) as error:
-        return None, str(error)
-
-
 def _route_match(route: BagelRoute, catalog: BagelRouteCatalog) -> BagelRoute | None:
     by_id = next(
         (item for item in reversed(catalog.routes) if item.route_id == route.route_id),
@@ -287,7 +278,7 @@ def _route_match(route: BagelRoute, catalog: BagelRouteCatalog) -> BagelRoute | 
     if by_id is not None:
         return by_id
     return next(
-        (item for item in reversed(catalog.routes) if item.name == route.name),
+        (item for item in reversed(catalog.routes) if item.name.strip() == route.name),
         None,
     )
 
@@ -298,7 +289,7 @@ def _chain_by_id(chains: list[dict], key: str) -> dict | None:
 
 def _chain_by_name(chains: list[dict], name: str) -> dict | None:
     return next(
-        (chain for chain in reversed(chains) if chain['name'] == name),
+        (chain for chain in reversed(chains) if chain['name'].strip() == name),
         None,
     )
 
@@ -306,9 +297,9 @@ def _chain_by_name(chains: list[dict], name: str) -> dict | None:
 def _cross_type_conflicts(
     incoming: BagelRouteCatalog, catalog: BagelRouteCatalog
 ) -> dict[BagelRouteRef, dict]:
-    routes = {route.name: route.ref for route in catalog.routes}
+    routes = {route.name.strip(): route.ref for route in catalog.routes}
     chains = {
-        chain['name']: BagelRouteRef('custom', chain['id'], 'chain')
+        chain['name'].strip(): BagelRouteRef('custom', chain['id'], 'chain')
         for chain in catalog.chains
     }
     conflicts = {}
@@ -342,25 +333,21 @@ def _cross_type_conflicts(
 def _pack_impact(
     incoming: BagelRouteCatalog,
     catalog: BagelRouteCatalog,
-    active_catalog: BagelRouteCatalog | None,
+    store: BagelRouteStore,
 ) -> dict:
-    """评估按覆盖方式导入时会改动的包外资产和当前启用选择。"""
-    route_matches = {}
+    """评估按覆盖方式导入时会改动的包外资产和所有配置的启用选择。"""
     matched_route_refs = set()
     for route in incoming.routes:
         match = _route_match(route, catalog)
         if match is not None:
-            route_matches[route.ref] = match
             if match.source == 'custom':
                 matched_route_refs.add(match.ref)
-    chain_matches = {}
     matched_chain_refs = set()
     for chain in incoming.chains:
         match = _chain_by_id(catalog.chains, chain['id']) or _chain_by_name(
             catalog.chains, chain['name']
         )
         if match is not None:
-            chain_matches[chain['id']] = match
             matched_chain_refs.add(BagelRouteRef('custom', match['id'], 'chain'))
     overwritten_anchors = {
         key: value for key, value in incoming.anchors.items() if key in catalog.anchors
@@ -416,121 +403,38 @@ def _pack_impact(
                     'reason': '，'.join(reasons),
                 }
             )
+    affected_refs = matched_route_refs | matched_chain_refs | {
+        BagelRouteRef.from_dict(item['ref']) for item in affected_external_routes
+    }
+    active_error = ''
+    try:
+        active_places = store.active_references()
+    except (BagelRouteConfigError, OSError, ValueError) as error:
+        active_places = {}
+        active_error = str(error) or '无法检查已启用的路线'
     affected_active = []
-    seen_active = set()
-
-    def add_active(
-        kind: str,
-        item_id: str,
-        name: str,
-        ref: BagelRouteRef,
-        reason: str,
-        where: str,
-    ) -> None:
-        key = (kind, item_id)
-        if key in seen_active:
-            return
-        seen_active.add(key)
-        affected_active.append(
-            {
-                'kind': kind,
-                'id': item_id,
-                'name': name,
-                'ref': ref.to_dict(),
-                'reason': reason,
-                'where': where,
-            }
-        )
-
-    if active_catalog is not None:
-        active_places: dict[BagelRouteRef, str] = {}
-        for spawn_id, ref in active_catalog.active.items():
-            if ref is None:
-                continue
-            spawn = active_catalog.spawn(spawn_id)
-            active_places[ref] = (
-                f'出生点「{spawn.name if spawn is not None else spawn_id}」'
-            )
-        for room_id, selection in active_catalog.keycard.items():
-            room = active_catalog.room(room_id)
-            room_name = room.name if room is not None else room_id
-            if selection.room is not None:
-                active_places[selection.room] = f'房间「{room_name}」的房间段'
-            for spawn_id, ref in selection.entries.items():
-                if ref is None:
-                    continue
-                spawn = active_catalog.spawn(spawn_id)
-                spawn_name = spawn.name if spawn is not None else spawn_id
-                active_places[ref] = f'出生点「{spawn_name}」去「{room_name}」的入口段'
-        for route in incoming.routes:
-            match = route_matches.get(route.ref)
-            if (
-                match is not None
-                and match.source == 'custom'
-                and match.ref in active_places
-            ):
-                add_active(
-                    'route',
-                    match.route_id,
-                    match.name,
-                    match.ref,
-                    '覆盖会改动当前已启用的路线',
-                    active_places[match.ref],
-                )
-        for chain in incoming.chains:
-            match = chain_matches.get(chain['id'])
-            if match is None:
-                continue
-            ref = BagelRouteRef('custom', match['id'], 'chain')
-            if ref in active_places:
-                add_active(
-                    'chain',
-                    match['id'],
-                    match['name'],
-                    ref,
-                    '覆盖会改动当前已启用的流程链',
-                    active_places[ref],
-                )
-        for route in catalog.routes:
-            if route.ref in matched_route_refs:
-                continue
-            shared = set(route.anchors.values()) & overwritten_anchors.keys()
-            if shared and route.ref in active_places:
-                names = '、'.join(sorted(anchor_names[key] for key in shared))
-                add_active(
-                    'route',
-                    route.route_id,
-                    route.name,
-                    route.ref,
-                    f'覆盖共享锚点「{names}」会改动当前已启用的路线',
-                    active_places[route.ref],
-                )
-        for chain in catalog.chains:
-            cref = BagelRouteRef('custom', chain['id'], 'chain')
-            if cref not in active_places:
-                continue
-            segments = {
-                BagelRouteRef.from_dict(item)
-                for item in chain.get('segments', [])
-                if isinstance(item, dict)
-            }
-            shared = set(chain.get('anchors', {}).values()) & overwritten_anchors.keys()
-            if segments & (matched_route_refs | external_route_refs) or shared:
-                add_active(
-                    'chain',
-                    chain['id'],
-                    chain['name'],
-                    cref,
-                    '覆盖会改动当前已启用的流程链',
-                    active_places[cref],
-                )
+    for ref, where in active_places.items():
+        if ref not in affected_refs:
+            continue
+        route = catalog.resolve(ref)
+        affected_active.append({
+            'kind': ref.kind,
+            'id': ref.route_id,
+            'name': route.name,
+            'ref': ref.to_dict(),
+            'reason': '覆盖会改动已启用的路线或流程链',
+            'where': where,
+        })
     return {
         'affected_active': affected_active,
+        'active_error': active_error,
         'affected_external_routes': affected_external_routes,
     }
 
 
 def _check_overwrite_allowed(impact: dict) -> None:
+    if impact['active_error']:
+        raise ValueError('无法检查已启用的路线，请改选「另存副本」或「跳过」')
     active = impact['affected_active']
     external = impact['affected_external_routes']
     if not active and not external:
@@ -539,11 +443,11 @@ def _check_overwrite_allowed(impact: dict) -> None:
     external_names = '、'.join(item['name'] for item in external)
     if active and external:
         message = (
-            f'覆盖操作会影响当前已启用的路线（{active_names}）'
+            f'覆盖操作会影响已启用的路线（{active_names}）'
             f'和包外共享路线（{external_names}）'
         )
     elif active:
-        message = f'覆盖操作会影响当前已启用的路线（{active_names}）'
+        message = f'覆盖操作会影响已启用的路线（{active_names}）'
     else:
         message = f'覆盖操作会影响包外共享路线（{external_names}）'
     raise ValueError(f'{message}，请改选「另存副本」或「跳过」')
@@ -553,8 +457,7 @@ def _check_overwrite_allowed(impact: dict) -> None:
 def preview_pack(store: BagelRouteStore, raw: bytes | str) -> dict:
     incoming = validate_pack(store, raw)
     catalog = store.load_assets()
-    active_catalog, active_error = _load_active_catalog(store)
-    impact = _pack_impact(incoming, catalog, active_catalog)
+    impact = _pack_impact(incoming, catalog, store)
     conflicts = list(_cross_type_conflicts(incoming, catalog).values())
     for kind, new, old in (
         (
@@ -571,7 +474,10 @@ def preview_pack(store: BagelRouteStore, raw: bytes | str) -> dict:
     ):
         for item in new:
             for existing in old:
-                keys = [key for key in ('id', 'name') if item[key] == existing[key]]
+                keys = ['id'] if item['id'] == existing['id'] else []
+                name = existing['name'] if kind == 'anchor' else existing['name'].strip()
+                if item['name'] == name:
+                    keys.append('name')
                 if keys:
                     conflicts.append(
                         {
@@ -589,7 +495,6 @@ def preview_pack(store: BagelRouteStore, raw: bytes | str) -> dict:
         'conflicts': conflicts,
         'needs_choice': bool(conflicts),
         **impact,
-        'active_error': active_error,
     }
 
 
@@ -636,8 +541,7 @@ def import_pack(
     if conflict == 'overwrite':
         if cross_type:
             raise ValueError(next(iter(cross_type.values()))['reason'])
-        active_catalog, _ = _load_active_catalog(store)
-        _check_overwrite_allowed(_pack_impact(incoming, catalog, active_catalog))
+        _check_overwrite_allowed(_pack_impact(incoming, catalog, store))
     anchors = deepcopy(catalog.anchors)
     existing_anchor_keys = set(catalog.anchors)
     anchors_plan = {}
@@ -653,9 +557,9 @@ def import_pack(
     existing = {r.route_id: r for r in catalog.routes}
     used_names: dict[str, tuple[str, BagelRouteRef]] = {}
     for r in catalog.routes:
-        used_names[r.name] = ('route', r.ref)
+        used_names[r.name.strip()] = ('route', r.ref)
     for c in catalog.chains:
-        used_names[c['name']] = (
+        used_names[c['name'].strip()] = (
             'chain',
             BagelRouteRef('custom', c['id'], 'chain'),
         )
@@ -679,11 +583,11 @@ def import_pack(
             owner = used_names.get(route.name)
             if owner is not None and owner[1] != match.ref:
                 raise ValueError('路线名称与另一条路线冲突')
-            if match.name != route.name and used_names.get(match.name) == (
+            if match.name.strip() != route.name and used_names.get(match.name.strip()) == (
                 'route',
                 match.ref,
             ):
-                del used_names[match.name]
+                del used_names[match.name.strip()]
         else:
             if match is not None or route.source == 'default':
                 route.route_id = store._new_custom_id()
@@ -750,10 +654,10 @@ def import_pack(
                     'custom', match['id'], 'chain'
                 ):
                     raise ValueError('流程链名称与另一条路线冲突')
-                if match['name'] != chain['name'] and used_names.get(
-                    match['name']
+                if match['name'].strip() != chain['name'] and used_names.get(
+                    match['name'].strip()
                 ) == ('chain', BagelRouteRef('custom', match['id'], 'chain')):
-                    del used_names[match['name']]
+                    del used_names[match['name'].strip()]
                 overwrite = True
             else:
                 if chain['name'] in used_names:

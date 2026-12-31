@@ -110,14 +110,18 @@ def check_route(
                 raise ValueError(f'端点与锚点不一致：{key}')
 
 
-def chain_routes(
-    chain: dict, routes: dict[BagelRouteRef, BagelRoute]
-) -> list[BagelRoute]:
+def _chain_refs(chain: dict) -> list[BagelRouteRef]:
     envelope(chain, 1, {'map_id', 'mode', 'anchors', 'segments'})
     check_anchors(chain['anchors'])
     if not isinstance(chain['segments'], list) or not chain['segments']:
         raise ValueError('流程链没有路线')
-    refs = [BagelRouteRef.from_dict(item) for item in chain['segments']]
+    return [BagelRouteRef.from_dict(item) for item in chain['segments']]
+
+
+def chain_routes(
+    chain: dict, routes: dict[BagelRouteRef, BagelRoute]
+) -> list[BagelRoute]:
+    refs = _chain_refs(chain)
     if len(set(refs)) != len(refs) or any(
         ref.kind != 'route' or ref not in routes for ref in refs
     ):
@@ -157,22 +161,16 @@ def _joined_points(parts: list[BagelRoute]) -> list[BagelRoutePoint]:
     return points
 
 
-def validate_graph(catalog: BagelRouteCatalog, *, include_all: bool = False) -> None:
+def validate_graph(
+    catalog: BagelRouteCatalog, *, include_all: bool = False, isolate: bool = False
+) -> None:
     system, layers = system_anchors(catalog), registered_layers()
     for key, anchor in catalog.anchors.items():
         check_anchor(key, anchor, layers)
     routes = {r.ref: r for r in catalog.routes}
-    required = set()
-    ids = set()
-    for chain in catalog.chains:
-        parts = chain_routes(chain, routes)
-        _joined_points(parts)
-        if chain['id'] in ids:
-            raise ValueError('流程链标识重复')
-        ids.add(chain['id'])
-        required.update(p.ref for p in parts)
+    required = {ref for chain in catalog.chains for ref in _chain_refs(chain)}
     graph = TopologicalSorter()
-    for route in routes.values():
+    for route in catalog.routes:
         start, end = route.anchors['start'], route.anchors['end']
         if (
             include_all
@@ -181,9 +179,36 @@ def validate_graph(catalog: BagelRouteCatalog, *, include_all: bool = False) -> 
             or start in catalog.anchors
             or end in catalog.anchors
         ):
-            check_route(route, system, catalog.anchors, layers)
+            try:
+                check_route(route, system, catalog.anchors, layers)
+            except ValueError as error:
+                if not isolate:
+                    raise
+                catalog.errors.append(f'{route.route_id}：{error}')
+                del routes[route.ref]
+                continue
         if start and end:
             graph.add(end, start)
+    ids = set()
+    valid = []
+    for chain in catalog.chains:
+        if chain['id'] in ids:
+            raise ValueError('流程链标识重复')
+        ids.add(chain['id'])
+        try:
+            parts = chain_routes(chain, routes)
+            _joined_points(parts)
+        except ValueError as error:
+            if not isolate:
+                raise
+            missing = [ref.route_id for ref in _chain_refs(chain) if ref not in routes]
+            catalog.errors.append(f'流程链 {chain["id"]}：{error} {"、".join(missing)}'.rstrip())
+            catalog.unavailable_chains.append(chain)
+        else:
+            valid.append(chain)
+    if isolate:
+        catalog.routes = list(routes.values())
+        catalog.chains = valid
     try:
         graph.prepare()
     except CycleError as error:
