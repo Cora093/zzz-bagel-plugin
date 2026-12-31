@@ -42,6 +42,7 @@ from .operation.operation import (
 )
 from .operation.organize_backpack import BagelOrganizeBackpack
 from .operation.settle import BagelSettleWarehouse
+from .red_name_diag import prune_red_name_failures
 from .route import route_stats
 from .route.input_worker import TurnRatioMemory
 from .route.route_model import now_iso
@@ -137,6 +138,7 @@ class BagelApp(ZApplication):
         )
         self.config: BagelConfig = config
         self.attempts: int = 0
+        self._last_watch_attempt: int = -1
         self.success_rounds: int = 0
         self.defeat_rounds: int = 0
         self.rounds_since_sell: int = 0
@@ -401,6 +403,23 @@ class BagelApp(ZApplication):
                 self.ctx.push_service.push_async(title=self.ctx.notify_config.title, content=content, image=image)
         except Exception:
             log.error('发送贝果每局通知失败', exc_info=True)
+            return
+        self._notify_watched_red_names(finished)
+
+    def _notify_watched_red_names(self, finished: BagelRound) -> None:
+        """沿用本局通知的发送资格，额外发送一条即时文字提醒，不附图、不入池。"""
+        try:
+            if finished.attempt <= self._last_watch_attempt or not finished.red_names:
+                return
+            if getattr(self.config, 'read_red_names', False) is not True:
+                return
+            content = notify.watched_text(finished)
+            if not content:
+                return
+            self._last_watch_attempt = finished.attempt
+            self.ctx.push_service.push_async(title=self.ctx.notify_config.title, content=content)
+        except Exception:
+            log.error('发送贝果关注物品提醒失败', exc_info=True)
 
     def _push_summary(self, summary: str) -> None:
         """任务结束推送收益摘要，按本应用的「应用」通知设置发送。
@@ -448,6 +467,7 @@ class BagelApp(ZApplication):
         super().handle_init()
         ensure_screens(self.ctx.screen_loader)
         self.attempts = 0
+        self._last_watch_attempt = -1
         self.success_rounds = 0
         self.rounds_since_sell = 0
         self.disks_since_craft = 0
@@ -483,6 +503,7 @@ class BagelApp(ZApplication):
         self._time_limit_stop_note = None
         self._route_recorder.prune()
         screenshot.prune_screenshots(self.ctx)
+        prune_red_name_failures(self.ctx)
 
     def _reset_round_route(self) -> None:
         """新的一局开始前清空地图、出生点和路线。"""
@@ -1556,6 +1577,9 @@ class BagelApp(ZApplication):
         sell_mode = self.config.sell_mode
         count_disks = self._auto_craft_disk()
         extra_kwargs: dict[str, object] = {'count_carried_disks': True} if count_disks else {}
+        current = self._stats.current if getattr(self.config, 'read_red_names', False) is True else None
+        if current is not None and current.red_names is None:
+            extra_kwargs['red_name_attempt'] = current.attempt
         if sell_mode == SELL_MODE_WAREHOUSE:
             due = self.rounds_since_sell + 1 >= self.config.sell_interval
             log.info('贝果出售计划：批量出售，自动出售 %s，出售间隔 %s/%s，本局到期 %s，结束补卖 %s',
@@ -1578,7 +1602,20 @@ class BagelApp(ZApplication):
                 sell_items=sell_items,
                 **extra_kwargs,
             )
-        result = op.execute()
+        try:
+            result = op.execute()
+        finally:
+            # 仅在产出读名结果，或已开始有效扫描且未停止/未暂停时写入；未开始扫描、暂停或进节点前手停不覆盖原分类计数。
+            if current is not None and current.red_names is None and (
+                op.red_names is not None
+                or (
+                    getattr(op, 'red_names_attempted', False) is True
+                    and not is_context_stopped(self.ctx)
+                    and not is_context_paused(self.ctx)
+                )
+            ):
+                watched = getattr(self.config, 'watched_red_names', ())
+                current.set_red_names(op.red_names, watched if isinstance(watched, (list, tuple)) else ())
         self._record_auction_settlement(op, result.success)
         if op.pre_deposit_screenshot is not None:
             self._round_settle_screenshot = op.pre_deposit_screenshot

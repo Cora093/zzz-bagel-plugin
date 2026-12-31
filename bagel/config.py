@@ -5,6 +5,7 @@ from enum import Enum
 
 from one_dragon.base.config.config_item import ConfigItem
 from one_dragon.base.operation.application.application_config import ApplicationConfig
+from one_dragon.utils.log_utils import log
 
 from .const import APP_ID
 from .defs import (
@@ -64,6 +65,7 @@ STRATEGY_DEFAULTS: dict[str, object] = {
     'low_priority_mode': CLEAN_MODE_DEFAULT,
     'skip_low_yield': False,
     'auto_clean_warehouse': True,
+    'read_red_names': False,
     'sell_mode': DEFAULT_SELL_MODE,
     'sell_interval': 5,
     'clean_mode': CLEAN_MODE_DEFAULT,
@@ -497,6 +499,41 @@ class BagelConfig(ApplicationConfig):
         self.update('auto_clean_warehouse', value)
 
     @property
+    def read_red_names(self) -> bool:
+        """是否在入仓前读取红色贵重物品名称，缺项关闭。"""
+        return self.get('read_red_names', STRATEGY_DEFAULTS['read_red_names'])
+
+    @read_red_names.setter
+    def read_red_names(self, value: bool) -> None:
+        """保存红色贵重物品名称读取开关。"""
+        if type(value) is not bool:
+            raise ValueError('read_red_names 必须是布尔值')
+        self.update('read_red_names', value)
+
+    @property
+    def watched_red_names(self) -> list[str]:
+        """按名称表顺序读取关注项。空列表不影响原有红色物品读名。"""
+        value = self.get('watched_red_names', [])
+        if not isinstance(value, list) or not value:
+            return []
+        from .red_valuables import load_red_valuable_names
+
+        names = load_red_valuable_names()
+        chosen = {name for name in value if isinstance(name, str)}
+        return [name for name in names if name in chosen]
+
+    @watched_red_names.setter
+    def watched_red_names(self, value: list[str]) -> None:
+        """只保存可识别的 Z 级贵重物品，不改读名开关。"""
+        from .red_valuables import load_red_valuable_names
+
+        names = load_red_valuable_names()
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError('watched_red_names 必须是物品名称列表')
+        self._set_names_checked(value, names, '关注物品')
+        self.update('watched_red_names', [name for name in names if name in value])
+
+    @property
     def sell_mode(self) -> str:
         """出售模式：safe 仅卖本局安全箱物品和撤离奖励，warehouse 保留旧版批量出售。"""
         return self._text_mode('sell_mode', str(STRATEGY_DEFAULTS['sell_mode']))
@@ -714,6 +751,22 @@ class BagelConfig(ApplicationConfig):
             raise ValueError('skip_low_yield 必须是布尔值')
         if type(self.auto_clean_warehouse) is not bool:
             raise ValueError('auto_clean_warehouse 必须是布尔值')
+        if type(self.read_red_names) is not bool:
+            raise ValueError('read_red_names 必须是布尔值')
+        raw_watched = self.get('watched_red_names', None)
+        if raw_watched is not None:
+            if not isinstance(raw_watched, list) or any(not isinstance(item, str) for item in raw_watched):
+                log.warning('贝果配置：watched_red_names 不是字符串列表，已忽略无效项')
+            else:
+                from .red_valuables import load_red_valuable_names
+
+                known = set(load_red_valuable_names())
+                unknown = [item for item in raw_watched if item not in known]
+                if unknown:
+                    log.warning(
+                        '贝果配置：watched_red_names 包含未收录的物品，已自动忽略：%s',
+                        '、'.join(unknown[:5]),
+                    )
         if type(self.auto_craft_disk) is not bool:
             raise ValueError('auto_craft_disk 必须是布尔值')
         if self.sell_mode not in SELL_MODES:

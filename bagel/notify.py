@@ -18,6 +18,7 @@ from .stats import (
     OUTCOME_SUCCESS,
     format_duration,
     format_red,
+    format_red_names,
     format_value,
     red_counts,
 )
@@ -93,7 +94,9 @@ def round_text(
         lines.append(f'房间：{finished.room} · {"用卡 1" if finished.card_used else "未刷门"}')
     if not failed:
         lines.append(f'本局：调查收益 {format_value(finished.income)} · 用时 {format_duration(finished.seconds)}')
-        lines.append(f'红色物品：{format_red(red_counts(finished.items))}')
+        red = (format_red_names(finished.red_names) if finished.red_names is not None
+               else format_red(red_counts(finished.items)))
+        lines.append(f'红色物品：{red}')
         if task_lines:
             lines.append(f'本次任务：{task_lines[0]}')
             lines.extend(task_lines[1:])
@@ -105,8 +108,17 @@ def round_text(
         lines.append(f'失败：{failure_category(record)}{where}')
         if record.fail_reason:
             lines.append(f'原因：{record.fail_reason.split("；")[0][:REASON_MAX]}')
+    if finished.red_names is not None:
+        lines.append(f'红色物品：{format_red_names(finished.red_names)}')
     lines.append(f'连续失败 {consecutive_failures}/{max_failures} · 本局用时 {format_duration(finished.seconds)}')
     return '\n'.join(lines)
+
+
+def watched_text(finished: BagelRound) -> str:
+    """单局提醒与任务汇总使用同一份逐格命中记录。"""
+    if not finished.watch_hits:
+        return ''
+    return '🎉 获得关注物品！\n\n' + format_red_names(finished.watch_hits)
 
 
 def is_notified_outcome(outcome: str) -> bool:
