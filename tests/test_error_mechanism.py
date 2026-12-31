@@ -1,4 +1,4 @@
-"""在旧版节点循环上模拟新版操作收尾，区分日志、故障、取图与归档。"""
+"""在新旧版节点循环上模拟操作收尾，区分日志、故障、取图与归档。"""
 
 from __future__ import annotations
 
@@ -70,20 +70,22 @@ def faults(monkeypatch):
     events = _FaultLog()
     original_round = Operation._execute_one_round
     original_next = Operation._get_next_node
+    # 新版主仓在选定下一节点后自行记录重试耗尽，只有旧版需要补记。
+    simulate_retry_log = not hasattr(Operation, '_log_node_result')
 
     def run(op):
         op.before_round = events.capture.call_count
         return original_round(op)
 
     def next_node(op, result):
-        # 旧框架仅在 RETRY 耗尽时保留大于上限的次数。
         if op.node_retry_times > op.node_max_retry_times:
             if not isinstance(op, bagel_app.BagelApp):
                 events.exhausted = True
-            if op.before_round == events.capture.call_count:
-                log.error('重试超限')
-            else:
-                log.warning('异常后重试超限')
+            if simulate_retry_log:
+                if op.before_round == events.capture.call_count:
+                    log.error('重试超限')
+                else:
+                    log.warning('异常后重试超限')
         return original_next(op, result)
 
     def after(op, result):
