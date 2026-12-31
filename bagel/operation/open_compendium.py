@@ -12,7 +12,12 @@ from zzz_od.operation.compendium.compendium_choose_category import (
     CompendiumChooseCategory,
 )
 
-from .operation import BagelOperation, execute_foreign_operation
+from .operation import (
+    BagelOperation,
+    BagelOutOfRaidRetryableFailure,
+    execute_foreign_operation,
+    is_context_stopped,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -110,9 +115,19 @@ class BagelOpenCompendium(BagelOperation):
     def __init__(self, ctx: ZContext) -> None:
         """复用快捷手册列表区域，不执行副本传送确认。"""
         super().__init__(ctx, op_name='贝果-快捷手册入口', timeout_seconds=90)
+        self.reset_stage: str | None = None
         self.scroll_count: int = 0
         self.open_clicks: int = 0
         self.tab_clicks: int = 0
+
+    def _ui_failure(self, reason: str) -> OperationRoundResult:
+        if is_context_stopped(self.ctx):
+            return self.round_fail('人工结束')
+        if self.reset_stage and self.is_retryable_ui_failure(reason):
+            return self.round_success(
+                self.STATUS_RESET_REQUIRED, data=BagelOutOfRaidRetryableFailure(self.reset_stage, reason),
+            )
+        return self.round_fail(reason)
 
     def handle_init(self) -> None:
         """每次执行重新计算卡片查找与点击次数。"""
@@ -182,10 +197,10 @@ class BagelOpenCompendium(BagelOperation):
         else:
             status = '未识别到快捷手册或大世界手册按钮'
         if self.operation_usage_time >= OPEN_COMBAT_SECONDS:
-            return self.round_fail(f'{status}，停止并保留现场')
+            return self._ui_failure(f'{status}，停止并保留现场')
         return self.round_wait(status, wait=0.5)
 
-    @node_from(from_name='打开快捷手册作战页')
+    @node_from(from_name='打开快捷手册作战页', status='已在快捷手册作战页')
     @operation_node(name='选择周期征讨', screenshot_before_round=False)
     def choose_category(self) -> OperationRoundResult:
         """复用快捷手册分类选择，下一节点重新读取卡片内容。"""
@@ -225,7 +240,7 @@ class BagelOpenCompendium(BagelOperation):
                        if str_utils.remove_whitespace(item.data).startswith(bagel_title)), None)
         if target is None:
             if self.scroll_count >= 5:
-                return self.round_fail('快捷手册未找到迷宫诡域，停止并保留现场')
+                return self._ui_failure('快捷手册未找到迷宫诡域，停止并保留现场')
             self.scroll_count += 1
             # 迷宫诡域在周期征讨列表顶部，向下拖动可恢复上次留下的滚动位置。
             start = titles_area.center
@@ -239,7 +254,7 @@ class BagelOpenCompendium(BagelOperation):
                       if str_utils.remove_whitespace(item.data) == gt('前往', 'game')
                       and 0 < item.center.y - target.center.y <= 150]
         if len(candidates) != 1:
-            return self.round_fail('无法确认迷宫诡域卡片的前往按钮，停止并保留现场')
+            return self._ui_failure('无法确认迷宫诡域卡片的前往按钮，停止并保留现场')
         if not self.ctx.controller.click(candidates[0].center):
             return self.round_retry('点击迷宫诡域前往失败', wait=0.5)
         self.node_clicked = True

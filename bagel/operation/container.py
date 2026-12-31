@@ -100,7 +100,7 @@ class BagelContainerOperation(BagelOperation):
             if self._missing_since is None:
                 self._missing_since = now
             if now - self._missing_since >= 0.5:
-                return self.round_recoverable_fail(ContainerRecovery.STATUS_REAPPROACH)
+                return self.round_failed_run(ContainerRecovery.STATUS_REAPPROACH)
             return self.round_wait('等待目标交互提示恢复', wait=0.1)
         self._missing_since = None
         if not self.selection.observe(frame):
@@ -121,12 +121,12 @@ class BagelContainerOperation(BagelOperation):
         if state == 'ready':
             return self.round_success('容器已打开')
         if self.is_bagel_result():
-            return self.round_fail(self.STATUS_DEFEATED)
+            return self.round_success(self.STATUS_DEFEATED)
         self.ctx.controller.stop_moving_forward()
         self.recovery.start()
         reason = self.recovery.error()
         if reason:
-            return self.round_recoverable_fail(reason)
+            return self.round_failed_run(reason)
         if state in ('panel', 'unknown'):
             self._missing_since = None
             return self.round_wait('等待容器面板或局内画面确认', wait=observation_wait)
@@ -136,14 +136,14 @@ class BagelContainerOperation(BagelOperation):
         if self.recovery.last_interact_at is not None and now - self.recovery.last_interact_at < 2:
             return self.round_wait('等待开箱交互结果', wait=observation_wait)
         if self.recovery.interactions >= self.recovery.INTERACT_LIMIT:
-            return self.round_recoverable_fail('容器开箱交互已达3次上限')
+            return self.round_failed_run('容器开箱交互已达3次上限')
         waiting = self._select_standalone() if self.prepare_open is None else self.prepare_open(self)
         if waiting is not None:
             return waiting
         # 识别耗时也计入预算，在实际输入前再次检查。
         reason = self.recovery.error()
         if reason:
-            return self.round_recoverable_fail(reason)
+            return self.round_failed_run(reason)
         # 输入前占用次数；控制器在发送后抛错也不能额外获得一次 F。
         self.recovery.interactions += 1
         self.recovery.last_interact_at = self.recovery.clock()

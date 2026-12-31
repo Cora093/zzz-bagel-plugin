@@ -10,10 +10,16 @@ from one_dragon.utils.log_utils import log
 
 from ..vision import screen
 from .open_compendium import BagelOpenCompendium
-from .operation import BagelOperation, is_context_paused, is_context_stopped
+from .operation import (
+    BagelOperation,
+    is_context_paused,
+    is_context_stopped,
+    is_stop,
+)
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
+    from one_dragon.base.operation.operation_base import OperationResult
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
 
@@ -71,6 +77,15 @@ def parse_sale_income(text: str) -> int | None:
     if not re.fullmatch(r'0|[1-9][0-9]*|[1-9][0-9]{0,2}([, ])[0-9]{3}(?:\1[0-9]{3})*', amount):
         return None
     return int(amount.replace(',', '').replace(' ', ''))
+
+
+def craft_completed(result: OperationResult) -> bool:
+    if not result.success or result.data is not None:
+        return False
+    if result.status in (BagelCraftDisk.STATUS_NOTHING_TO_CRAFT, BagelCraftDisk.STATUS_SKIPPED_COINS,
+                         BagelCraftDisk.STATUS_CRAFTED):
+        return True
+    return bool(re.fullmatch(rf'{BagelCraftDisk.STATUS_CRAFTED} [1-9][0-9]* 个', result.status or ''))
 
 
 class BagelCraftDisk(BagelOperation):
@@ -256,9 +271,13 @@ class BagelCraftDisk(BagelOperation):
         if self.round_by_find_area(self.last_screenshot, '大世界-普通', '快捷手册').is_success:
             log.info('贝果自动合成：当前在大世界画面，通过快捷手册进入主页面')
             res = BagelOpenCompendium(self.ctx).execute()
-            self.screenshot()
+            if is_stop(self.ctx, res.status):
+                return self.round_fail('人工结束')
             if not res.success:
-                return self.round_fail('大世界进入主页面失败')
+                return self.round_by_op_result(res)
+            if res.status != '已到贝果入口' or res.data is not None:
+                return self.round_fail(f'快捷手册返回未知结果：{res.status}')
+            self.screenshot()
             return self.round_wait('等待主页面加载', wait=1.0)
 
         if self._in_decode_slot_view():
@@ -317,18 +336,18 @@ class BagelCraftDisk(BagelOperation):
             return self.round_wait('等待返回解算中心', wait=0.4)
         if self._claim_clicked or not screen.disk_button_lit(self.ctx, self.last_screenshot, '贝果-解算中心', '一键领取'):
             return self.round_success()
-        try:
-            for name in ('一键领取', '一键领取宽框'):
-                if self.round_by_find_and_click_area(self.last_screenshot, '贝果-解算中心', name).is_success:
-                    self._claim_clicked = True
-                    return self.round_wait('已点击一键领取，等待领取结果', wait=1.0)
-        except Exception:
-            return self.round_fail('一键领取异常')
+        for name in ('一键领取', '一键领取宽框'):
+            if self.round_by_find_and_click_area(self.last_screenshot, '贝果-解算中心', name).is_success:
+                self._claim_clicked = True
+                return self.round_wait('已点击一键领取，等待领取结果', wait=1.0)
         return self.round_retry('等待识别一键领取', wait=0.4)
 
-    @node_from(from_name='一键领取', success=False)
+    @node_from(from_name='一键领取', success=False, status='等待识别一键领取')
+    @node_from(from_name='一键领取', success=False, status=BagelOperation.STATUS_TIMEOUT)
     @operation_node(name='跳过领取', screenshot_before_round=False)
     def skip_claim(self) -> OperationRoundResult:
+        if is_stop(self.ctx, self.previous_node.status):
+            return self.round_fail('人工结束')
         log.warning('贝果存盘：一键领取未完成（%s），跳过领取，继续管理存盘', self.previous_node.status)
         return self.round_success()
 
@@ -666,6 +685,14 @@ class BagelCraftDisk(BagelOperation):
     @node_from(from_name='领取出售收益', success=False)
     @operation_node(name='退出存盘出售模式', timeout_seconds=15)
     def leave_sale_mode(self) -> OperationRoundResult:
+        if is_stop(self.ctx, self.previous_node.status):
+            return self.round_fail('人工结束')
+        if self.previous_node.is_fail and self.previous_node.status not in (
+            self.STATUS_TIMEOUT, '等待重新核对出售预览', '等待出售预览新画面', '等待出售预览',
+            '等待出售收益刷新', '等待快速选择刷新', '等待出售预览刷新', '出售收益为零或无法识别',
+            '确认出售尚未亮起', '复核出售收益',
+        ):
+            return self.round_fail(self.previous_node.status)
         if not self.node_clicked and self.previous_node.is_fail:
             log.warning('贝果存盘：%s未完成（%s），退出本次出售', self.previous_node.name, self.previous_node.status)
         if self._gain_open():

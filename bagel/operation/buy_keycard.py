@@ -19,6 +19,7 @@ from .operation import (
     BagelOutOfRaidRetryableFailure,
     is_context_stopped,
     is_non_retryable_status,
+    is_stop,
 )
 
 if TYPE_CHECKING:
@@ -397,10 +398,18 @@ class BagelBuyKeycard(BagelOperation):
             return world
         if world.is_success:
             log.info('贝果买卡：在大世界画面，打开快捷手册进入主页面')
-            res = BagelOpenCompendium(self.ctx).execute()
-            self.screenshot()
+            operation = BagelOpenCompendium(self.ctx)
+            operation.reset_stage = '自动买卡提交前'
+            res = operation.execute()
+            if is_stop(self.ctx, res.status):
+                return self.round_fail('人工结束')
             if not res.success:
                 return self.round_by_op_result(res)
+            if res.status == self.STATUS_RESET_REQUIRED and isinstance(res.data, BagelOutOfRaidRetryableFailure):
+                return self.round_ui_failure(res.data.reason)
+            if res.status != '已到贝果入口' or res.data is not None:
+                return self.round_fail(f'快捷手册返回未知结果：{res.status}')
+            self.screenshot()
             return self.round_wait('等待主页面加载', wait=1.0)
 
         # 未知弹窗兜底：点击返回；区域缺失直接返回失败。
@@ -468,7 +477,7 @@ class BagelBuyKeycard(BagelOperation):
                 best_rect = item.rect
         return best_rect
 
-    @node_from(from_name='切换门卡专柜')
+    @node_from(from_name='切换门卡专柜', status='已切换门卡专柜')
     @node_from(from_name='处理购买结果并返回', status='购买下一个房间的房卡')
     @operation_node(name='查找并选择房卡', timeout_seconds=30)
     def find_and_select_card(self) -> OperationRoundResult:
@@ -502,7 +511,7 @@ class BagelBuyKeycard(BagelOperation):
             )
             return self.round_wait('向下滑动商品列表', wait=0.5)
 
-        return self.round_fail(f'在商店门卡专柜中未找到门禁卡「{self.room_name}」')
+        return self.round_ui_failure(f'在商店门卡专柜中未找到门禁卡「{self.room_name}」')
 
     @node_from(from_name='查找并选择房卡', status='已点击房卡')
     @operation_node(name='兑换确认弹窗', timeout_seconds=20, screenshot_before_round=False)
@@ -532,7 +541,7 @@ class BagelBuyKeycard(BagelOperation):
             if not self._dialog_open():
                 self._dialog_checks += 1
                 if self._dialog_checks > DIALOG_WAIT_MAX:
-                    return self.round_fail('未能呼出门禁卡兑换确认弹窗')
+                    return self.round_ui_failure('未能呼出门禁卡兑换确认弹窗')
                 return self.round_wait('等待兑换确认弹窗', wait=0.5)
             self._dialog_read_started = True
             reuse_frame = True
@@ -545,7 +554,7 @@ class BagelBuyKeycard(BagelOperation):
         if interrupted is not None:
             return interrupted
         if current is None:
-            return self.round_fail(error or f'无法确认「{self.room_name}」与兑换数量，请核对弹窗')
+            return self.round_ui_failure(error or f'无法确认「{self.room_name}」与兑换数量，请核对弹窗')
         if current > self.count:
             return self.round_fail(f'「{self.room_name}」兑换数量 {current} 张超过目标 {self.count} 张，请核对弹窗')
 
@@ -576,7 +585,7 @@ class BagelBuyKeycard(BagelOperation):
             if interrupted is not None:
                 return interrupted
             if current is None:
-                return self.round_fail(error or f'无法确认「{self.room_name}」与兑换数量，请核对弹窗')
+                return self.round_ui_failure(error or f'无法确认「{self.room_name}」与兑换数量，请核对弹窗')
             if current > self.count:
                 return self.round_fail(f'「{self.room_name}」兑换数量 {current} 张超过目标 {self.count} 张，请核对弹窗')
             if current != self.count:
@@ -709,9 +718,8 @@ class BagelBuyKeycard(BagelOperation):
             self._finish_checks += 1
             if self._finish_checks >= 3:
                 if dialog_open:
-                    log.error('兑换确认弹窗未能关闭，可能齿轮硬币不足或达到上限')
                     return self.round_fail(
-                        f'「{self.room_name}」兑换弹窗未关闭，可能齿轮硬币不足，请核对门禁卡和齿轮硬币',
+                        f'「{self.room_name}」兑换弹窗未关闭，兑换结果不明，请核对门禁卡和齿轮硬币',
                     )
                 return self._unknown_result()
             return self.round_wait('等待门禁卡兑换结果', wait=0.6)

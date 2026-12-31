@@ -47,12 +47,18 @@ from ..diag import diag
 from ..operation.close_search import BagelCloseSearch
 from ..operation.operation import (
     BagelOperation,
+    BagelRecoverableFailure,
     is_context_paused,
     is_context_stopped,
+    is_stop,
     release_flow_inputs,
 )
-from ..operation.organize_backpack import BagelOrganizeBackpack
-from ..operation.store import BagelStoreSafe
+from ..operation.organize_backpack import (
+    BagelOrganizeBackpack,
+    organize_completed,
+    organize_incomplete_reason,
+)
+from ..operation.store import BagelStoreSafe, store_completed
 from ..operation.unlock_safe import BagelUnlockSafe
 from ..screenshot import save_screenshot
 from ..stats import (
@@ -945,6 +951,8 @@ class BagelRouteWalker(BagelOperation):
         """
         self.fail_reason: str | None = None
         """装箱或关闭面板失败的原因；补读调查收益后按它结束本局。"""
+        self.search_interrupted = False
+        self.fail_image_path: str | None = None
         self.fail_screenshot: tuple[float, MatLike] | None = None
         """失败时的截图时间和截图；补读结束后恢复，现场截图仍是失败画面。"""
         self.fail_survey_started: float | None = None
@@ -995,6 +1003,8 @@ class BagelRouteWalker(BagelOperation):
             self.capture_stats.finish_round('其他', close=True)
             return blocked
         result = super()._execute_one_round()
+        if is_stop(self.ctx, result.status):
+            return result
         interrupted = self._take_foreground_interrupt()
         if interrupted is not None:
             return interrupted
@@ -1422,7 +1432,7 @@ class BagelRouteWalker(BagelOperation):
         if now - self.spawn_started_at > SPAWN_OBSERVE_SECONDS:
             reason = '定位失败' if self.spawn_last_match is None else self.spawn_last_match.describe()
             log.warning('贝果出生点识别：%.0f 秒内没有稳定结论（%s）', SPAWN_OBSERVE_SECONDS, reason)
-            return self.round_fail(self.STATUS_SPAWN_FAILED, data=reason)
+            return self.round_success(self.STATUS_SPAWN_FAILED, data=reason)
         candidates = self.spawn_candidates()
         position = self.locate_at_spawns(candidates)
         if position is None:
@@ -1442,9 +1452,9 @@ class BagelRouteWalker(BagelOperation):
                 '贝果出生点识别：位置 (%.0f,%.0f) 不在任何已登记出生点范围内',
                 position[0], position[1],
             )
-            return self.round_fail(self.STATUS_ANCHOR_MISS)
+            return self.round_success(self.STATUS_ANCHOR_MISS)
         if match.kind != SPAWN_HIT or match.spawn is None:
-            return self.round_fail(self.STATUS_SPAWN_FAILED, data=match.describe())
+            return self.round_success(self.STATUS_SPAWN_FAILED, data=match.describe())
         return self._start_route_at(match.spawn)
 
     def _pick_rally_route(self, spawn: BagelSpawnPoint) -> BagelRoute | OperationRoundResult:
@@ -1453,12 +1463,11 @@ class BagelRouteWalker(BagelOperation):
         actions = self.rally_map_modes.get(spawn.map_id, ())
         if not actions:
             log.info('贝果拉力模式：%s（%s）设为跳过，退出重开', spawn.map_id, spawn.name)
-            return self.round_fail(self.STATUS_ANCHOR_MISS)
+            return self.round_success(self.STATUS_ANCHOR_MISS)
         if RALLY_ACTION_RUN in actions:
             try:
                 route = self.store.active_route(spawn.spawn_id)
             except BagelRouteConfigError as error:
-                log.error('贝果出生点 %s 的路线配置无效：%s', spawn.name, error)
                 return self.round_fail(self.STATUS_CONFIG_INVALID, data=str(error))
             if route is not None:
                 self.keycard_room_id = None
@@ -1468,14 +1477,13 @@ class BagelRouteWalker(BagelOperation):
             try:
                 picked = self.store.pick_keycard_route(spawn.spawn_id, self.keycard_rooms)
             except BagelRouteConfigError as error:
-                log.error('贝果开房卡房间 %s 的路线配置无效：%s', '、'.join(self.keycard_rooms), error)
                 return self.round_fail(self.STATUS_CONFIG_INVALID, data=str(error))
             if picked is not None:
                 self.keycard_room_id, route = picked
                 log.info('贝果拉力模式：%s 选中开房卡房间 %s', spawn.name, self.keycard_room_id)
                 return route
         log.info('贝果拉力模式：%s（%s）在当前启用策略下没有可执行路线，退出重开', spawn.map_id, spawn.name)
-        return self.round_fail(self.STATUS_ANCHOR_MISS)
+        return self.round_success(self.STATUS_ANCHOR_MISS)
 
     def _room_anchor(self, route: BagelRoute) -> BagelSpawnPoint:
         """房间段试跑用的起点：所属房间的入口。
@@ -1520,23 +1528,21 @@ class BagelRouteWalker(BagelOperation):
             try:
                 picked = self.store.pick_keycard_route(spawn.spawn_id, self.keycard_rooms)
             except BagelRouteConfigError as error:
-                log.error('贝果开房卡房间 %s 的路线配置无效：%s', '、'.join(self.keycard_rooms), error)
                 return self.round_fail(self.STATUS_CONFIG_INVALID, data=str(error))
             if picked is None:
                 log.info('贝果出生点识别：%s 没有开启去可用房间 %s 的入口段',
                          spawn.name, '、'.join(self.keycard_rooms) or '（无）')
-                return self.round_fail(self.STATUS_ANCHOR_MISS)
+                return self.round_success(self.STATUS_ANCHOR_MISS)
             self.keycard_room_id, route = picked
             log.info('贝果开房卡：%s 选中房间 %s', spawn.name, self.keycard_room_id)
         else:
             try:
                 route = self.store.active_route(spawn.spawn_id)
             except BagelRouteConfigError as error:
-                log.error('贝果出生点 %s 的路线配置无效：%s', spawn.name, error)
                 return self.round_fail(self.STATUS_CONFIG_INVALID, data=str(error))
             if route is None:
                 log.info('贝果出生点识别：%s 没有开启的路线', spawn.name)
-                return self.round_fail(self.STATUS_ANCHOR_MISS)
+                return self.round_success(self.STATUS_ANCHOR_MISS)
         problem = check_route_start(route, spawn)
         if problem is not None:
             return self.round_fail(self.STATUS_CONFIG_INVALID, data=f'路线「{route.name}」{problem}')
@@ -1689,7 +1695,7 @@ class BagelRouteWalker(BagelOperation):
             self._release_forward()
             self.elevator_phase = None
             self._reset_elevator_enter()
-            return self.round_fail(self.STATUS_DEFEATED)
+            return self.round_success(self.STATUS_DEFEATED)
         if self.elevator_phase is None:
             # 首次进入本节点必须从「进门」阶段开始。之前漏了这一步，
             # phase 一直是 None，直接落到出梯阶段，「朝电梯走」整个没执行过。
@@ -1737,7 +1743,7 @@ class BagelRouteWalker(BagelOperation):
             self._release_forward()
             self.elevator_phase = None
             self._reset_elevator_enter()
-            return self.round_recoverable_fail(timeout)
+            return self.round_failed_run(timeout)
         if position is not None and distance is not None:
             angle = self.player_angle()
             if angle is not None:
@@ -1846,7 +1852,7 @@ class BagelRouteWalker(BagelOperation):
             self.elevator_phase = None
             self.elevator_since = None
             self.elevator_minimap_since = None
-            return self.round_recoverable_fail(
+            return self.round_failed_run(
                 f'出电梯后 {ELEVATOR_EXIT_STUCK_TIMEOUT:.0f} 秒仍没定位到下一点所在层',
             )
         if point.elevator_exit == ELEVATOR_EXIT_BACKWARD:
@@ -1921,11 +1927,31 @@ class BagelRouteWalker(BagelOperation):
         )
         result = op.execute()
         self._adopt_screenshot(op)
-        if result.success:
+        if is_stop(self.ctx, result.status):
+            return self.round_fail('人工结束')
+        if not result.success:
+            return self.round_by_op_result(result)
+        if result.status == BagelUnlockSafe.STATUS_UNLOCKED and result.data is None:
             return self.round_success('电子保险箱已解锁')
-        if result.status in (self.STATUS_DEFEATED, self.STATUS_NOT_FOREGROUND):
-            return self.round_fail(result.status)
-        return self.round_recoverable_fail(f'电子保险箱解锁失败：{result.status}')
+        if result.status == self.STATUS_ROUND_FAILED and isinstance(result.data, BagelRecoverableFailure):
+            self.search_interrupted = result.data.interrupted
+            return self.round_failed_run(f'电子保险箱解锁失败：{result.data.reason}', interrupted=self.search_interrupted)
+        return self._defeat_or_invalid(result, '电子保险箱解锁')
+
+    def _defeat_or_invalid(self, result: OperationResult, stage: str) -> OperationRoundResult:
+        """仅明确的阵亡结论能结束本局，其他未识别的成功一律停机。"""
+        if result.status == self.STATUS_DEFEATED and (result.data is None or isinstance(result.data, str)):
+            return self.round_success(self.STATUS_DEFEATED, data=result.data)
+        return self.round_fail(f'{stage}返回未知结果：{result.status}', data=result.data)
+
+    def _check_close_result(self, result: OperationResult) -> OperationRoundResult | None:
+        if is_stop(self.ctx, result.status):
+            return self.round_fail('人工结束')
+        if not result.success:
+            return self.round_by_op_result(result)
+        if result.status == BagelCloseSearch.STATUS_DONE and result.data is None:
+            return None
+        return self._defeat_or_invalid(result, '关闭面板')
 
     def _sync_op_recovery_frame(self, op: BagelOperation) -> None:
         """失焦恢复后同步子操作的旧帧门槛，避免恢复前旧帧被当作新帧。"""
@@ -1992,7 +2018,7 @@ class BagelRouteWalker(BagelOperation):
             self.input_worker.release_interact()
             if self.mechanical_retried:
                 self._reset_point_state()
-                return self.round_recoverable_fail('机械保险箱长按F超时')
+                return self.round_failed_run('机械保险箱长按F超时')
             self.mechanical_retried = True
             self.mechanical_hold_until = None
             return self.round_wait('长按F超时，释放后重试', wait=0.3)
@@ -2077,7 +2103,7 @@ class BagelRouteWalker(BagelOperation):
             if self.card_pressed:
                 return self._card_spent(now, text)
             log.info('贝果刷卡处还没长按就显示持卡数为 0：%s', text)
-            return self.round_fail(self.STATUS_KEYCARD_MISSING, data=text)
+            return self.round_success(self.STATUS_KEYCARD_MISSING, data=text)
         if count is not None and count <= self.keycard_reserve:
             self._release_forward()
             self.card_observed_count = count
@@ -2087,14 +2113,14 @@ class BagelRouteWalker(BagelOperation):
                     count, self.keycard_reserve, text,
                 )
                 self._reset_point_state()
-                return self.round_recoverable_fail(
+                return self.round_failed_run(
                     f'刷卡后持卡数仅剩 {count} 张（保留 {self.keycard_reserve} 张），门是否刷开不明',
                 )
             log.info(
                 '贝果刷卡处持卡数 %s 不多于保留张数 %s，放弃刷卡：%s',
                 count, self.keycard_reserve, text,
             )
-            return self.round_fail(self.STATUS_KEYCARD_MISSING, data=text)
+            return self.round_success(self.STATUS_KEYCARD_MISSING, data=text)
         if (
             count is None
             and self.keycard_reserve > 0
@@ -2112,7 +2138,7 @@ class BagelRouteWalker(BagelOperation):
                 '贝果刷卡处 %.1f 秒内未读清持卡数且入场前库存未知（保留 %s 张），放弃刷卡：%s',
                 CARD_COUNT_READ_SECONDS, self.keycard_reserve, text,
             )
-            return self.round_recoverable_fail(
+            return self.round_failed_run(
                 f'刷卡处未能读清持卡数，为保留 {self.keycard_reserve} 张门禁卡放弃刷卡',
             )
         waiting = self._prepare_interaction('card_reader')
@@ -2169,7 +2195,7 @@ class BagelRouteWalker(BagelOperation):
         self.card_hold_title = ''
         if self.card_retried:
             self._reset_point_state()
-            return self.round_recoverable_fail('刷卡处长按F超时')
+            return self.round_failed_run('刷卡处长按F超时')
         self.card_retried = True
         return self.round_wait('刷卡长按超时，释放后重按', wait=0.3)
 
@@ -2224,9 +2250,9 @@ class BagelRouteWalker(BagelOperation):
             return self.round_wait('长按过后计数为 0，等刷卡提示消失', wait=0.2)
         if self.card_seen_loaded:
             self._reset_point_state()
-            return self.round_recoverable_fail(f'刷卡后计数为 0，但提示 {CARD_SPENT_WAIT_SECONDS:.0f} 秒没消失，门是否刷开不明')
+            return self.round_failed_run(f'刷卡后计数为 0，但提示 {CARD_SPENT_WAIT_SECONDS:.0f} 秒没消失，门是否刷开不明')
         log.info('贝果刷卡：长按过后计数为 0，提示一直在，本点没读到过非 0 计数，按没带卡处理：%s', text)
-        return self.round_fail(self.STATUS_KEYCARD_MISSING, data=text)
+        return self.round_success(self.STATUS_KEYCARD_MISSING, data=text)
 
     def _card_hold_lost(self, now: float, elapsed: float) -> OperationRoundResult | None:
         """长按中刷卡条目与选中框一起消失：在满 ``CARD_HOLD_MIN_SECONDS`` 前开始消失就没刷上。
@@ -2259,7 +2285,7 @@ class BagelRouteWalker(BagelOperation):
         self.card_hold_lost_count += 1
         if self.card_hold_lost_count > CARD_HOLD_LOST_LIMIT:
             self._reset_point_state()
-            return self.round_recoverable_fail('刷卡长按中刷卡提示反复消失，门没刷开')
+            return self.round_failed_run('刷卡长按中刷卡提示反复消失，门没刷开')
         self.current_kind = None
         if self.card_probe_step is None:
             self.card_probe_step = 0
@@ -2293,7 +2319,7 @@ class BagelRouteWalker(BagelOperation):
                 self.card_verify_since = None
                 if self.card_retried:
                     self._reset_point_state()
-                    return self.round_recoverable_fail('刷卡重按后刷卡条目仍处于选中状态，门没刷开')
+                    return self.round_failed_run('刷卡重按后刷卡条目仍处于选中状态，门没刷开')
                 self.card_retried = True
                 log.info('贝果刷卡松手 %.1f 秒后刷卡条目仍处于选中状态，判定没刷上，重按：%s',
                          now - released_at, text)
@@ -2321,7 +2347,7 @@ class BagelRouteWalker(BagelOperation):
         step = self.card_probe_step or 0
         if step >= len(CARD_PROBE_SEQUENCE):
             self._reset_point_state()
-            return self.round_recoverable_fail('房卡门附近左右试探后仍没有刷卡提示')
+            return self.round_failed_run('房卡门附近左右试探后仍没有刷卡提示')
         direction = CARD_PROBE_SEQUENCE[step]
         self.card_probe_step = step + 1
         self.input_worker.side_step(direction, CARD_PROBE_STEP_SECONDS)
@@ -2460,7 +2486,7 @@ class BagelRouteWalker(BagelOperation):
         if self.select_since is None:
             self.select_since = now
         if now - self.select_since >= SELECT_TIMEOUT:
-            return self.round_recoverable_fail(f'无法稳定选中目标 {kind}')
+            return self.round_failed_run(f'无法稳定选中目标 {kind}')
         pickup = self._try_pickup()
         if pickup is not None:
             return pickup
@@ -2568,8 +2594,9 @@ class BagelRouteWalker(BagelOperation):
             result = op.execute()
             self._adopt_screenshot(op)
             self.pickup_pending = False
-            if not result.success:
-                return self.round_recoverable_fail(f'关闭拾取时误开的面板失败：{result.status}')
+            failure = self._check_close_result(result)
+            if failure is not None:
+                return failure
             return self.round_wait('已关闭拾取时误开的面板', wait=0.1)
         if self._has('大保险解锁提示'):
             self._release_forward()
@@ -2638,8 +2665,8 @@ class BagelRouteWalker(BagelOperation):
         )
         left = [row.text for row in rows if row.kind == 'pickup']
         if left:
-            path = save_screenshot(self.ctx, self.last_screenshot, 'BagelPickupLeft')
-            log.info('贝果拾取：现场还剩 %s 条拾取物没捡，截图 %s', len(left), path)
+            save_screenshot(self.ctx, self.last_screenshot, 'BagelPickupLeft')
+            log.info('贝果拾取：现场还剩 %s 条拾取物没捡', len(left))
 
     def _press_f(self, kind: str) -> OperationRoundResult:
         """普通容器和门点按 F。
@@ -2667,7 +2694,7 @@ class BagelRouteWalker(BagelOperation):
         if self.press_f_taps >= PRESS_F_MAX_TAPS:
             log.info('贝果第 %s 点（%s）点按 F %s 次后提示仍在，判本局失败', self.cursor + 1, kind, self.press_f_taps)
             self._reset_point_state()
-            return self.round_recoverable_fail('点按F后提示一直不消失')
+            return self.round_failed_run('点按F后提示一直不消失')
         waiting = self._prepare_interaction(kind)
         if waiting is not None:
             return waiting
@@ -2725,11 +2752,22 @@ class BagelRouteWalker(BagelOperation):
             auction_card_capped=self.auction_card_capped,
         )
         result = op.execute()
-        if result.success:
-            self.carried_auction_gold_card = op.carried_auction_gold_card
         self._adopt_screenshot(op)
+        self._last_result_centers = ()
+        if is_stop(self.ctx, result.status):
+            return self.round_fail('人工结束')
+        if not result.success and result.status == self.STATUS_TIMEOUT:
+            return self._fail_after_survey(f'入箱失败：{result.status}')
+        if not result.success:
+            return self.round_by_op_result(result)
+        if result.status == self.STATUS_ROUND_FAILED and isinstance(result.data, BagelRecoverableFailure):
+            self.search_interrupted = result.data.interrupted
+            return self._fail_after_survey(f'入箱失败：{result.data.reason}')
+        if not store_completed(result):
+            return self._defeat_or_invalid(result, '收集入箱')
+        self.carried_auction_gold_card = op.carried_auction_gold_card
         self._pick_all_sent_at = None
-        self._low_yield_skipped = result.success and result.status == BagelStoreSafe.STATUS_LOW_YIELD
+        self._low_yield_skipped = result.status == BagelStoreSafe.STATUS_LOW_YIELD
         self._container_low_yield = self._low_yield_skipped
         if self._low_yield_skipped and self._current_point() is not None and self._is_last_container():
             self._skipped_tail_row = self._target_row
@@ -2737,13 +2775,8 @@ class BagelRouteWalker(BagelOperation):
                 log.info('贝果低出货：路线最后一个容器「%s」已跳过，路线末尾不再打开', self._target_row.text)
         if op.safe_capacity is not None:
             self.safe_capacity = op.safe_capacity
-        if result.success:
-            self._last_result_centers = op.result_centers
-            return self.round_success('已入箱')
-        self._last_result_centers = ()
-        if result.status == self.STATUS_DEFEATED:
-            return self.round_fail(self.STATUS_DEFEATED)
-        return self._fail_after_survey(f'入箱失败：{result.status}')
+        self._last_result_centers = op.result_centers
+        return self.round_success('已入箱')
 
     def _low_yield_max(self) -> int | None:
         """当前路线点的出货格数上限；开关关闭、路线末尾现场交互或类型不在规则表里时为 None。"""
@@ -2819,38 +2852,45 @@ class BagelRouteWalker(BagelOperation):
             auction_card_capped=self.auction_card_capped,
         )
         result = op.execute()
-        if result.success:
-            self.carried_auction_gold_card = op.carried_auction_gold_card
         self._adopt_screenshot(op)
-        if result.status == self.STATUS_DEFEATED:
-            return self.round_fail(self.STATUS_DEFEATED)
-        if result.success:
-            self.organized_at_ground_presses = self.ground_pickup_presses
-            # 带低优先级限制的中途整理会把这些物品留在背包，不清平 organized_at_presses，
-            # 让最后一个容器或退出前兜底仍能再做一次不带限制的整理、把空位填满。
-            deferred = not is_last and (bool(low_priority) or self.auction_card_capped)
-            if not deferred:
-                self.organized_at_presses = self.pickup_presses
-            return self.round_success('容器内背包整理完成')
-        log.warning('贝果容器内整理背包未完成：%s；留待退出前处理', result.status)
-        return self.round_success('容器内整理跳过')
+        if is_stop(self.ctx, result.status):
+            return self.round_fail('人工结束')
+        reason = organize_incomplete_reason(result)
+        if reason:
+            log.warning('贝果容器内整理跳过：%s，退出前再整理', reason)
+            return self.round_success('容器内整理跳过')
+        if not result.success:
+            return self.round_by_op_result(result)
+        if not organize_completed(result):
+            return self._defeat_or_invalid(result, '容器内整理')
+        self.carried_auction_gold_card = op.carried_auction_gold_card
+        self.organized_at_ground_presses = self.ground_pickup_presses
+        # 带低优先级限制的中途整理会把这些物品留在背包，不清平 organized_at_presses，
+        # 让最后一个容器或退出前兜底仍能再做一次不带限制的整理、把空位填满。
+        deferred = not is_last and (bool(low_priority) or self.auction_card_capped)
+        if not deferred:
+            self.organized_at_presses = self.pickup_presses
+        return self.round_success('容器内背包整理完成')
 
-    @node_from(from_name='容器内整理背包')
+    @node_from(from_name='容器内整理背包', status='无需容器内整理')
+    @node_from(from_name='容器内整理背包', status='容器内整理跳过')
+    @node_from(from_name='容器内整理背包', status='容器内背包整理完成')
     @operation_node(name='关闭面板')
     def close_panel(self) -> OperationRoundResult:
         """关闭搜查面板并确认回到局内。"""
         op = BagelCloseSearch(self.ctx)
         result = op.execute()
         self._adopt_screenshot(op)
-        if result.success:
-            survey = self._read_hud_survey()
-            if survey is not None:
-                self.survey_value = survey
-            self._record_container(survey)
-            return self.round_success('已关闭面板')
-        if result.status == self.STATUS_DEFEATED:
-            return self.round_fail(self.STATUS_DEFEATED)
-        return self._fail_after_survey(f'关闭面板失败：{result.status}')
+        failure = self._check_close_result(result)
+        if failure is not None:
+            if failure.is_fail and failure.status == self.STATUS_TIMEOUT:
+                return self._fail_after_survey(f'关闭面板失败：{failure.status}')
+            return failure
+        survey = self._read_hud_survey()
+        if survey is not None:
+            self.survey_value = survey
+        self._record_container(survey)
+        return self.round_success('已关闭面板')
 
     def _fail_after_survey(self, reason: str) -> OperationRoundResult:
         """记下失败原因和失败画面，先补读调查收益，再按原因结束本局。
@@ -2860,6 +2900,9 @@ class BagelRouteWalker(BagelOperation):
         """
         log.info('贝果%s；先补读调查收益，再结束本局', reason)
         self.fail_reason = reason
+        # 补读会刷新本轮截图，先记住入箱核验时已经保存的原帧。
+        if getattr(self, 'failure_image', None):
+            self.fail_image_path = str(self.failure_image)
         if self.last_screenshot is not None:
             self.fail_screenshot = (self.last_screenshot_time, self.last_screenshot)
         return self.round_fail(self.STATUS_FAIL_SURVEY)
@@ -2911,8 +2954,8 @@ class BagelRouteWalker(BagelOperation):
         if self.fail_screenshot is not None:
             self.last_screenshot_time, self.last_screenshot = self.fail_screenshot
         if defeated:
-            return self.round_fail(self.STATUS_DEFEATED, data=self.fail_reason)
-        return self.round_recoverable_fail(self.fail_reason or self.STATUS_FAIL_SURVEY)
+            return self.round_success(self.STATUS_DEFEATED, data=self.fail_reason)
+        return self.round_failed_run(self.fail_reason or self.STATUS_FAIL_SURVEY, interrupted=self.search_interrupted)
 
     @node_from(from_name='按类型交互', status='已完成')
     @node_from(from_name='现场交互', status='已完成')
@@ -2963,7 +3006,7 @@ class BagelRouteWalker(BagelOperation):
             # 恢复定位后再接着走。判失败要等满 10 秒，给降级搜索留时间。
             self._release_forward()
             if self.is_bagel_result():
-                return self.round_fail(self.STATUS_DEFEATED)
+                return self.round_success(self.STATUS_DEFEATED)
             hud = self._check_hud(force=True)
             if hud is not None:
                 return hud
@@ -2982,7 +3025,7 @@ class BagelRouteWalker(BagelOperation):
                 if nudge is not None:
                     return nudge
                 return self.round_wait('定位丢失，停下等待', wait=0.1)
-            return self.round_recoverable_fail(
+            return self.round_failed_run(
                 f'连续 {LOCATE_FAIL_SECONDS:.0f}s 定位失败，停止移动',
             )
         self.locate_misses = 0
@@ -3312,7 +3355,7 @@ class BagelRouteWalker(BagelOperation):
             self.angle_miss_since = self._route_time()
         missed = self._route_time() - self.angle_miss_since
         if missed >= ANGLE_FAIL_SECONDS:
-            return self.round_recoverable_fail(
+            return self.round_failed_run(
                 f'连续 {ANGLE_FAIL_SECONDS:.0f}s 识别不到镜头朝向，停止移动',
             )
         self.input_worker.submit_turn(None)
@@ -3758,7 +3801,7 @@ class BagelRouteWalker(BagelOperation):
             '贝果第 %s 点前方有能量屏障挡路（青色占比 %.3f），位置 %s，本局退出重开',
             self.cursor + 1, ratio, self.last_position,
         )
-        return self.round_recoverable_fail('前方有能量屏障挡路')
+        return self.round_failed_run('前方有能量屏障挡路')
 
     def _blocked(self, reason: str) -> OperationRoundResult:
         """当前点走不通：先退回上一个点再重走，次数用完或退回途中受阻才判失败。
@@ -3800,7 +3843,7 @@ class BagelRouteWalker(BagelOperation):
             reason = f'{reason}（已退回重走 {self.retreats} 次）'
         if optional:
             return self._skip_point(reason)
-        return self.round_recoverable_fail(reason)
+        return self.round_failed_run(reason)
 
     def _retreat(self, position: tuple[float, float]) -> OperationRoundResult:
         """朝上一个点的坐标走，站准（或到时限）后回到当前点重走。"""
@@ -3880,7 +3923,7 @@ class BagelRouteWalker(BagelOperation):
             if optional:
                 return self._skip_point(f'超时 {limit:g}s')
             self._release_forward()
-            return self.round_recoverable_fail(
+            return self.round_failed_run(
                 f'第 {self.cursor + 1} 点（{KIND_LABELS.get(point.kind, point.kind)}）超时 {limit:.0f}s',
             )
         return None
@@ -3914,7 +3957,7 @@ class BagelRouteWalker(BagelOperation):
             ).is_success
         if paused:
             self._release_forward()
-            return self.round_recoverable_fail('移动中打开了暂停菜单')
+            return self.round_failed_run('移动中打开了暂停菜单')
         return None
 
     def _fail_if_action_limit(self) -> OperationRoundResult | None:
@@ -3926,7 +3969,7 @@ class BagelRouteWalker(BagelOperation):
         if optional:
             return self._skip_point(f'单点输入达到上限 {limit} 次')
         self._release_forward()
-        return self.round_recoverable_fail('单点输入达到上限')
+        return self.round_failed_run('单点输入达到上限')
 
     def _current_point(self) -> BagelRoutePoint | None:
         """当前路线游标处的点；还没确定路线时返回 None。"""
@@ -4119,10 +4162,6 @@ class BagelRouteWalker(BagelOperation):
         if self._lost_focus_since is None:
             self.input_worker.set_turn_paused(False)
         super().handle_resume()
-
-    def is_failure_scene(self, result: OperationResult) -> bool:
-        """出生点没有可执行路线是正常的退出重开，不存图也不报错。"""
-        return super().is_failure_scene(result) and result.status != self.STATUS_ANCHOR_MISS
 
     def execute(self) -> OperationResult:
         """初始化失败时框架不调用 ``after_operation_done``，这里兜底停掉输入线程。"""

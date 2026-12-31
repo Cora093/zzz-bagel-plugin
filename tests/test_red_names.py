@@ -204,7 +204,7 @@ def test_failure_with_deposit_and_no_ledger_keeps_outcome() -> None:
     app._record_auction_settlement = Mock()
     with patch('bagel.app.BagelSettleWarehouse') as create:
         op = create.return_value
-        op.execute.return_value = OperationResult(True, '已入仓')
+        op.execute.return_value = OperationResult(True, '已入仓并清空安全箱', {})
         op.red_names = ('《苦情慢歌》',)
         op.red_names_attempted = True
         assert app._settle_warehouse().success
