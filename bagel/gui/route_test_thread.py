@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from copy import copy
 from pathlib import Path
 from threading import Event, Lock
@@ -177,7 +178,7 @@ class BagelRouteTestThread(QThread):
             trial_ctx.run_context = self._state
             trial_ctx.controller = _TrialController(self.ctx.controller, self._state, self.session)
             walker = BagelRouteWalker(trial_ctx, route_ref=self.route_ref, map_layers=layers, store=self.store)
-            walker.confirm_action = self._confirm_action
+            walker.confirm_action = lambda kind: self._confirm_action(kind, walker.confirmation_current)
             result = self._run_with_state(walker, {item.name: item.image_path for item in layers})
             stopped = self._state.is_context_stop
         except ValueError as error:
@@ -220,13 +221,16 @@ class BagelRouteTestThread(QThread):
             reporter.request_stop()
             reporter.wait()
 
-    def _confirm_action(self, kind: str) -> bool:
+    def _confirm_action(self, kind: str, current: Callable[[], bool]) -> bool | None:
         def stopped() -> bool:
             return self._stop_requested.is_set() or self._state.is_context_stop
 
-        if not self.session or not self.session.request(kind, stopped):
+        answer = self.session.request(kind, stopped, current) if self.session else False
+        if answer is False:
             self._stop_requested.set()
             return False
+        if answer is None or not current():
+            return None
         return self._activate_game() and not stopped() and self.session.can_input()
 
     def stop(self) -> None:

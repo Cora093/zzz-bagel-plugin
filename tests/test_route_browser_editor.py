@@ -316,6 +316,21 @@ def test_broken_chain_confirmation(guard_editor, missing):
     assert again and again['needs_confirmation']
 
 
+def test_stale_trial_rejection(guard_editor, monkeypatch):
+    from bagel.gui.trial_session import TrialSession
+
+    trial = TrialSession(Mock(), {})
+    stop = Mock()
+    monkeypatch.setattr(guard_editor, '_trial', trial)
+    monkeypatch.setattr(guard_editor, '_stop_test', stop)
+    result = guard_editor.execute_command('trial_confirm', {
+        'run_id': trial.run_id, 'request_id': 'old', 'confirmed': False,
+    })
+    assert not result['ok'] and result['data'] == {'stale': True}
+    assert trial.can_input()
+    stop.assert_not_called()
+
+
 def test_isolated_trial(guard_editor, monkeypatch):
     from bagel.gui.route_test_thread import BagelRouteTestThread
     from bagel.route.route_model import BagelRouteRef

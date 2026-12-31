@@ -204,6 +204,7 @@
   {"layer": "雅努斯幻境/Custom2_2", "kind": "crates", "status": "normal", "x": 808, "y": 430},
   {"layer": "雅努斯幻境/Custom2_2", "kind": "crates", "status": "normal", "x": 778, "y": 447},
   {"layer": "雅努斯幻境/Custom2_2", "kind": "crates", "status": "normal", "x": 816, "y": 447},
+  {"layer": "雅努斯幻境/Custom2_2", "kind": "luggage", "status": "rotating", "x": 905, "y": 411},
   {"layer": "雅努斯幻境/Custom2_2", "kind": "luggage", "status": "normal", "x": 791, "y": 438},
   {"layer": "雅努斯幻境/Custom2_2", "kind": "luggage", "status": "normal", "x": 783, "y": 440},
   {"layer": "雅努斯幻境/Custom3_1", "kind": "briefcase", "status": "normal", "x": 300, "y": 414},
@@ -252,6 +253,5 @@
   {"layer": "雅努斯幻境/Custom4_2", "kind": "electronic", "status": "normal", "x": 269, "y": 1351},
   {"layer": "雅努斯幻境/Custom4_2", "kind": "electronic", "status": "rotating", "x": 221, "y": 1372},
   {"layer": "雅努斯幻境/Custom4_2", "kind": "luggage", "status": "normal", "x": 272, "y": 1339},
-  {"layer": "雅努斯幻境/Custom4_2", "kind": "mechanical", "status": "normal", "x": 287, "y": 1352},
-  {"layer": "雅努斯幻境/Custom2_2", "kind": "luggage", "status": "rotating", "x": 905, "y": 411}
+  {"layer": "雅努斯幻境/Custom4_2", "kind": "mechanical", "status": "normal", "x": 287, "y": 1352}
 ]

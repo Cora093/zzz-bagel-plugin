@@ -17,6 +17,10 @@ ACTION_NAMES = {
 }
 
 
+class StaleTrialRequest(ValueError):
+    """失效答复只影响旧请求，网页不能据此停止新的确认。"""
+
+
 class TrialSession:
     def __init__(self, publish: Callable, ref: dict) -> None:
         self.run_id = uuid4().hex
@@ -26,6 +30,7 @@ class TrialSession:
         self._phase = 'running'
         self._deadline = monotonic() + HEARTBEAT_TIMEOUT
         self._pending = None
+        self._current: Callable[[], bool] | None = None
         self._logs = deque(maxlen=100)
         self._seq = 0
         self._progress = None
@@ -96,8 +101,10 @@ class TrialSession:
                 type(confirmed) is not bool
                 or not self._pending
                 or request_id != self._pending['request_id']
+                or self._current is None
+                or not self._current()
             ):
-                raise ValueError('确认请求无效或已处理')
+                raise StaleTrialRequest('确认请求无效或已处理')
             if not confirmed:
                 self.finish('cancelled', '已取消本次试跑')
                 return
@@ -106,10 +113,16 @@ class TrialSession:
             self._condition.notify_all()
             self.log('已确认本次操作')
 
-    def request(self, kind: str, stopped: Callable[[], bool]) -> bool:
+    def request(
+        self, kind: str, stopped: Callable[[], bool], current: Callable[[], bool] = lambda: True,
+    ) -> bool | None:
+        """返回 None 表示中断后需重新确认，False 表示结束试跑。"""
         with self._condition:
             if self._phase != 'running' or stopped() or self.expired():
                 return False
+            if not current():
+                return None
+            self._current = current
             message = f'是否允许本次{ACTION_NAMES[kind]}？'
             self._phase = 'waiting'
             self._pending = {
@@ -118,6 +131,12 @@ class TrialSession:
                 'message': message,
             }
             self.log(message)
-            while self._pending and not stopped() and not self.expired():
+            while self._pending and current() and not stopped() and not self.expired():
                 self._condition.wait(timeout=POLL_MS / 1000)
+            self._current = None
+            if self._phase == 'waiting' and not current():
+                self._pending = None
+                self._phase = 'running'
+                self.log('操作已中断，恢复后请重新确认')
+                return None
             return self._phase == 'running' and not stopped() and not self.expired()

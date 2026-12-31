@@ -15,7 +15,7 @@ from bagel.route.route_pack import (
     preview_pack,
     validate_pack,
 )
-from bagel.route.route_presets import PRIVATE_KEYS, PresetStore
+from bagel.route.route_presets import PRIVATE_KEYS, BagelPresetManager, PresetStore
 from bagel.route.route_schema import digest
 from bagel.route.route_stats import route_version
 from bagel.route.route_store import BagelRouteStore
@@ -721,6 +721,124 @@ def test_broken_chain_name(store, tmp_path, same_id):
     restored = store.load_assets().chains
     assert sorted(c['name'] for c in restored) == ['  旧链  ', '旧链_1']
     assert {c['id'] for c in restored} == {'chain', 'chain_1' if same_id else 'backup'}
+
+
+@pytest.mark.parametrize('missing', [True, False])
+def test_reserved_route_import(store, empty_work_dir, missing):
+    config = BagelConfig(0, 'alpha')
+    owner = store.for_config(config)
+    other = store.for_config(BagelConfig(1, 'beta'))
+    route = owner.copy_route(BagelRouteRef('default', '录像店-默认'), '自定义录像店')
+    raw = export_pack(owner, [route.ref], pack_id='video', name='录像店')
+    raw = edit_pack(raw, lambda d: d['payload']['routes'][0]['points'][-1].update(x=500))
+    assert not preview_pack(other, raw)['affected_active']
+    owner.set_active_route(route.spawn_id, route.ref)
+    path = owner._route_path(route.ref)
+    if missing:
+        path.unlink()
+    else:
+        manager = BagelPresetManager(config, owner)
+        manager.apply(manager.choices()['presets'][1]['id'])
+        assert owner.load_catalog().active_ref(route.spawn_id) != route.ref
+    before = {p: p.read_bytes() for p in store.data_dir.rglob('*') if p.is_file()}
+    preview = preview_pack(other, raw)
+    assert preview['needs_choice']
+    assert route.ref.to_dict() in [item['ref'] for item in preview['affected_active']]
+    with pytest.raises(ValueError, match='启用|自由配置'):
+        import_pack(other, raw, conflict='overwrite')
+    assert not import_pack(other, raw, conflict='skip')
+    assert before == {p: p.read_bytes() for p in store.data_dir.rglob('*') if p.is_file()}
+    copy = import_pack(other, raw).id_map[route.ref]
+    assert copy != route.ref and other.load_route(copy).points[-1].x == 500
+    if missing:
+        assert not path.exists()
+    else:
+        manager.apply(None)
+        assert owner.active_route(route.spawn_id).points == route.points
+
+
+def test_reserved_missing_chain_import(store, empty_work_dir):
+    owner = store.for_config(BagelConfig(0, 'alpha'))
+    other = store.for_config(BagelConfig(1, 'beta'))
+    _, _, first, last = make_chain(owner)
+    ref = BagelRouteRef('custom', 'chain', 'chain')
+    raw = export_pack(owner, [ref], pack_id='saved', name='完整链')
+    owner.set_active_route(first.spawn_id, ref)
+    owner.chains_path.unlink()
+    for part in (first, last):
+        owner._route_path(part.ref).unlink()
+    assert preview_pack(other, raw)['needs_choice']
+    with pytest.raises(ValueError, match='启用'):
+        import_pack(other, raw, conflict='overwrite')
+    copy = import_pack(other, raw)
+    assert copy.id_map[ref] != ref
+    assert owner.load_assets().resolve(ref) is None
+    assert other.load_assets().resolve(copy.id_map[ref])
+
+
+def test_reserved_snapshot_chain_dependencies(store, empty_work_dir):
+    config = BagelConfig(0, 'alpha')
+    owner = store.for_config(config)
+    other = store.for_config(BagelConfig(1, 'beta'))
+    _, _, first, last = make_chain(owner)
+    ref = BagelRouteRef('custom', 'chain', 'chain')
+    raw = export_pack(owner, [ref], pack_id='snapshot', name='自由配置')
+    owner.set_active_route(first.spawn_id, ref)
+    manager = BagelPresetManager(config, owner)
+    manager.apply(manager.choices()['presets'][1]['id'])
+    path = owner._route_path(last.ref)
+    original = path.read_bytes()
+    path.unlink()
+    segment = export_pack(owner, [first.ref], pack_id='segment', name='共用段')
+    for package in (segment, raw):
+        preview = preview_pack(other, package)
+        assert ref.to_dict() in [item['ref'] for item in preview['affected_active']]
+        with pytest.raises(ValueError, match='自由配置'):
+            import_pack(other, package, conflict='overwrite')
+    copy = import_pack(other, raw)
+    assert all(copy.id_map[key] != key for key in (first.ref, last.ref, ref))
+    deps = other.load_assets().chain_dependencies[copy.id_map[ref]]
+    assert deps.segments == {copy.id_map[first.ref], copy.id_map[last.ref]}
+    assert not path.exists()
+    path.write_bytes(original)
+    manager.apply(None)
+    assert owner.load_catalog().active_ref(first.spawn_id) == ref
+
+
+def test_import_damaged_snapshot(store, empty_work_dir):
+    owner = store.for_config(BagelConfig(0, 'alpha'))
+    other = store.for_config(BagelConfig(1, 'beta'))
+    route = owner.copy_route(BagelRouteRef('default', '录像店-默认'), '录像店副本')
+    raw = export_pack(owner, [route.ref], pack_id='video', name='录像店')
+    path = owner._route_path(route.ref)
+    path.unlink()
+    presets = owner.settings_path.with_name('presets.yml')
+    presets.write_bytes(b'free_mode_snapshot: [')
+    assert preview_pack(other, raw)['active_error']
+    with pytest.raises(ValueError, match='无法检查'):
+        import_pack(other, raw, conflict='overwrite')
+    assert import_pack(other, raw, conflict='skip').skipped == [route.ref]
+    assert import_pack(other, raw).id_map[route.ref] != route.ref
+    assert not path.exists() and presets.read_bytes() == b'free_mode_snapshot: ['
+
+
+def test_import_rechecks_after_preview(store, empty_work_dir):
+    owner = store.for_config(BagelConfig(0, 'alpha'))
+    other = store.for_config(BagelConfig(1, 'beta'))
+    route = owner.copy_route(BagelRouteRef('default', '录像店-默认'), '录像店副本')
+    raw = export_pack(owner, [route.ref], pack_id='video', name='录像店')
+    raw = edit_pack(raw, lambda d: d['payload']['routes'][0]['points'][-1].update(x=500))
+    path = owner._route_path(route.ref)
+    before = path.read_bytes()
+    assert not preview_pack(other, raw)['affected_active']
+    assert path.read_bytes() == before
+    owner.set_active_route(route.spawn_id, route.ref)
+    with pytest.raises(ValueError, match='启用'):
+        import_pack(other, raw, conflict='overwrite')
+    assert path.read_bytes() == before
+    owner.set_active_route(route.spawn_id, None)
+    assert import_pack(other, raw, conflict='overwrite').overwritten == [route.ref]
+    assert owner.load_route(route.ref).points[-1].x == 500
 
 
 def test_pack_guards(store):

@@ -38,7 +38,9 @@ function confirmSpend(pending) {
     if (request !== request_id || run_id !== owned) return;
     closeModal();
     const result = await call('trial_confirm',{run_id,request_id,confirmed});
-    if (!result.ok && run_id === owned) await call('test_stop',{run_id});
+    if (!result.ok && !result.data?.stale && run_id === owned && request === request_id) {
+      await call('test_stop',{run_id});
+    }
   };
   $('reject').onclick = $('modal').firstChild.onclick = () => decide(false);
   $('modal').oncancel = e => { e.preventDefault(); decide(false); };

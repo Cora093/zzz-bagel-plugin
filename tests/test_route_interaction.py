@@ -1478,6 +1478,85 @@ def _start_card_hold(scene: Scene, row: PromptRow = READER, base: float = 100.0)
     return walker
 
 
+@pytest.mark.parametrize('interrupt', ['pause', 'focus'])
+@pytest.mark.parametrize('pending', [False, True])
+def test_trial_card_interrupt(scene: Scene, interrupt, pending):
+    walker = scene.walker
+    scene.target(KEYCARD_DOOR)
+    walker._enter_point(0, 0)
+    walker.current_kind = 'card_reader'
+    walker.trial_route = walker.routes[0]
+
+    def reset():
+        if interrupt == 'pause':
+            walker.handle_pause()
+            walker.handle_resume()
+        else:
+            walker._reset_after_foreground_recovery()
+
+    def confirm(kind):
+        assert kind == 'card_reader'
+        if pending and walker.confirm_action.call_count == 1:
+            reset()
+        return True
+
+    walker.confirm_action = Mock(side_effect=confirm)
+    for step in range(10):
+        scene.show(100 + step * 0.25, READER)
+        walker._hold_card_reader()
+        if walker.confirm_action.called:
+            break
+    walker.confirm_action.assert_called_once()
+    if not pending:
+        reset()
+    for step in range(10):
+        scene.show(103 + step * 0.25, READER)
+        walker._hold_card_reader()
+        scene.worker.hold_interact.assert_not_called()
+        if walker.confirm_action.call_count == 2:
+            break
+    assert walker.confirm_action.call_count == 2
+    for step in range(10):
+        scene.show(106 + step * 0.25, READER)
+        walker._hold_card_reader()
+        if scene.worker.hold_interact.called:
+            break
+    scene.worker.hold_interact.assert_called_once_with()
+
+
+@pytest.mark.parametrize('interrupt', ['pause', 'focus', 'cancel', None])
+def test_trial_card_dispatch(scene: Scene, interrupt):
+    walker = scene.walker
+    scene.target(KEYCARD_DOOR)
+    walker._enter_point(0, 0)
+    walker.current_kind = 'card_reader'
+    walker.trial_route = walker.routes[0]
+    walker.confirm_action = Mock(return_value=interrupt != 'cancel')
+    title = walker._card_title
+
+    def before_hold(text):
+        if walker._card_title.call_count == 1:
+            if interrupt == 'pause':
+                walker.handle_pause()
+                walker.handle_resume()
+            elif interrupt == 'focus':
+                walker._reset_after_foreground_recovery()
+        return title(text)
+
+    walker._card_title = Mock(side_effect=before_hold)
+    for step in range(20):
+        scene.show(100 + step * 0.25, READER)
+        result = walker._hold_card_reader()
+        if interrupt == 'cancel' and walker.confirm_action.called:
+            assert result.status == '已取消试跑操作'
+            scene.worker.hold_interact.assert_not_called()
+            return
+        if scene.worker.hold_interact.called:
+            break
+    assert walker.confirm_action.call_count == (1 if interrupt is None else 2)
+    scene.worker.hold_interact.assert_called_once_with()
+
+
 def test_card_hold_completes_by_highlight_without_f_key_template(scene: Scene) -> None:
     """#192：长按期间进度圈盖住钥匙图标（含漏读计数与单帧漏字）时凭选中框持续按住；刷完选中框消失即松手确认。"""
     walker = _start_card_hold(scene)

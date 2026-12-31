@@ -515,10 +515,28 @@ class BagelRouteStore:
                 if directory.is_dir():
                     yield directory, directory.name
 
+    @staticmethod
+    def _free_references(directory: Path) -> set[BagelRouteRef]:
+        path = directory / 'presets.yml'
+        if not path.exists():
+            return set()
+        try:
+            data = yaml.safe_load(path.read_bytes())
+            snapshot = data['free_mode_snapshot']
+            if snapshot is None and data.get('active_preset_id') is None:
+                return set()
+            if not isinstance(snapshot['enabled_refs'], list):
+                raise ValueError('自由配置引用格式错误')
+            return {BagelRouteRef.from_dict(raw) for raw in snapshot['enabled_refs']}
+        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as error:
+            raise BagelRouteConfigError('无法检查自由配置的路线引用') from error
+
     def active_references(self) -> dict[BagelRouteRef, str]:
         """只读所有已保存的选择，连同未登记的出生点或房间一起保护。"""
         places = {}
         for directory, _ in self._profiles():
+            for ref in self._free_references(directory):
+                places[ref] = '自由配置'
             settings = directory / 'route_settings.yml'
             if not settings.exists():
                 continue
@@ -542,12 +560,8 @@ class BagelRouteStore:
                 if key:
                     instance, group = key.split('_', 1)
                     label = f'账号 {instance} / 应用组 {bytes.fromhex(group).decode()}'
-                presets = directory / 'presets.yml'
-                if presets.exists():
-                    data = yaml.safe_load(presets.read_bytes())
-                    snapshot = data['free_mode_snapshot']
-                    if snapshot and any(BagelRouteRef.from_dict(raw) == ref for raw in snapshot['enabled_refs']):
-                        affected.append(f'{label}的自由配置')
+                if ref in self._free_references(directory):
+                    affected.append(f'{label}的自由配置')
                 settings = directory / 'route_settings.yml'
                 if settings != self.settings_path and settings.exists():
                     active, rooms = self._read_settings(settings)

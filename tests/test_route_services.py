@@ -478,6 +478,40 @@ def test_trial_confirmation_is_single_use():
         assert trial.snapshot()['phase'] == 'cancelled'
 
 
+@pytest.mark.parametrize('allow', [True, False])
+def test_trial_pending_interrupt(allow):
+    from bagel.gui.route_test_thread import BagelRouteTestThread
+
+    pending = Event()
+    trial = TrialSession(lambda event, data: pending.set() if data.get('pending') else None, {})
+    thread = Mock(session=trial, _stop_requested=Event())
+    thread._state.is_context_stop = False
+    thread._activate_game.return_value = True
+    current = Event()
+    current.set()
+    with ThreadPoolExecutor() as pool:
+        first = pool.submit(BagelRouteTestThread._confirm_action, thread, 'card_reader', current.is_set)
+        assert pending.wait(1)
+        old = trial.snapshot()['pending']['request_id']
+        current.clear()
+        with pytest.raises(ValueError, match='确认请求'):
+            trial.confirm(trial.run_id, old, True)
+        assert first.result(1) is None
+        assert trial.snapshot()['pending'] is None
+        assert not thread._stop_requested.is_set()
+        thread._activate_game.assert_not_called()
+        pending.clear()
+        current.set()
+        second = pool.submit(BagelRouteTestThread._confirm_action, thread, 'card_reader', current.is_set)
+        assert pending.wait(1)
+        with pytest.raises(ValueError, match='确认请求'):
+            trial.confirm(trial.run_id, old, True)
+        trial.confirm(trial.run_id, trial.snapshot()['pending']['request_id'], allow)
+        assert second.result(1) is allow
+        assert thread._activate_game.call_count == int(allow)
+        assert thread._stop_requested.is_set() is not allow
+
+
 def test_blocking_door_cannot_bypass_cancellation():
     walker = object.__new__(BagelRouteWalker)
     walker.trial_route = Mock()

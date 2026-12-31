@@ -40,7 +40,7 @@ function preview(raw,pack) {
     || items.some(c => c.existing_kind && c.existing_kind !== c.kind);
   const impact = [
     pack.active_error ? `<p>无法读取已启用路线：${esc(pack.active_error)}</p>` : '',
-    affectedActive.length ? `<p><strong>覆盖会影响已启用的路线：</strong>${affectedActive.map(item => esc(item.name)).join('、')}</p>` : '',
+    affectedActive.length ? `<p><strong>覆盖会影响已启用或自由配置保留的路线：</strong>${affectedActive.map(item => esc(item.name)).join('、')}</p>` : '',
     affectedExternal.length ? `<p><strong>覆盖会影响包外共享路线：</strong>${affectedExternal.map(item => esc(item.name)).join('、')}</p>` : '',
     protectedOverwrite ? '<p>请改选「另存副本」或「跳过」。</p>' : ''
   ].join('');

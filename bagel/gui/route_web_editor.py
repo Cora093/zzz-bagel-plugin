@@ -55,7 +55,7 @@ from ..route.route_store import (
 from .local_web_server import EventSubscription, LocalWebServer
 from .record_overlay import BagelRecordOverlay
 from .run_overlay import BagelRunOverlay
-from .trial_session import POLL_MS, TrialSession
+from .trial_session import POLL_MS, StaleTrialRequest, TrialSession
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -626,6 +626,8 @@ class BagelRouteEditor(QObject):
                         self._stop_test()
                 data = trial.snapshot() if trial else {'phase': 'idle'}
                 call_obj.finish({'ok': True, 'message': '', 'data': data})
+            except StaleTrialRequest as error:
+                call_obj.finish({'ok': False, 'message': str(error), 'data': {'stale': True}})
             except (ValueError, KeyError) as error:
                 call_obj.finish({'ok': False, 'message': str(error), 'data': None})
             return
