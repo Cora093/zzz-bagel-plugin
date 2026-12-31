@@ -87,7 +87,7 @@ def route_version(route: BagelRoute) -> str:
     Returns:
         8 位十六进制摘要。
     """
-    content = json.dumps([point.to_dict() for point in route.points], ensure_ascii=False, sort_keys=True)
+    content = json.dumps([point.topology() for point in route.points], ensure_ascii=False, sort_keys=True)
     return hashlib.sha1(content.encode('utf-8')).hexdigest()[:8]
 
 

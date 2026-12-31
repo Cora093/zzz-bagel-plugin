@@ -16,6 +16,7 @@ import json
 import os
 import queue
 import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -25,12 +26,8 @@ from urllib.parse import quote
 import pytest
 from one_dragon.utils import os_utils
 from PySide6.QtCore import (
-    QEventLoop,
-    QMetaObject,
     QObject,
-    Qt,
     QThread,
-    QTimer,
     QUrl,
     Signal,
 )
@@ -85,6 +82,306 @@ def isolated_ctx(
         close_all_route_editors()
 
 
+@pytest.fixture
+def guard_editor(qt_app, isolated_ctx):
+    from bagel.gui.route_web_editor import BagelRouteEditor
+
+    editor = BagelRouteEditor(isolated_ctx)
+    try:
+        yield editor
+    finally:
+        editor.close()
+
+
+@pytest.mark.parametrize('switch_back', [True, False])
+def test_editor_guard_queue(guard_editor, switch_back, monkeypatch):
+    from bagel.config import BagelConfig
+
+    editor = guard_editor
+    a = editor.store.for_config(BagelConfig(0, 'alpha'))
+    b = editor.store.for_config(BagelConfig(1, 'alpha'))
+    editor.store = a
+    spawn = 'janus_video_store'
+    before = [store.load_catalog().active_ref(spawn) for store in (a, b)]
+    pending = queue.Queue()
+    monkeypatch.setattr(editor, '_dispatch_signal', Mock(emit=pending.put))
+    results = []
+    worker = threading.Thread(target=lambda: results.append(
+        editor.execute_command('activate', {'spawn_id': spawn, 'ref': None})
+    ))
+    worker.start()
+    call = pending.get(timeout=3)
+    editor.store = b
+    if switch_back:
+        editor.store = a
+    editor._run_dispatched(call)
+    worker.join(3)
+    assert not results[0]['ok'] and '配置' in results[0]['message']
+    assert before == [store.load_catalog().active_ref(spawn) for store in (a, b)]
+
+
+@pytest.mark.usefixtures('controls_only')
+@pytest.mark.parametrize('switch', ['none', 'group', 'account', 'back', 'disabled', 'reenter'])
+def test_editor_guard_recording(guard_editor, switch, monkeypatch):
+    from bagel.config import BagelConfig
+    from bagel.gui import record_thread, route_web_editor
+    from bagel.route import route_recorder
+    from bagel.route.route_model import BagelRouteRef
+
+    editor = guard_editor
+    editor.ctx.controller = Mock()
+    a = editor.store.for_config(BagelConfig(0, 'alpha'))
+    config = BagelConfig(1, 'alpha')
+    b = editor.store.for_config(config)
+    group = editor.store.for_config(BagelConfig(1, 'beta'))
+    editor.store = b
+    if switch == 'reenter':
+        editor.ctx.run_context.get_config.return_value = config
+        page = BagelSettingInterface(editor.ctx)
+        page.on_interface_shown()
+        page._route_editor = editor
+        monkeypatch.setattr(type(editor), 'is_running', property(lambda _: True))
+        editor.store = page.route_settings.manager.store
+    default = BagelRouteRef('default', '录像店-默认')
+    route = b.load_route(default)
+    spawn = b.load_catalog().spawn(route.spawn_id)
+    monkeypatch.setattr(route_web_editor, 'BagelRecordOverlay', Mock())
+    monkeypatch.setattr(record_thread.BagelRecordThread, 'start', lambda self: None)
+    monkeypatch.setattr(route_recorder, 'load_map_locators', lambda: [])
+    monkeypatch.setattr(route_recorder, 'MultiMapLocator', Mock(return_value=Mock(locators=[])))
+    monkeypatch.setattr(route_recorder, 'wait_foreground', lambda *_: True)
+    editor._start_recording('账号录制', spawn, switch != 'disabled')
+    recorder = editor.recorder
+    monkeypatch.setattr(recorder, '_start_key_listener', lambda _: None)
+
+    def sample(*_):
+        recorder.route.points = list(route.points)
+        if switch == 'group':
+            editor.store = group
+        if switch in ('account', 'back'):
+            editor.store = a
+        if switch == 'back':
+            editor.store = b
+        if switch == 'reenter':
+            page.on_interface_shown()
+            assert recorder.is_current()
+        return '结束'
+
+    monkeypatch.setattr(recorder, '_sample_loop', sample)
+    recorder.run()
+    published = Mock()
+    monkeypatch.setattr(editor, '_publish', published)
+    editor._on_recording_done(True, '结束')
+    assert recorder.failure is None
+    saved = recorder.saved_route.ref
+    assert b.load_route(saved).name == '账号录制'
+    assert a.load_catalog().active_ref(route.spawn_id) == default
+    assert group.load_catalog().active_ref(route.spawn_id) == default
+    expected = saved if switch in ('none', 'reenter') else default
+    assert b.load_catalog().active_ref(route.spawn_id) == expected
+    if switch in ('group', 'account', 'back'):
+        assert published.call_args.args[1]['select'] is None
+
+
+@pytest.mark.parametrize('change', ['replay', 'target', 'neighbor', 'chain', 'session', 'binding'])
+def test_editor_guard_confirmation(guard_editor, change):
+    from bagel.config import BagelConfig
+
+    from .test_route_v3 import make_chain
+
+    editor = guard_editor
+    store = editor.store.for_config(BagelConfig(0, 'alpha'))
+    editor.store = store
+    _, _, first, last = make_chain(store)
+
+    def request(x):
+        points = [point.to_dict() for point in first.points]
+        points[-1]['x'] = x
+        args = {'points': points, 'route_id': first.route_id, 'edit_session': 'page'}
+        _, preview = editor._cmd_save(args)
+        return dict(args, confirm_impact=True, impact_token=preview['impact_token'])
+
+    old = request(850)
+    paths = {
+        'target': store._route_path(first.ref),
+        'neighbor': store._route_path(last.ref),
+        'chain': store.chains_path,
+    }
+    if change == 'replay':
+        assert editor._cmd_save(old)[1] is None
+        assert editor._cmd_save(request(853))[1] is None
+        assert store.load_route(last.ref).points[0].x == 853
+    elif change == 'session':
+        old['edit_session'] = 'other'
+    elif change == 'binding':
+        editor.store = store.for_config(BagelConfig(1, 'alpha'))
+        editor.store = store
+    else:
+        path = paths[change]
+        path.write_bytes(path.read_bytes() + b'\n')
+    before = [path.read_bytes() for path in paths.values()]
+    _, result = editor._cmd_save(old)
+    assert result and result['needs_confirmation']
+    assert before == [path.read_bytes() for path in paths.values()]
+
+
+def test_editor_guard_shared_segments(guard_editor):
+    from .test_route_v3 import make_chain
+
+    store = guard_editor.store
+    anchors, _, first, last = make_chain(store)
+    store.save_chains(anchors, [])
+    points = [point.to_dict() for point in first.points]
+    points[-1]['x'] = 853
+    paths = [store._route_path(first.ref), store._route_path(last.ref), store.chains_path]
+    before = [path.read_bytes() for path in paths]
+    _, result = guard_editor._cmd_save({
+        'route_id': first.route_id, 'points': points, 'confirm_impact': False,
+    })
+    assert result and result['affected'][0]['ref'] == last.ref.to_dict()
+    assert before == [path.read_bytes() for path in paths]
+
+
+@pytest.mark.parametrize('missing', [True, False])
+def test_editor_guard_broken_chain(guard_editor, missing):
+    from bagel.route.route_model import BagelRouteRef
+    from bagel.route.route_pack import export_pack, import_pack
+    from bagel.route.route_store import BagelRouteConfigError
+
+    from .test_route_v3 import make_chain
+
+    store = guard_editor.store
+    anchors, chain, first, last = make_chain(store)
+    ref = BagelRouteRef('custom', 'chain', 'chain')
+    raw = export_pack(store, [ref], pack_id='test', name='测试')
+    copies = import_pack(store, raw)
+    assets = store.load_assets()
+    anchors = assets.anchors
+    valid = assets.chains[1]
+    chain = assets.chains[0]
+    store.set_active_route(first.spawn_id, ref)
+    path = store._route_path(last.ref)
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(b'{')
+    for catalog in (store.load_assets(), store.load_catalog()):
+        assert catalog.resolve(ref) is None and catalog.chains == [valid]
+        assert any('chain' in error and 'custom_b' in error for error in catalog.errors)
+    with pytest.raises(BagelRouteConfigError):
+        store.active_route(first.spawn_id)
+    payload, warning = guard_editor._build_catalog_payload()
+    assert 'chain' in warning and payload['chains'] == [valid]
+    assert any(item['route_id'] == '录像店-默认' for item in payload['routes'])
+    with pytest.raises(BagelRouteConfigError):
+        store.save_chains(anchors, [valid], [last])
+    store.save_chains(anchors, [dict(valid, name='修改有效链')])
+    assert store.load_assets().chains[0]['name'] == '修改有效链'
+    anchors[copies.anchor_id_map['mid']]['x'] = 859
+    store.save_chains(anchors, store.load_assets().chains)
+    assert store.load_route(copies.id_map[last.ref]).points[0].x == 859
+    assert store.load_assets().unavailable_chains == [chain]
+    assert not path.exists() if missing else path.read_bytes() == b'{'
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_broken_chain_confirmation(guard_editor, missing):
+    from bagel.route.route_model import BagelRouteRef
+
+    from .test_route_v3 import make_chain
+
+    store = guard_editor.store
+    _, _, first, last = make_chain(store)
+    ref = BagelRouteRef('custom', 'chain', 'chain')
+    store.set_active_route(first.spawn_id, ref)
+    path = store._route_path(last.ref)
+    original = path.read_bytes()
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(b'{')
+    paths = [store.settings_path, store.chains_path, store._route_path(first.ref)]
+    before = [p.read_bytes() for p in paths]
+    points = [p.to_dict() for p in first.points]
+    points[0]['x'] += 1
+    args = {'route_id': first.route_id, 'points': points, 'confirm_impact': False}
+    _, result = guard_editor._cmd_save(args)
+    assert result and result['needs_confirmation']
+    assert ref.to_dict() in [item['ref'] for item in result['affected']]
+    assert [p.read_bytes() for p in paths] == before
+    assert not path.exists() if missing else path.read_bytes() == b'{'
+    path.write_bytes(original)
+    assert store.active_route(first.spawn_id).points[0] == first.points[0]
+    _, again = guard_editor._cmd_save(dict(args, confirm_impact=True, impact_token=result['impact_token']))
+    assert again and again['needs_confirmation']
+
+
+def test_stale_trial_rejection(guard_editor, monkeypatch):
+    from bagel.gui.trial_session import TrialSession
+
+    trial = TrialSession(Mock(), {})
+    stop = Mock()
+    monkeypatch.setattr(guard_editor, '_trial', trial)
+    monkeypatch.setattr(guard_editor, '_stop_test', stop)
+    result = guard_editor.execute_command('trial_confirm', {
+        'run_id': trial.run_id, 'request_id': 'old', 'confirmed': False,
+    })
+    assert not result['ok'] and result['data'] == {'stale': True}
+    assert trial.can_input()
+    stop.assert_not_called()
+
+
+def test_isolated_trial(guard_editor, monkeypatch):
+    from bagel.gui.route_test_thread import BagelRouteTestThread
+    from bagel.route.route_model import BagelRouteRef
+    from bagel.route.route_store import BagelRouteConfigError
+
+    from .test_route_v3 import make_chain
+
+    store = guard_editor.store
+    _, _, first, _ = make_chain(store)
+    path = store._route_path(first.ref)
+    data = json.loads(path.read_bytes())
+    data['points'][-1]['x'] += 7
+    path.write_text(json.dumps(data), encoding='utf-8')
+    start = Mock()
+    monkeypatch.setattr(BagelRouteTestThread, 'start', start)
+    for ref in (BagelRouteRef('custom', 'chain', 'chain'), first.ref):
+        assert store.load_assets().resolve(ref) is None
+        result = guard_editor.execute_command('test', {'ref': ref.to_dict()})
+        assert not result['ok'] and ref.route_id in result['message']
+        with pytest.raises(BagelRouteConfigError):
+            store.trial_route(ref)
+    start.assert_not_called()
+
+
+@pytest.mark.parametrize('self_loop', [True, False])
+def test_isolated_cycle(guard_editor, self_loop):
+    from bagel.route.route_model import BagelRouteRef
+    from bagel.route.route_pack import export_pack, import_pack
+
+    from .test_route_v3 import make_chain
+
+    store = guard_editor.store
+    _, _, first, last = make_chain(store)
+    ref = BagelRouteRef('custom', 'chain', 'chain')
+    default = BagelRouteRef('default', '录像店-默认')
+    copies = import_pack(store, export_pack(store, [ref], pack_id='copy', name='独立链'))
+    path = store._route_path(last.ref)
+    data = json.loads(path.read_bytes())
+    data['anchors']['end'] = 'mid' if self_loop else first.anchors['start']
+    data['points'][-1]['x'] = 842 if self_loop else 822
+    path.write_text(json.dumps(data), encoding='utf-8')
+    for catalog in (store.load_assets(), store.load_catalog()):
+        assert catalog.resolve(ref) is None and catalog.resolve(last.ref) is None
+        assert bool(catalog.resolve(first.ref)) == self_loop
+        assert catalog.resolve(default) and catalog.resolve(copies.id_map[ref])
+        assert any('环路' in error and last.route_id in error for error in catalog.errors)
+    payload, warning = guard_editor._build_catalog_payload()
+    assert '环路' in warning and payload['chains'] == catalog.chains
+    assert any(item['route_id'] == default.route_id for item in payload['routes'])
+
+
 class _LocalConnection(http.client.HTTPConnection):
     """把小请求的头和正文一次发出，避免服务提前拒绝后客户端仍在发送正文。"""
 
@@ -130,28 +427,21 @@ def _request(
 def _run_http_with_qt(app: QApplication, fn: Callable[[], Any]) -> Any:
     """在工作线程执行阻塞 HTTP 调用，同时在主线程泵 Qt 事件队列。"""
     box: dict[str, Any] = {}
-    loop = QEventLoop()
-    deadline = QTimer(loop)
-    deadline.setSingleShot(True)
-    deadline.timeout.connect(loop.quit)
-
     def _worker() -> None:
         try:
             box['value'] = fn()
         except BaseException as exc:  # pragma: no cover - 透传测试断言异常
             box['error'] = exc
-        finally:
-            QMetaObject.invokeMethod(loop, 'quit', Qt.ConnectionType.QueuedConnection)
 
     worker = threading.Thread(target=_worker, daemon=True)
     worker.start()
-    deadline.start(10_000)
-    loop.exec()
-    if not deadline.isActive():
-        raise TimeoutError('等待 HTTP + Qt 调度超时')
-    deadline.stop()
+    deadline = time.monotonic() + 10
+    while worker.is_alive():
+        if time.monotonic() >= deadline:
+            raise TimeoutError('等待 HTTP + Qt 调度超时')
+        app.processEvents()
+        worker.join(timeout=0.001)
     app.processEvents()
-    worker.join(timeout=1.0)
     if 'error' in box:
         raise box['error']
     return box['value']
@@ -464,6 +754,11 @@ def test_local_web_server_static_and_allowlist() -> None:
         assert headers['cross-origin-resource-policy'] == 'same-origin'
         assert headers['referrer-policy'] == 'no-referrer'
         assert '贝果路线编辑器' in body.decode('utf-8')
+        assert b'type="module" src="/web/js/main.js"' in body
+        for url, mime in [('/web/js/main.js', 'text/javascript'), ('/web/css/editor.css', 'text/css')]:
+            status, headers, body = _request(server.port, 'GET', url)
+            assert status == 200 and body
+            assert headers['content-type'] == f'{mime}; charset=utf-8'
 
         status, headers, body = _request(
             server.port, 'GET', '/assets/game_data/map_locator/layers.json',
@@ -481,6 +776,10 @@ def test_local_web_server_static_and_allowlist() -> None:
         assert len(img_bytes) > 0
 
         for blocked in (
+            '/web/js/../../config.py',
+            '/web/js/%2e%2e/%2e%2e/config.py',
+            '/web/css/..%5c..%5cconfig.py',
+            '/assets/game_data/bagel/layers/../keycard_rooms.yml',
             '/const.py',
             '/bagel/const.py',
             '/assets/cover.webp',
@@ -495,6 +794,31 @@ def test_local_web_server_static_and_allowlist() -> None:
         server.close()
         server.close()  # 重复关闭不抛异常
     assert server.is_closed
+
+
+def test_disconnect_only_closes_matching_stream(tmp_path: Path) -> None:
+    from bagel.gui.local_web_server import LocalWebServer
+
+    layers = tmp_path / 'assets/game_data/bagel/layers'
+    layers.mkdir(parents=True)
+    (layers / 'icons.svg').write_text('<svg/>')
+    server = LocalWebServer(tmp_path)
+    conn = http.client.HTTPConnection(server.host, server.port, timeout=3)
+    try:
+        status, headers, _ = _request(server.port, 'GET', '/assets/game_data/bagel/layers/icons.svg')
+        assert status == 200 and headers['content-type'] == 'image/svg+xml; charset=utf-8'
+        conn.request('GET', f'/api/events?client=one&token={server.token}')
+        response = conn.getresponse()
+        _read_sse_event(response)
+        path = '/api/client/disconnect?client=one'
+        assert _request(server.port, 'POST', path)[0] == 403
+        assert _request(server.port, 'POST', f'/api/client/disconnect?client=two&token={server.token}')[0] == 200
+        assert len(server._subscribers) == 1
+        assert _request(server.port, 'POST', f'{path}&token={server.token}')[0] == 200
+        assert not server._subscribers and not response.read()
+    finally:
+        conn.close()
+        server.close()
 
 
 def test_local_web_server_security_guards() -> None:
@@ -799,6 +1123,113 @@ def test_editor_http_route_crud_and_sse(qt_app: QApplication, isolated_ctx: Any)
         editor.close()
 
 
+def test_editor_asset_services(qt_app, isolated_ctx):
+    from urllib.parse import quote
+
+    from bagel.gui.local_web_server import TOKEN_HEADER
+    from bagel.gui.route_web_editor import BagelRouteEditor
+
+    editor = BagelRouteEditor(isolated_ctx)
+    editor.start()
+    server = editor._web_server
+    headers = {TOKEN_HEADER: server.token, 'Content-Type': 'application/json'}
+
+    def request(path, payload=None):
+        body = json.dumps(payload).encode() if payload is not None else None
+        method = 'GET' if body is None else 'POST'
+        status, _, raw = _run_http_with_qt(
+            qt_app, lambda: _request(server.port, method, '/api/' + path, body=body, headers=headers),
+        )
+        assert status == 200
+        return json.loads(raw)
+
+    def post(path, payload):
+        response = request(path, payload)
+        assert response['ok'], response['message']
+        return response['data']
+
+    try:
+        assert request('trial/status')['data']['phase'] == 'idle'
+        points = request('map-markers?map=' + quote('雅努斯幻境'))['data']
+        assert len(points['markers']) == 255 and len(points['spawns']) == 18
+        assert sum(p['kind'] == 'crates' for p in points['markers']) == 78
+        assert len(points['default_kinds']) == 7
+        assert [len(group['kinds']) for group in points['groups']] == [7, 4]
+        assert not request('map-markers?map=unknown')['ok']
+        state = request('state')
+        source = next(r for r in state['routes'] if r['route_id'] == '录像店-默认')
+        create = {'name': '自定起点', 'map_id': source['map_id'], 'role': 'segment'}
+        assert post('routes', create)['points'] == []
+        saved = post('routes', dict(create, points=source['points'][:3]))
+        assert saved['ref']['source'] == 'custom'
+        result = post('routes/extract-segment', {
+            'ref': source['ref'], 'start_idx': 1, 'end_idx': 3, 'name': '截取', 'link': True,
+        })
+        chain = request('state')['chains'][0]
+        assert post('routes/impact', {'ref': result['ref']})[0]['ref'] == result['chain']
+        segment = next(r for r in request('state')['routes'] if r['ref'] == result['ref'])
+        segment['points'][1]['note'] = '联动测试'
+        save = {'route_id': segment['route_id'], 'points': segment['points']}
+        first = request('routes/save', save)
+        assert first['ok'] and first['data']['needs_confirmation']
+        token = first['data']['impact_token']
+        assert token
+        before = next(r for r in request('state')['routes'] if r['ref'] == result['ref'])
+        assert before['points'][1].get('note') != '联动测试'
+        forged = request('routes/save', dict(save, confirm_impact=True))
+        assert forged['ok'] and forged['data']['needs_confirmation']
+        wrong = request('routes/save', dict(save, confirm_impact=True, impact_token='bad'))
+        assert wrong['ok'] and wrong['data']['needs_confirmation']
+        still = next(r for r in request('state')['routes'] if r['ref'] == result['ref'])
+        assert still['points'][1].get('note') != '联动测试'
+        post('routes/save', dict(save, confirm_impact=True, impact_token=token))
+        after = next(r for r in request('state')['routes'] if r['ref'] == result['chain'])
+        assert after['points'][2]['note'] == '联动测试'
+        edit = {'name': '分段路线', 'ref': result['chain'], 'segments': chain['segments']}
+        assert post('chains/save', edit) == result['chain']
+        assert not request('chains/save', dict(edit, segments=chain['segments'][1:]))['ok']
+        pack = post('packs/export', {'refs': [result['chain']], 'pack_id': 'demo', 'name': '示例'})
+        assert pack['filename'] == 'demo.bagelpack.json'
+        raw = {'raw': pack['raw']}
+        assert post('packs/preview', raw)['conflicts']
+        assert post('packs/import', raw)['needs_choice']
+        assert len(request('state')['chains']) == 1
+        assert len(post('packs/import', dict(raw, conflict='rename'))['imported']) == 4
+        delete = {'route_id': result['ref']['id']}
+        assert not request('routes/delete', delete)['ok']
+        post('chains/detach', {'ref': result['chain'], 'segment': result['ref']})
+        post('routes/delete', delete)
+    finally:
+        editor.close()
+
+
+def test_janus_locate_excludes_blackwater(qt_app, isolated_ctx, monkeypatch):
+    from bagel.gui import locate_thread
+
+    janus = Mock(map_id='雅努斯幻境')
+    janus.name = '雅努斯幻境/Custom'
+    blackwater = Mock(map_id='黑水基地')
+    isolated_ctx.controller = Mock()
+    monkeypatch.setattr(locate_thread, '_game_target', lambda ctx: (1, None))
+    monkeypatch.setattr(locate_thread, 'wait_foreground', lambda *args: True)
+    load = Mock(side_effect=lambda map_id=None: [janus] if map_id == janus.map_id else [blackwater, janus])
+    monkeypatch.setattr(locate_thread, 'load_map_locators', load)
+    search = Mock()
+    search.locate.return_value = (janus, 0.95, (34, 56))
+    factory = Mock(return_value=search)
+    monkeypatch.setattr(locate_thread, 'MultiMapLocator', factory)
+    worker = locate_thread.BagelLocateThread(isolated_ctx)
+    worker.map_id = janus.map_id
+    worker._crop = Mock(return_value=object())
+    done = Mock()
+    worker.done.connect(done)
+    worker._locate_once()
+    load.assert_called_once_with(map_id=janus.map_id)
+    factory.assert_called_once_with([janus])
+    search.lock_map.assert_called_once_with(janus.map_id)
+    assert done.call_args.args[2] == janus.name
+
+
 def test_late_locate_result_cannot_publish_success(qt_app: QApplication, isolated_ctx: Any) -> None:
     """超时已结束请求，迟到的定位回调不能再广播成功。"""
     from bagel.gui.route_web_editor import BagelRouteEditor, _PendingCall
@@ -834,7 +1265,7 @@ def test_editor_can_repair_active_route_with_foreign_point(qt_app: QApplication,
 
         snapshot = editor.get_state_snapshot()
         saved = next(r for r in snapshot['routes'] if r['route_id'] == route.route_id)
-        assert saved['points'] == data['points']
+        assert saved['points'] == [dict(route.points[0].to_editor(), layer=point['layer']) for point in data['points']]
         binding = next(s for s in snapshot['spawns'] if s['spawn_id'] == spawn.spawn_id)
         assert '第 2 点' in binding['problem']
         store.save_custom_route(route.route_id, route.points)
@@ -1038,7 +1469,8 @@ def test_editor_locate_track_record_and_trial_flows(
             return json.loads(data)
 
         # 1. 单次定位
-        loc = _post('/api/locate')
+        assert not _post('/api/locate')['ok']
+        loc = _post('/api/locate', {'map_id': '雅努斯幻境'})
         assert loc['ok'] is True
         assert loc['data'] == {'layer': '雅努斯幻境/Layer01', 'x': 123, 'y': 457}
 
@@ -1071,8 +1503,24 @@ def test_editor_locate_track_record_and_trial_flows(
             'ref': {'source': sample_route['source'], 'route_id': sample_route['route_id']},
         })
         assert trial['ok'] is True
+        run = {'run_id': trial['data']['run_id']}
+        assert _post('/api/trial/heartbeat', run)['data']['phase'] == 'running'
+        assert not _post('/api/trial/confirm', dict(run, request_id='old', confirmed=True))['ok']
         assert _post('/api/routes', {'name': '冲突', 'spawn_id': spawn['spawn_id']})['ok'] is False
-        assert _post('/api/trial/stop')['ok'] is True
+        assert _post('/api/trial/stop', run)['ok'] is True
+        assert editor._trial.snapshot()['phase'] == 'stopped'
+        assert not _post('/api/trial/heartbeat', run)['ok']
+        assert _post('/api/trial/start', {'ref': sample_route['ref']})['ok']
+        assert editor._trial_timer.interval() <= 150
+        trial = editor._trial
+        started = trial._deadline - 1.5
+        while editor.test_thread is not None and time.monotonic() - started < 1.5:
+            qt_app.processEvents()
+            time.sleep(0.001)
+        assert time.monotonic() - started <= 1.5
+        assert editor._trial.snapshot()['phase'] == 'disconnected'
+        assert editor.test_thread is None
+        assert not _post('/api/trial/heartbeat', {'run_id': trial.run_id})['ok']
 
         # 关闭服务并确认 SSE 后台消费线程收到全部预期事件
         editor.close()
@@ -1097,6 +1545,8 @@ def test_lifecycle_reuse_browser_open_and_setting_interface(
     qt_app: QApplication, isolated_ctx: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """重复打开复用同一端口，集成启动器下也提供入口，调起默认浏览器，退出清理无挂起。"""
+    from PySide6.QtCore import QEvent
+
     from bagel.config import BagelConfig
     from bagel.gui.route_web_editor import acquire_route_editor
 
@@ -1180,6 +1630,7 @@ def test_lifecycle_reuse_browser_open_and_setting_interface(
     new_editor.close()
     page.close()
     page.deleteLater()
+    qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def test_http11_keepalive_chunked_negative_length_and_state_error() -> None:

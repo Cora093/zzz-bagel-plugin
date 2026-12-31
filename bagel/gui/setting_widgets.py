@@ -44,6 +44,7 @@ from qfluentwidgets import (
     HyperlinkButton,
     IconWidget,
     IndicatorPosition,
+    MessageBox,
     RadioButton,
     SegmentedWidget,
     SimpleCardWidget,
@@ -387,8 +388,24 @@ class CardsOutSelector(SegmentedWidget, _SettingAdapter):
 
     def _save_value(self, key: str) -> None:
         """保存为布尔值，再刷新可见区域。"""
-        if self.adapter is not None:
-            self.adapter.set_value(key == self.BUY)
+        adapter = self.adapter
+        if adapter is None:
+            return
+        if key == self.BUY and not adapter.get_value():
+            config = adapter.config
+            limit = config.buy_keycard_limit
+            box = MessageBox('确认自动买卡', f'自动购买门禁卡会消耗齿轮硬币，本次最多购买 {limit} 张。', self.window())
+            box.yesButton.setText('确认开启')
+            box.cancelButton.setText('取消')
+            box.cancelButton.setFocus()
+            accepted = box.exec()
+            if self.adapter is not adapter or adapter.config is not config:
+                return
+            if not accepted or config.buy_keycard_limit != limit:
+                with QtCore.QSignalBlocker(self):
+                    self.setCurrentItem(self.END)
+                return
+        adapter.set_value(key == self.BUY)
         self.state_changed.emit()
 
 

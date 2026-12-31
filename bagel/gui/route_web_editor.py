@@ -8,7 +8,9 @@ JSON REST 与 SSE 实时推送接口，由 Qt 主线程执行路线存储、录�
 from __future__ import annotations
 
 from contextlib import suppress
+from hashlib import sha256
 from pathlib import Path
+from secrets import token_urlsafe
 from threading import Event, Lock
 from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
@@ -28,13 +30,14 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication
 from qfluentwidgets import isDarkTheme, qconfig
 
-from ..defs import PLUGIN_DIR
+from ..defs import MAPS, PLUGIN_DIR
+from ..route import route_edit, route_pack
+from ..route.map_markers import map_markers
 from ..route.route_model import (
     POINT_KINDS,
     SEGMENT_ROOM,
     BagelKeycardRoom,
     BagelKeycardTag,
-    BagelRoute,
     BagelRoutePoint,
     BagelRouteRef,
     BagelSpawnPoint,
@@ -43,13 +46,16 @@ from ..route.route_recorder import (
     BagelPointRecorder,
     is_foreground,
 )
+from ..route.route_schema import digest
 from ..route.route_store import (
     BagelRouteConfigError,
     BagelRouteStore,
+    serialized,
 )
 from .local_web_server import EventSubscription, LocalWebServer
 from .record_overlay import BagelRecordOverlay
 from .run_overlay import BagelRunOverlay
+from .trial_session import POLL_MS, StaleTrialRequest, TrialSession
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -74,6 +80,7 @@ _DATA_MUTATING_CMDS: frozenset[str] = frozenset({
     'copy',
     'rename',
     'delete',
+    'extract_segment', 'save_chain', 'detach_segment', 'import_pack',
 })
 """会改变磁盘路线或开启选择的命令集合，成功后触发 ``data_changed``。"""
 
@@ -84,7 +91,8 @@ _SHARED_EDITORS: WeakKeyDictionary[Any, BagelRouteEditor] = WeakKeyDictionary()
 class _PendingCall:
     """HTTP 工作线程向 Qt 主线程投递一次命令并等待结果的同步载体。"""
 
-    def __init__(self, cmd: str, args: dict[str, Any]) -> None:
+    def __init__(self, cmd: str, args: dict[str, Any], generation: int = 0) -> None:
+        self.generation = generation
         self.cmd: str = cmd
         self.args: dict[str, Any] = args
         self._event: Event = Event()
@@ -132,10 +140,16 @@ class BagelRouteEditor(QObject):
         """
         super().__init__(parent)
         self.ctx: ZContext = ctx
-        self.store: BagelRouteStore = BagelRouteStore(self.ctx)
+        self._store = BagelRouteStore(self.ctx)
+        self._generation = 0
+        self._pending_saves: dict[str, str] = {}
         self.recorder: BagelPointRecorder | None = None
         self.thread: Any = None
         self.test_thread: Any = None
+        self._trial: TrialSession | None = None
+        self._trial_timer = QTimer(self)
+        self._trial_timer.setInterval(POLL_MS)
+        self._trial_timer.timeout.connect(self._check_trial)
         self.locate_thread: Any = None
         self.track_thread: Any = None
         """地图工具栏「定位」开关打开时的持续定位线程。"""
@@ -174,6 +188,20 @@ class BagelRouteEditor(QObject):
         if app is not None:
             app.aboutToQuit.connect(self._on_app_about_to_quit)
             self._quit_connected = True
+
+    @property
+    def store(self) -> BagelRouteStore:
+        return self._store
+
+    @store.setter
+    @serialized
+    def store(self, store: BagelRouteStore) -> None:
+        if store.settings_path == self._store.settings_path:
+            return
+        self._store = store
+        self._generation += 1
+        self._pending_saves.clear()
+        self._cancel_pending_calls('路线配置已切换，请重试')
 
     @property
     def url(self) -> str | None:
@@ -252,6 +280,10 @@ class BagelRouteEditor(QObject):
             self._closing = True
             QObject.disconnect(self._theme_connection)
             self._cancel_pending_calls('正在关闭编辑器')
+            self._pending_saves.clear()
+            self._trial_timer.stop()
+            if self._trial:
+                self._trial.finish('stopped', '编辑器服务已关闭，试跑已停止')
             self._stop_web_server()
             self._overlay_timer.stop()
             self._run_overlay_timer.stop()
@@ -374,12 +406,14 @@ class BagelRouteEditor(QObject):
         problems: dict[str, str] = {}
         room_problems: dict[str, str] = {}
         rooms: list[BagelKeycardRoom] = []
+        chains, anchors = [], {}
         warning: str | None = None
         try:
             catalog = self.store.load_catalog()
             spawns = catalog.spawns
             rooms = catalog.rooms
-            routes = catalog.routes
+            routes = catalog.all_routes()
+            chains, anchors = catalog.chains, catalog.anchors
             active = {route.ref for route in routes if catalog.is_active(route)}
             for spawn in spawns:
                 problem = catalog.selection_problem(spawn.spawn_id)
@@ -402,7 +436,13 @@ class BagelRouteEditor(QObject):
                 rooms = self.store.load_rooms()
             except BagelRouteConfigError:
                 rooms = []
-            routes = self.store.load_routes()[0]
+            try:
+                assets = self.store.load_assets()
+                routes = assets.all_routes()
+                chains, anchors = assets.chains, assets.anchors
+                warning = '；'.join([warning, *assets.errors])
+            except (BagelRouteConfigError, OSError, ValueError, TypeError):
+                routes = []
             active = set()
         payload = {
             'spawns': [
@@ -414,6 +454,8 @@ class BagelRouteEditor(QObject):
                 for room in rooms
             ],
             'routes': [route.to_json(route.ref in active) for route in routes],
+            'chains': chains,
+            'anchors': anchors,
         }
         return payload, warning
 
@@ -441,6 +483,7 @@ class BagelRouteEditor(QObject):
             'live_points': live_points,
             'live_position': live_position,
             'trial': trial,
+            'trial_status': self._trial.snapshot() if self._trial else {'phase': 'idle'},
             'tracking': tracking,
             'located': located,
             'key_hints': _key_hints(),
@@ -468,7 +511,7 @@ class BagelRouteEditor(QObject):
         """
         if self._closing or self._closed:
             return {'ok': False, 'message': '正在关闭编辑器', 'data': None}
-        call_obj = _PendingCall(cmd, args)
+        call_obj = _PendingCall(cmd, args, self._generation)
         if QCoreApplication.instance() is None or QThread.currentThread() == super().thread():
             self._handle_command_on_qt(call_obj)
             if call_obj.is_done:
@@ -532,6 +575,9 @@ class BagelRouteEditor(QObject):
 
     def _execute_command_on_qt(self, call_obj: _PendingCall) -> None:
         """在 Qt 主线程上执行单条已派发的命令。"""
+        if call_obj.generation != self._generation:
+            call_obj.finish({'ok': False, 'message': '路线配置已切换，请重试', 'data': None})
+            return
         cmd = call_obj.cmd
         args = call_obj.args
         if cmd == '_subscribe_events':
@@ -560,8 +606,38 @@ class BagelRouteEditor(QObject):
             call_obj.finish({'ok': ok, 'message': message, 'data': None})
             return
         if cmd == 'test_stop':
+            if args.get('run_id') and (not self._trial or args['run_id'] != self._trial.run_id):
+                call_obj.finish({'ok': False, 'message': '试跑已结束', 'data': None})
+                return
             ok, message = self._stop_test()
             call_obj.finish({'ok': ok, 'message': message, 'data': None})
+            return
+
+        if cmd in ('trial_status', 'trial_confirm', 'trial_heartbeat'):
+            try:
+                trial = self._trial
+                if cmd != 'trial_status' and not trial:
+                    raise ValueError('当前没有试跑')
+                if cmd == 'trial_heartbeat':
+                    trial.heartbeat(args['run_id'])
+                if cmd == 'trial_confirm':
+                    trial.confirm(args['run_id'], args['request_id'], args['confirmed'])
+                    if not args['confirmed']:
+                        self._stop_test()
+                data = trial.snapshot() if trial else {'phase': 'idle'}
+                call_obj.finish({'ok': True, 'message': '', 'data': data})
+            except StaleTrialRequest as error:
+                call_obj.finish({'ok': False, 'message': str(error), 'data': {'stale': True}})
+            except (ValueError, KeyError) as error:
+                call_obj.finish({'ok': False, 'message': str(error), 'data': None})
+            return
+
+        if cmd in ('map_markers', 'impact', 'export_pack', 'preview_pack'):
+            try:
+                data = self._read_asset(cmd, args)
+                call_obj.finish({'ok': True, 'message': '', 'data': data})
+            except (BagelRouteConfigError, ValueError, KeyError, TypeError, OSError) as error:
+                call_obj.finish({'ok': False, 'message': str(error), 'data': None})
             return
 
         busy = self._busy_reason()
@@ -584,6 +660,10 @@ class BagelRouteEditor(QObject):
             'activate': self._cmd_activate,
             'activate_keycard': self._cmd_activate_keycard,
             'create': self._cmd_create,
+            'extract_segment': self._cmd_extract,
+            'save_chain': lambda args: ('已保存多段路线', route_edit.save_chain(self.store, args)),
+            'detach_segment': self._cmd_detach,
+            'import_pack': self._cmd_import,
             'copy': self._cmd_copy,
             'rename': self._cmd_rename,
             'delete': self._cmd_delete,
@@ -616,7 +696,7 @@ class BagelRouteEditor(QObject):
         snapshot = self._push_data()
         if message:
             self._set_status(message)
-        if cmd in _DATA_MUTATING_CMDS:
+        if cmd in _DATA_MUTATING_CMDS and message:
             self.data_changed.emit()
         call_obj.finish({
             'ok': True,
@@ -625,13 +705,103 @@ class BagelRouteEditor(QObject):
             'snapshot': snapshot,
         })
 
+    def _read_asset(self, cmd: str, args: dict) -> Any:
+        if cmd == 'map_markers':
+            return map_markers(self.store, args.get('map'))
+        if cmd == 'impact':
+            return route_edit.affected_routes(self.store, BagelRouteRef.from_json(args['ref']))
+        if cmd == 'preview_pack':
+            return route_pack.preview_pack(self.store, args['raw'])
+        raw = route_pack.export_pack(
+            self.store, [BagelRouteRef.from_json(item) for item in args['refs']],
+            pack_id=args['pack_id'], name=args['name'], author=args.get('author', ''),
+            summary=args.get('summary', ''), version=args.get('version', '1.0.0'),
+        )
+        return {'filename': args['pack_id'] + '.bagelpack.json', 'raw': raw}
+
+    @serialized
+    def _cmd_import(self, args: dict) -> tuple[str, dict]:
+        preview = route_pack.preview_pack(self.store, args['raw'])
+        if preview['conflicts'] and not args.get('conflict'):
+            return '', dict(preview, needs_choice=True)
+        result = route_pack.import_pack(self.store, args['raw'], conflict=args.get('conflict', 'rename'))
+        return '已导入路线包', {
+            'needs_choice': False,
+            'imported': [r.to_dict() for r in result.imported],
+            'overwritten': [r.to_dict() for r in result.overwritten],
+            'skipped': [r.to_dict() for r in result.skipped],
+        }
+
+    def _cmd_extract(self, args: dict) -> tuple[str, dict]:
+        result = route_edit.extract_segment(
+            self.store, BagelRouteRef.from_json(args['ref']), args['start_idx'], args['end_idx'],
+            args['name'], args.get('link', False), args.get('chain_name'),
+        )
+        return '已截取共用路段', result
+
+    def _cmd_detach(self, args: dict) -> tuple[str, dict]:
+        ref = route_edit.detach_segment(self.store, BagelRouteRef.from_json(args['ref']),
+                                        BagelRouteRef.from_json(args['segment']))
+        return '已改用独立副本', ref
+
+    def _save_revision(
+        self, ref: BagelRouteRef, points: list[BagelRoutePoint], affected: list[dict], session: str
+    ) -> str:
+        refs = {ref}
+        dependencies = self.store.load_assets().chain_dependencies
+        for item in affected:
+            other = BagelRouteRef.from_dict(item['ref'])
+            if other.kind == 'chain':
+                refs.update(dependencies[other].segments)
+            else:
+                refs.add(other)
+        paths = {self.store._route_path(item) for item in refs}
+        paths.add(self.store.chains_path)
+        revisions = {
+            str(path): [path.stat().st_mtime_ns, sha256(path.read_bytes()).hexdigest()]
+            if path.exists() else None
+            for path in paths
+        }
+        return digest({
+            'session': session,
+            'generation': self._generation,
+            'ref': ref.to_dict(),
+            'points': [point.to_dict() for point in points],
+            'affected': affected,
+            'files': revisions,
+        })
+
+    @serialized
     def _cmd_save(self, args: dict[str, Any]) -> tuple[str, Any]:
-        """保存自定义路线的节点草稿；默认路线由存储模块拒绝。"""
+        """核对并消费一次性确认，和写入共用存储锁。"""
         raw = args['points']
         if not isinstance(raw, list):
             raise ValueError('点位不是数组')
         points = [BagelRoutePoint.from_dict(item) for item in raw]
-        route = self.store.save_custom_route(str(args['route_id']), points)
+        route_id = str(args['route_id'])
+        ref = BagelRouteRef('custom', route_id)
+        confirming = args.get('confirm_impact') is True
+        token = args.get('impact_token')
+        expected = None
+        if confirming and isinstance(token, str):
+            expected = self._pending_saves.pop(token, None)
+        affected = route_edit.affected_routes(self.store, ref)
+        if affected:
+            revision = self._save_revision(ref, points, affected, str(args.get('edit_session', '')))
+            if expected != revision:
+                # 取消对话框或关闭标签页后没有确认请求，限制保留数量。
+                if len(self._pending_saves) >= 128:
+                    del self._pending_saves[next(iter(self._pending_saves))]
+                token = token_urlsafe(24)
+                self._pending_saves[token] = revision
+                return '', {
+                    'needs_confirmation': True,
+                    'affected': affected,
+                    'impact_token': token,
+                }
+        elif confirming:
+            raise ValueError('关联路线已变化，请重新保存')
+        route = self.store.save_custom_route(route_id, points)
         log.info('贝果路线「%s」已保存 %s 点', route.name, len(points))
         return f'已保存「{route.name}」· {len(points)} 点', None
 
@@ -673,6 +843,9 @@ class BagelRouteEditor(QObject):
 
     def _cmd_create(self, args: dict[str, Any]) -> tuple[str, Any]:
         """新增一条自定义路线，首点取出生点坐标；房间段取房间入口坐标。"""
+        if 'role' in args:
+            result = route_edit.create_route(self.store, args)
+            return ('' if result['draft'] else '已新增路线'), result
         route = self.store.create_custom_route(
             str(args['name']),
             str(args.get('spawn_id') or ''),
@@ -731,8 +904,8 @@ class BagelRouteEditor(QObject):
         ref = BagelRouteRef.from_json(args['ref'])
         # 先按试跑方式读一遍：入口段要接得上房间段，问题在这里直接报给网页。
         route = self.store.trial_route(ref)
-        self._start_test(self.store.load_route(ref))
-        return f'正在切到游戏，准备试跑「{route.name}」', None
+        self._start_test(ref)
+        return f'正在切到游戏，准备试跑「{route.name}」', self._trial.snapshot()
 
     def _cmd_track_start(self, args: dict[str, Any]) -> tuple[str, Any]:
         """打开地图工具栏的「定位」开关：切到游戏持续定位，坐标推给网页显示。"""
@@ -786,7 +959,19 @@ class BagelRouteEditor(QObject):
         """切到游戏定位一次，完成后回复发起定位的 HTTP 请求。"""
         from .locate_thread import BagelLocateThread
 
+        args = call_obj.args
+        map_id = args.get('map_id')
+        if args.get('ref'):
+            route = self.store.load_route(BagelRouteRef.from_json(args['ref']))
+            if map_id and route.map_id != map_id:
+                call_obj.finish({'ok': False, 'message': '路线与当前地图不符', 'data': None})
+                return
+            map_id = route.map_id
+        if map_id not in MAPS:
+            call_obj.finish({'ok': False, 'message': '请先选择路线地图', 'data': None})
+            return
         thread = BagelLocateThread(self.ctx, self)
+        thread.map_id = map_id
         self.locate_thread = thread
         self._locate_call = call_obj
         thread.status_changed.connect(self._set_status)
@@ -810,7 +995,9 @@ class BagelRouteEditor(QObject):
         if self._closed:
             return
         data = None
-        if ok and isinstance(global_xy, tuple):
+        if ok and self.locate_thread and layer_name.partition('/')[0] != self.locate_thread.map_id:
+            message = f'定位结果与路线地图{self.locate_thread.map_id}不符，未修改节点'
+        elif ok and isinstance(global_xy, tuple):
             data = {'layer': layer_name, 'x': round(global_xy[0]), 'y': round(global_xy[1])}
         call_obj = self._locate_call
         self._locate_call = None
@@ -820,13 +1007,17 @@ class BagelRouteEditor(QObject):
 
     # ---------- 试跑 ----------
 
-    def _start_test(self, route: BagelRoute) -> None:
+    def _start_test(self, ref: BagelRouteRef) -> None:
         """在游戏里试跑一条路线：角色站在绑定出生点附近，按节点顺序走一遍。"""
         from .route_test_thread import BagelRouteTestThread
 
-        thread = BagelRouteTestThread(self.ctx, route.ref, self)
+        thread = BagelRouteTestThread(self.ctx, ref, self)
+        self._trial = TrialSession(self._publish, ref.to_dict())
+        thread.session = self._trial
+        thread.store = self.store
+        self._trial_timer.start()
         self.test_thread = thread
-        thread.status_changed.connect(self._set_status)
+        thread.status_changed.connect(self._on_trial_status)
         thread.overlay_state.connect(self._on_run_state)
         thread.done.connect(self._on_test_done)
         thread.finished.connect(self._clear_test_thread)
@@ -834,10 +1025,23 @@ class BagelRouteEditor(QObject):
         self._publish('busy', {'trial': True, 'recording': self.recorder is not None})
         thread.start()
 
+    def _on_trial_status(self, message: str) -> None:
+        if self._trial:
+            self._trial.log(message)
+        self._set_status(message)
+
+    def _check_trial(self) -> None:
+        # 为下一轮检查和实际停键各留一个轮询周期。
+        if self._trial and self._trial.expired(margin=2 * POLL_MS / 1000):
+            self._trial.finish('disconnected', '页面已失联，已停止试跑')
+            self._stop_test()
+
     def _stop_test(self) -> tuple[bool, str]:
         """请求停止正在进行的试跑。"""
         if self.test_thread is None:
             return False, '当前没有正在进行的试跑'
+        if self._trial:
+            self._trial.finish('stopped', '已停止试跑')
         self.test_thread.stop()
         message = '正在停止试跑…'
         self._set_status(message)
@@ -855,6 +1059,8 @@ class BagelRouteEditor(QObject):
             return
         if not isinstance(snapshot, dict):
             return
+        if self._trial:
+            self._trial.progress(int(snapshot.get('cursor') or 0), len(snapshot.get('points') or []))
         if self.run_overlay is None:
             self.run_overlay = BagelRunOverlay()
         if not self._run_overlay_timer.isActive():
@@ -885,6 +1091,8 @@ class BagelRouteEditor(QObject):
 
     def _on_test_done(self, success: bool, message: str) -> None:
         """试跑结束显示结论。"""
+        if self._trial:
+            self._trial.finish('completed' if success else 'failed', message)
         if self._closed:
             return
         self._set_status(message, error=not success)
@@ -892,6 +1100,9 @@ class BagelRouteEditor(QObject):
 
     def _clear_test_thread(self) -> None:
         """线程退出后清引用，允许再次试跑。"""
+        self._trial_timer.stop()
+        if self._trial:
+            self._trial.finish('stopped', '试跑线程已退出')
         self.test_thread = None
         if not self._closed:
             self._publish('busy', {'trial': False, 'recording': self.recorder is not None})
@@ -906,11 +1117,14 @@ class BagelRouteEditor(QObject):
         keycard: BagelKeycardTag | None = None,
     ) -> None:
         """开始录制；停止后保存为自定义路线。"""
+        store, generation = self.store, self._generation
         recorder = BagelPointRecorder(
             self.ctx,
             name,
             spawn,
             activate=activate,
+            store=store,
+            is_current=lambda: self.store is store and self._generation == generation,
             keycard=keycard,
             on_point=self._on_point,
             on_undo=self._on_undo,
@@ -956,7 +1170,7 @@ class BagelRouteEditor(QObject):
         """把一个点推给网页，同时画到悬浮窗上。"""
         if self._closed:
             return
-        data = point.to_dict()
+        data = point.to_editor()
         with self._state_lock:
             self._live_points.append(data)
         self._publish('point_added', {'point': data})
@@ -1058,7 +1272,8 @@ class BagelRouteEditor(QObject):
 
     def _on_recording_done(self, success: bool, message: str) -> None:
         """收尾：撤掉悬浮窗、刷新数据并通知网页选中新路线。"""
-        if self._closed:
+        sender = self.sender()
+        if self._closed or (sender is not None and sender is not self.thread):
             return
         self._overlay_timer.stop()
         if self.overlay is not None:
@@ -1069,6 +1284,9 @@ class BagelRouteEditor(QObject):
             self.thread.wait()
         self.thread = None
         saved = self.recorder.saved_route if self.recorder is not None else None
+        current = self.recorder is not None and self.recorder.is_current()
+        if saved and not current:
+            message = f'已保存「{saved.name}」，路线配置已切换'
         self.recorder = None
         with self._state_lock:
             self._recording_name = ''
@@ -1079,7 +1297,7 @@ class BagelRouteEditor(QObject):
         self._publish(
             'recording_stopped',
             {
-                'select': saved.ref.to_json() if saved is not None else None,
+                'select': saved.ref.to_json() if saved is not None and current else None,
                 'message': message,
                 'ok': success,
             },

@@ -1,104 +1,155 @@
 {
- "version": 2,
- "route_id": "仓储中心二层板房-房间段-默认",
+ "schema_version": 3,
+ "id": "仓储中心二层板房-房间段-默认",
  "name": "仓储中心二层板房-房间段-默认",
- "spawn_id": "",
- "started_at": "2026-11-08T09:34:43-08:00",
- "ended_at": "2026-11-10T08:48:11-08:00",
- "keycard": {
-  "room": "bunless_storage_2f",
-  "segment": "room"
+ "requires": [],
+ "meta": {
+  "created_at": "2026-11-08T09:34:43-08:00",
+  "updated_at": "2026-11-10T08:48:11-08:00"
+ },
+ "extensions": {},
+ "map_id": "城郊幻境",
+ "mode": "keycard",
+ "role": "room",
+ "anchors": {
+  "start": "keycard_room:bunless_storage_2f",
+  "end": null
  },
  "points": [
   {
    "x": 1077,
    "y": 189,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "beacon"
+   "kind": "beacon",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1077,
    "y": 201,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "beacon"
+   "kind": "beacon",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1084,
    "y": 195,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "keycard_door"
+   "kind": "keycard_door",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1093,
    "y": 198,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "beacon"
+   "kind": "beacon",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1095,
    "y": 175,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "beacon"
+   "kind": "beacon",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1096,
    "y": 208,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "beacon"
+   "kind": "beacon",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1097,
    "y": 213,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "mechanical_safe"
+   "kind": "mechanical_safe",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1109,
    "y": 206,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "beacon"
+   "kind": "beacon",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1103,
    "y": 171,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "beacon"
+   "kind": "beacon",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1092,
    "y": 211,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "beacon"
+   "kind": "beacon",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1097,
    "y": 207,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "electronic_safe"
+   "kind": "electronic_safe",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1094,
    "y": 207,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "beacon"
+   "kind": "beacon",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1094,
    "y": 181,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "beacon"
+   "kind": "beacon",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1074,
    "y": 180,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "beacon"
+   "kind": "beacon",
+   "params": {},
+   "note": "",
+   "extensions": {}
   },
   {
    "x": 1086,
    "y": 186,
    "layer": "城郊幻境/Custom4_1",
-   "kind": "mechanical_safe"
+   "kind": "mechanical_safe",
+   "params": {},
+   "note": "",
+   "extensions": {}
   }
  ]
 }

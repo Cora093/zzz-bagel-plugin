@@ -12,12 +12,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from copy import deepcopy
+from dataclasses import dataclass, field
 from datetime import datetime
 from math import hypot
 from typing import Any
 
-ROUTE_VERSION: int = 2
+from .route_schema import check_anchors, check_id, coordinate, envelope, fields
+
+ROUTE_VERSION: int = 3
 """路线文件格式版本。v2 起路线必须绑定出生点，开关状态不再写进路线文件。"""
 
 SOURCE_DEFAULT: str = 'default'
@@ -49,7 +52,7 @@ POINT_KINDS: dict[str, tuple[str, str]] = {
     '1': (BEACON, '途径点'),
     '2': ('electronic_safe', '电子保险箱'),
     '3': ('mechanical_safe', '机械保险箱'),
-    '4': ('box', '普通箱子'),
+    '4': ('box', '普通箱柜'),
     '5': ('door', '门'),
     '6': (ELEVATOR, '电梯'),
     '7': (KEYCARD_DOOR, '房卡门'),
@@ -203,60 +206,141 @@ class BagelRoutePoint:
     elevator_exit: str = ELEVATOR_EXIT_FORWARD
     """出电梯往哪个方向走：forward 前进、backward 后退。"""
 
-    def to_dict(self) -> dict[str, Any]:
-        """生成可写入 JSON 的点。"""
-        data: dict[str, Any] = {
+    note: str = ''
+    extensions: dict = field(default_factory=dict)
+    transfer: dict = field(default_factory=dict)
+
+    def topology(self) -> dict:
+        """沿用旧点位的统计指纹，排除备注和扩展。"""
+        data = {
             'x': round(self.x),
             'y': round(self.y),
             'layer': self.layer,
             'kind': self.kind,
         }
         if self.kind == ELEVATOR:
-            data['elevator_option'] = self.elevator_option
-            data['elevator_exit'] = self.elevator_exit
+            data.update(
+                elevator_option=self.elevator_option, elevator_exit=self.elevator_exit
+            )
+        if self.transfer:
+            data['transfer'] = self.transfer
         return data
 
+    def to_editor(self) -> dict:
+        data = self.topology()
+        if self.note:
+            data['note'] = self.note
+        if self.extensions:
+            data['extensions'] = self.extensions
+        return data
+
+    def to_dict(self) -> dict:
+        kind = self.kind
+        params = {}
+        if kind in BOX_CATEGORIES:
+            params = {'category': kind}
+            kind = 'box'
+        elif kind in (ELEVATOR, 'transfer'):
+            kind = 'transfer'
+            params = {
+                'type': 'elevator',
+                'target_label': self.elevator_option,
+                'exit_direction': self.elevator_exit,
+                'dest_layer': None,
+                'dest_hint': None,
+                'extra': {},
+                **self.transfer,
+            }
+        return {
+            'x': self.x,
+            'y': self.y,
+            'layer': self.layer,
+            'kind': kind,
+            'params': params,
+            'note': self.note,
+            'extensions': self.extensions,
+        }
+
     @classmethod
-    def from_dict(cls, item: Any) -> BagelRoutePoint:
-        """校验并还原一个点；文件与网页传来的点都走这里。
-
-        Args:
-            item: 点位对象。
-
-        Returns:
-            校验后的点，坐标取整。
-
-        Raises:
-            ValueError: 字段缺失、类型不支持或坐标越界。
-        """
+    def from_dict(cls, item: Any, *, v3: bool = False) -> BagelRoutePoint:
         if not isinstance(item, dict):
             raise ValueError('点位不是对象')
-        try:
-            kind = str(item['kind'])
-            layer = str(item['layer'])
-            x = float(item['x'])
-            y = float(item['y'])
-        except (KeyError, TypeError, ValueError) as error:
-            raise ValueError(f'点位字段缺失或不是数字：{error}') from error
-        if kind not in KIND_LABELS:
-            raise ValueError(f'不支持的点的类型：{kind}')
-        if not layer or '/' not in layer:
-            raise ValueError(f'点位分层不完整：{layer}')
-        if not (-COORDINATE_LIMIT <= x <= COORDINATE_LIMIT):
-            raise ValueError(f'x 越界：{x}')
-        if not (-COORDINATE_LIMIT <= y <= COORDINATE_LIMIT):
-            raise ValueError(f'y 越界：{y}')
-        option = str(item.get('elevator_option', '')).strip()
-        exit_direction = str(item.get('elevator_exit', ELEVATOR_EXIT_FORWARD))
-        if exit_direction not in (ELEVATOR_EXIT_FORWARD, ELEVATOR_EXIT_BACKWARD):
-            raise ValueError(f'电梯出梯方向不支持：{exit_direction}')
-        if kind != ELEVATOR:
-            option = ''
-            exit_direction = ELEVATOR_EXIT_FORWARD
-        return cls(
-            float(round(x)), float(round(y)), layer, kind,
-            elevator_option=option, elevator_exit=exit_direction,
-        )
+        if v3:
+            fields(item, {'x', 'y', 'kind', 'layer', 'note', 'extensions'}, {'params'})
+        x, y = coordinate(item.get('x')), coordinate(item.get('y'))
+        layer, kind = item.get('layer'), item.get('kind')
+        if not isinstance(layer, str) or '/' not in layer or not isinstance(kind, str):
+            raise ValueError('点位分层或类型无效')
+        if kind == 'action':
+            raise ValueError('尚不支持 action 点')
+        note, extensions = item.get('note', ''), item.get('extensions', {})
+        if not isinstance(note, str) or not isinstance(extensions, dict):
+            raise ValueError('点位备注或扩展无效')
+        params = item.get('params', {})
+        option, direction, transfer = '', 'forward', {}
+        if not v3 and kind == ELEVATOR:
+            params = {
+                'type': 'elevator',
+                'target_label': item.get('elevator_option', ''),
+                'exit_direction': item.get('elevator_exit', 'forward'),
+                'dest_layer': None,
+                'dest_hint': None,
+                'extra': {},
+                **item.get('transfer', {}),
+            }
+            kind = 'transfer'
+        if kind == 'transfer':
+            fields(
+                params,
+                {
+                    'type',
+                    'target_label',
+                    'exit_direction',
+                    'dest_layer',
+                    'dest_hint',
+                    'extra',
+                },
+            )
+            option, direction = params['target_label'], params['exit_direction']
+            dest, hint = params['dest_layer'], params['dest_hint']
+            if (
+                params['type'] not in ('elevator', 'metro')
+                or not isinstance(option, str)
+                or direction not in ('forward', 'backward')
+            ):
+                raise ValueError('传送类型、目标或出站方向无效')
+            if not isinstance(params['extra'], dict) or (
+                dest is not None and (not isinstance(dest, str) or '/' not in dest)
+            ):
+                raise ValueError('传送目标分层或扩展无效')
+            if hint is not None:
+                fields(hint, {'x', 'y', 'radius'})
+                coordinate(hint['x'])
+                coordinate(hint['y'])
+                if coordinate(hint['radius']) <= 0:
+                    raise ValueError('传送半径无效')
+            if params['type'] == 'elevator':
+                kind = ELEVATOR
+            else:
+                transfer['type'] = 'metro'
+            if dest or hint or params['extra']:
+                transfer.update(dest_layer=dest, dest_hint=hint, extra=params['extra'])
+        elif kind == 'box':
+            fields(params, set(), {'category'})
+            category = params.get(
+                'category', item.get('box_category') if not v3 else None
+            )
+            if category is not None:
+                if not isinstance(category, str) or category not in BOX_CATEGORIES:
+                    raise ValueError('容器类别无效')
+                kind = category
+        else:
+            fields(params, set())
+            if kind not in KIND_LABELS or (
+                v3 and (kind == ELEVATOR or kind in BOX_CATEGORIES)
+            ):
+                raise ValueError(f'不支持的点的类型：{kind}')
+        return cls(x, y, layer, kind, option, direction, note, extensions, transfer)
 
 
 @dataclass(frozen=True)
@@ -297,7 +381,11 @@ class BagelSpawnPoint:
         """该难度下是否会出现这个出生点；难度未知时一律算出现。"""
         if self.rally_only and not rally:
             return False
-        return difficulty is None or not self.difficulties or difficulty in self.difficulties
+        return (
+            difficulty is None
+            or not self.difficulties
+            or difficulty in self.difficulties
+        )
 
     def to_json(self) -> dict[str, Any]:
         """网页使用的出生点数据。"""
@@ -421,9 +509,27 @@ class BagelRouteRef:
 
     source: str
     route_id: str
+    kind: str = 'route'
+
+    def to_dict(self) -> dict[str, str]:
+        return {'kind': self.kind, 'source': self.source, 'id': self.route_id}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> BagelRouteRef:
+        fields(data, {'kind', 'source', 'id'})
+        if data['kind'] not in ('route', 'chain') or data['source'] not in SOURCES:
+            raise ValueError('引用类型或来源无效')
+        default_route = data['source'] == SOURCE_DEFAULT and data['kind'] == 'route'
+        return cls(
+            data['source'],
+            check_id(data['id'], default_route=default_route),
+            data['kind'],
+        )
 
     def to_json(self) -> dict[str, str]:
         """写入配置或推给网页的形式。"""
+        if self.kind == 'chain':
+            return self.to_dict()
         return {'source': self.source, 'route_id': self.route_id}
 
     @classmethod
@@ -435,6 +541,8 @@ class BagelRouteRef:
         """
         if not isinstance(data, dict):
             raise ValueError('路线引用不是对象')
+        if 'kind' in data or 'id' in data:
+            return cls.from_dict(data)
         source = str(data.get('source', ''))
         route_id = str(data.get('route_id', '')).strip()
         if source not in SOURCES:
@@ -447,23 +555,90 @@ class BagelRouteRef:
         return f'{self.source}:{self.route_id}'
 
 
-@dataclass
+@dataclass(init=False)
 class BagelRoute:
-    """一条打点路线：有序点位，顺序即路径。"""
+    """路线只存一对锚点，旧执行器和网页从锚点取得出生点和房间。"""
 
     route_id: str
-    """路线标识，创建后不变，与文件名主干一致。"""
     name: str
-    """显示名称；自定义路线可以改名，改名不改标识。"""
-    spawn_id: str
-    """绑定的出生点标识；开房卡房间段不绑定出生点，为空串。"""
-    source: str = SOURCE_CUSTOM
-    """来源，由实际文件所在位置决定，不写进文件。"""
-    started_at: str = field(default_factory=now_iso)
-    ended_at: str | None = None
-    points: list[BagelRoutePoint] = field(default_factory=list)
-    keycard: BagelKeycardTag | None = None
-    """开房卡段标记；跑刀路线为 None。"""
+    source: str
+    points: list[BagelRoutePoint]
+    mode: str
+    role: str
+    anchors: dict
+    meta: dict
+    extensions: dict
+    requires: list[str]
+    _map_id: str
+    ref_kind: str = 'route'
+    chain_room: BagelRoute | None = None
+    """完整房卡链自带的房间段，仅供运行时解析槽位。"""
+
+    def __init__(
+        self,
+        route_id: str,
+        name: str,
+        spawn_id: str = '',
+        source: str = SOURCE_CUSTOM,
+        started_at: str | None = None,
+        ended_at: str | None = None,
+        points: list[BagelRoutePoint] | None = None,
+        keycard: BagelKeycardTag | None = None,
+        *,
+        map_id: str = '',
+        mode: str = 'run',
+        role: str = 'standalone',
+        anchors: dict | None = None,
+        meta: dict | None = None,
+        extensions: dict | None = None,
+        requires: list[str] | None = None,
+    ):
+        self.route_id, self.name, self.source = route_id, name, source
+        self.points = points or []
+        self._map_id = map_id
+        self.meta = (
+            meta if meta is not None else {'created_at': started_at or now_iso()}
+        )
+        if ended_at:
+            self.ended_at = ended_at
+        self.extensions = extensions or {}
+        self.requires = requires or []
+        self.mode, self.role = mode, role
+        self.anchors = (
+            anchors
+            if anchors is not None
+            else {'start': f'spawn:{spawn_id}', 'end': None}
+        )
+        if keycard:
+            self.mode, self.role = 'keycard', keycard.segment
+            self.anchors['start' if self.role == SEGMENT_ROOM else 'end'] = (
+                room_anchor_id(keycard.room_id)
+            )
+
+    @property
+    def started_at(self) -> str:
+        return self.meta.get('created_at', '')
+
+    @property
+    def ended_at(self) -> str | None:
+        return self.meta.get('updated_at')
+
+    @ended_at.setter
+    def ended_at(self, value: str) -> None:
+        self.meta['updated_at'] = value
+
+    @property
+    def spawn_id(self) -> str:
+        start = self.anchors['start'] or ''
+        return start.removeprefix('spawn:') if start.startswith('spawn:') else ''
+
+    @property
+    def keycard(self) -> BagelKeycardTag | None:
+        if self.mode == 'keycard' and self.role in SEGMENT_LABELS:
+            anchor = self.anchors['start' if self.role == SEGMENT_ROOM else 'end'] or ''
+            if anchor.startswith('keycard_room:'):
+                return BagelKeycardTag(anchor.removeprefix('keycard_room:'), self.role)
+        return None
 
     @property
     def is_room_segment(self) -> bool:
@@ -478,12 +653,12 @@ class BagelRoute:
     @property
     def ref(self) -> BagelRouteRef:
         """指向本路线的引用。"""
-        return BagelRouteRef(self.source, self.route_id)
+        return BagelRouteRef(self.source, self.route_id, self.ref_kind)
 
     @property
     def map_id(self) -> str:
         """路线首点所在地图；没有点时为空串。"""
-        return map_id_of(self.points[0].layer) if self.points else ''
+        return self._map_id or (map_id_of(self.points[0].layer) if self.points else '')
 
     def append_point(self, point: BagelRoutePoint) -> bool:
         """追加一个点；同类型且与上一个点太近时忽略。
@@ -513,22 +688,22 @@ class BagelRoute:
 
     def copy(self) -> BagelRoute:
         """生成独立副本，点位列表不与原路线共享。"""
-        return replace(self, points=list(self.points))
+        return deepcopy(self)
 
     def to_dict(self) -> dict[str, Any]:
-        """生成待写入文件的数据；来源由文件位置决定，不写入。跑刀路线不写 ``keycard``。"""
-        data: dict[str, Any] = {
-            'version': ROUTE_VERSION,
-            'route_id': self.route_id,
+        return {
+            'schema_version': ROUTE_VERSION,
+            'id': self.route_id,
             'name': self.name,
-            'spawn_id': self.spawn_id,
-            'started_at': self.started_at,
-            'ended_at': self.ended_at,
+            'requires': self.requires,
+            'meta': self.meta,
+            'extensions': self.extensions,
+            'map_id': self.map_id,
+            'mode': self.mode,
+            'role': self.role,
+            'anchors': self.anchors,
+            'points': [point.to_dict() for point in self.points],
         }
-        if self.keycard is not None:
-            data['keycard'] = self.keycard.to_json()
-        data['points'] = [point.to_dict() for point in self.points]
-        return data
 
     def to_json(self, active: bool) -> dict[str, Any]:
         """网页使用的路线数据。
@@ -539,62 +714,118 @@ class BagelRoute:
         return {
             'source': self.source,
             'route_id': self.route_id,
+            'ref': self.ref.to_dict(),
+            'map_id': self.map_id,
+            'mode': self.mode,
+            'role': self.role,
+            'anchors': self.anchors,
             'name': self.name,
             'spawn_id': self.spawn_id,
             'keycard': None if self.keycard is None else self.keycard.to_json(),
             'active': active,
-            'points': [point.to_dict() for point in self.points],
+            'points': [point.to_editor() for point in self.points],
         }
 
     @classmethod
     def from_dict(cls, data: Any, source: str) -> BagelRoute:
-        """从 v2 文件数据还原路线。
-
-        Args:
-            data: 文件内容。
-            source: 文件所在位置决定的来源。
-
-        Raises:
-            ValueError: 版本不支持或数据不完整。
-        """
         if not isinstance(data, dict):
             raise ValueError('路线文件不是对象')
-        if data.get('version') != ROUTE_VERSION:
-            raise ValueError(f'不支持的路线文件版本：{data.get("version")}')
-        route_id = str(data.get('route_id', '')).strip()
-        name = str(data.get('name', '')).strip()
-        spawn_id = str(data.get('spawn_id', '') or '').strip()
-        raw_keycard = data.get('keycard')
-        keycard = None if raw_keycard is None else BagelKeycardTag.from_json(raw_keycard)
-        if not route_id or not name:
-            raise ValueError('路线缺少标识或名称')
-        # 房间段不绑定出生点，其余路线必须绑定。
-        if keycard is not None and keycard.segment == SEGMENT_ROOM:
-            if spawn_id:
-                raise ValueError('开房卡房间段不能绑定出生点')
-        elif not spawn_id:
-            raise ValueError('路线缺少出生点')
-        raw_points = data.get('points')
-        if not isinstance(raw_points, list):
-            raise ValueError('路线点位不是数组')
-        return cls(
-            route_id=route_id,
-            name=name,
-            spawn_id=spawn_id,
-            source=source,
-            started_at=str(data.get('started_at') or now_iso()),
-            ended_at=data.get('ended_at'),
-            points=[BagelRoutePoint.from_dict(item) for item in raw_points],
-            keycard=keycard,
+        legacy = 'schema_version' not in data
+        if legacy:
+            data = migrate_v2_to_v3(data)
+        envelope(
+            data,
+            ROUTE_VERSION,
+            {'map_id', 'mode', 'role', 'anchors', 'points'},
+            default_route=source == SOURCE_DEFAULT,
         )
+        check_anchors(data['anchors'])
+        role, mode = data['role'], data['mode']
+        if role not in ('standalone', 'entry', 'room', 'segment') or mode not in (
+            'run',
+            'keycard',
+        ):
+            raise ValueError('路线角色或模式无效')
+        if not isinstance(data['points'], list) or not data['points']:
+            raise ValueError('路线没有点')
+        route = cls(
+            data['id'],
+            data['name'] if legacy else validate_route_name(data['name']),
+            source=source,
+            points=[
+                BagelRoutePoint.from_dict(point, v3=True) for point in data['points']
+            ],
+            map_id=check_id(data['map_id']),
+            mode=mode,
+            role=role,
+            anchors=data['anchors'],
+            meta=data.get('meta', {}),
+            requires=data.get('requires'),
+            extensions=data.get('extensions'),
+        )
+        if role in ('entry', 'standalone') and not route.spawn_id and not (
+            (route.anchors['start'] or '').startswith('anchor:')
+        ):
+            raise ValueError('路线缺少出生点')
+        if role == 'room' and not route.keycard:
+            raise ValueError('房间段必须绑定开房卡房间')
+        if mode == 'run' and any(
+            (anchor or '').startswith('keycard_room:')
+            for anchor in route.anchors.values()
+        ):
+            raise ValueError('跑刀路线不能绑定房卡房间')
+        problem = check_run_points(route)
+        if problem:
+            raise ValueError(problem)
+        return route
+
+
+def migrate_v2_to_v3(raw_dict: dict) -> dict:
+    """只转换内存副本。缺失的时间戳保持缺失，重复转换结果一致。"""
+    data = deepcopy(raw_dict)
+    if data.get('version') != 2 or 'schema_version' in data:
+        raise ValueError('不支持的路线文件版本')
+    points = data.get('points')
+    if not isinstance(points, list) or not points:
+        raise ValueError('路线没有点')
+    tag = (
+        BagelKeycardTag.from_json(data['keycard'])
+        if data.get('keycard') is not None
+        else None
+    )
+    spawn_id = data.get('spawn_id') or ''
+    if tag and tag.segment == SEGMENT_ROOM:
+        if spawn_id:
+            raise ValueError('开房卡房间段不能绑定出生点')
+    else:
+        check_id(spawn_id)
+    meta = data.get('meta', {})
+    if not isinstance(meta, dict):
+        raise ValueError('旧路线 meta 必须为对象')
+    for old, new in [('started_at', 'created_at'), ('ended_at', 'updated_at')]:
+        if data.get(old):
+            meta[new] = data[old]
+    route = BagelRoute(
+        data.get('route_id'),
+        data.get('name'),
+        spawn_id,
+        keycard=tag,
+        points=[BagelRoutePoint.from_dict(point) for point in points],
+        meta=meta,
+        extensions=data.get('extensions'),
+        requires=data.get('requires'),
+    )
+    return route.to_dict()
 
 
 def validate_route_name(name: str) -> str:
     """校验路线显示名称并去掉首尾空白。
 
     Raises:
-        ValueError: 名称为空或过长。
+        ValueError: 名称不是字符串、为空或过长。
     """
+    if not isinstance(name, str):
+        raise ValueError('路线名称必须为字符串')
     name = name.strip()
     if not name:
         raise ValueError('路线名称不能为空')
@@ -645,7 +876,11 @@ def check_run_points(route: BagelRoute) -> str | None:
     Returns:
         不满足时返回原因；满足或不是跑刀路线时返回 None。
     """
-    if route.keycard is None and any(point.kind == KEYCARD_DOOR for point in route.points):
+    if (
+        route.role != SEGMENT_ROOM
+        and route.chain_room is None
+        and any(point.kind == KEYCARD_DOOR for point in route.points)
+    ):
         return '跑刀路线里不能有房卡门点，刷卡只放在开房卡的房间段'
     return None
 
@@ -683,7 +918,9 @@ def check_entry_segment(route: BagelRoute, room: BagelKeycardRoom) -> str | None
         return f'入口段末点分层 {last.layer} 与房间入口分层 {room.layer} 不一致'
     distance = room.distance_to(last.x, last.y)
     if distance > room.radius:
-        return f'入口段末点距房间入口 {distance:.0f}px，超出接缝半径 {room.radius:.0f}px'
+        return (
+            f'入口段末点距房间入口 {distance:.0f}px，超出接缝半径 {room.radius:.0f}px'
+        )
     return None
 
 
@@ -708,6 +945,7 @@ def join_keycard_route(entry: BagelRoute, room_route: BagelRoute) -> BagelRoute:
     return BagelRoute(
         route_id=f'{entry.route_id}+{room_route.route_id}',
         name=f'{entry.name} + {room_route.name}',
+        mode='keycard',
         spawn_id=entry.spawn_id,
         source=SOURCE_DEFAULT if both_default else SOURCE_CUSTOM,
         started_at=entry.started_at,

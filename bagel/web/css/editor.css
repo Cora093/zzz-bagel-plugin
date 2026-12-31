@@ -1,0 +1,165 @@
+  :root {
+    color-scheme: light;
+    --page: #eef1f6; --surface: #fff; --panel: #f7f9fc; --bar: #e9eef6; --group: #f0f4f9;
+    --text: #202a36; --secondary: #394f67; --muted: #53667c;
+    --border: #c6d1df; --divider: #dce4ee; --hover-border: #85a9cf;
+    --hover: #eef4fd; --active: #e5f0ff; --selected: #d6e7ff;
+    --accent: #2b6cb0; --accent-hover: #245d99; --on-accent: #fff;
+    --disabled: #758397; --disabled-bg: #f2f5f9; --switch: #9eacbd;
+    --danger: #ae3030; --danger-bg: #fdeceb; --danger-border: #e3b8b8;
+    --info: #365f91; --info-bg: #e8f0fb; --info-border: #b6cce5;
+    --custom: #316c50; --custom-bg: #eef8f3; --custom-border: #b8d9c7;
+    --room: #426e0f; --room-bg: #f2f9e6; --room-border: #9cc463;
+    --warning: #795615; --warning-bg: #fff9eb; --warning-border: #eadcb6;
+    --backdrop: #182a435c; --shadow: #1b345330;
+    --canvas: #e6eaf2; --path: #24579fce; --marker: #cc222d;
+    --spawn: #d6b356; --spawn-border: #85641a; --radius: #88601094;
+    --room-marker: #9bd83f; --number: #112233;
+    --beacon: #2233b4; --electronic: #b65a00; --mechanical: #8436bc; --box: #147840;
+    --door: #146e83; --elevator: #b62556; --keycard: #507e0a; --unknown: #626e7d;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #161a20; --surface: #262d36; --panel: #1e242c; --bar: #222b36; --group: #28323e;
+    --text: #edf2fa; --secondary: #cdd9e7; --muted: #afc0d3;
+    --border: #48596c; --divider: #364252; --hover-border: #779cca;
+    --hover: #324255; --active: #293e55; --selected: #2c4868;
+    --accent: #86bdff; --accent-hover: #abd3ff; --on-accent: #0e223a;
+    --disabled: #8796a9; --disabled-bg: #232b34; --switch: #647388;
+    --danger: #ff9e9e; --danger-bg: #502b31; --danger-border: #99515a;
+    --info: #aad2ff; --info-bg: #243e5a; --info-border: #5078a1;
+    --custom: #90e0b7; --custom-bg: #1e3a32; --custom-border: #427660;
+    --room: #c1e98a; --room-bg: #304023; --room-border: #688b40;
+    --warning: #ffda86; --warning-bg: #413620; --warning-border: #8b6b30;
+    --backdrop: #050a13a8; --shadow: #0007;
+    --canvas: #11151b; --path: #8bc4ffeb; --marker: #ff6868;
+    --spawn: #e5b750; --spawn-border: #ffd378; --radius: #ffd37899;
+    --room-marker: #87c334; --number: #f5f9ff;
+    --beacon: #92a7ff; --electronic: #ffae52; --mechanical: #d597ff; --box: #65df95;
+    --door: #5dddf1; --elevator: #ff81ad; --keycard: #bbeb59; --unknown: #c3ceda;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; }
+  body { display: flex; flex-direction: column; background: var(--page); color: var(--text); font-size: 14px; }
+  #topBar {
+    flex: 0 0 auto; min-height: 52px; display: flex; align-items: center; gap: 8px;
+    padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--border);
+  }
+  .top-status {
+    flex: 1 1 0; min-width: 0; margin-left: 8px; color: var(--secondary); font-size: 13px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .top-status.error { color: var(--danger); }
+  .key-hints { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+  .key-hint-item { display: inline-flex; align-items: center; gap: 4px; }
+  .key-cap {
+    display: inline-flex; align-items: center; justify-content: center; height: 24px;
+    padding: 0 7px; color: var(--text); background: var(--surface);
+    border: 1px solid var(--border); border-bottom: 2px solid var(--hover-border); border-radius: 4px;
+    font-size: 12px; line-height: 1;
+  }
+  .kind-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .key-name { color: var(--secondary); font-size: 12px; white-space: nowrap; }
+  @media (max-width: 1200px) { .key-hints { display: none; } }
+  #workspace { flex: 1 1 auto; display: flex; min-height: 0; }
+  button, input, select { font: inherit; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button {
+    border: 1px solid var(--border); background: var(--surface); color: var(--secondary); border-radius: 6px;
+    padding: 5px 11px; cursor: pointer; white-space: nowrap;
+  }
+  button:hover { background: var(--hover); border-color: var(--hover-border); }
+  button:disabled { color: var(--disabled); border-color: var(--divider); background: var(--disabled-bg); cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button.primary:hover { background: var(--accent-hover); }
+  button.primary:disabled { background: var(--disabled-bg); border-color: var(--border); color: var(--disabled); }
+  button.danger { color: var(--danger); border-color: var(--danger-border); }
+  button.danger:hover { background: var(--danger-bg); }
+  button.small { padding: 2px 8px; font-size: 12px; }
+  input, select { border: 1px solid var(--border); border-radius: 5px; background: var(--surface); color: var(--text); padding: 4px 6px; }
+
+  [hidden] { display:none !important; }
+  body, .top-status { font-size:13px; }
+  button { padding:4px 8px; }
+  button.on { color:var(--accent); border-color:var(--accent); background:var(--active); }
+  input, select { min-width:0; padding:5px; accent-color:var(--accent); }
+  #topBar { padding:6px 10px; min-height:42px; gap:6px; }
+  #undoButton, #redoButton, #theme { font-size:17px; line-height:18px; }
+  #routeSummary { max-width:32%; }
+  #routeSummary, strong, .name, code, #hud, #lastLog, small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #keyHints { justify-content:center; padding:6px; }
+  #workspace > * { display:flex; flex-direction:column; min-width:0; min-height:0; }
+  #routeSection { flex:0 0 280px; border-right:1px solid var(--border); background:var(--panel); }
+  #right { flex:0 0 340px; border-left:1px solid var(--border); background:var(--panel); }
+  #left { flex:1; position:relative; }
+  #canvasWrap { flex:1; position:relative; min-height:0; overflow:hidden; cursor:grab; }
+  #map { display:block; position:absolute; inset:0; }
+  #canvasWrap.dragging { cursor:grabbing; }
+  .strip, #mapTabs, .line, label, .point, .route { display:flex; align-items:center; gap:6px; min-width:0; }
+  .strip { padding:6px 8px; background:var(--bar); border-bottom:1px solid var(--divider); }
+  .strip strong, .strip span, .strip input:not([type=checkbox]), label select, label input:not([type=checkbox]), .line > *, #mapChoice button, #routesTab, #partsTab { flex:1; min-width:0; }
+  #tools, #mapTabs { gap:4px; }
+  #tools button, #right button:not(.point), #mapChoice button { padding:4px 6px; }
+  #mapTabs { margin-left:auto; }
+  #region { flex:1; max-width:210px; }
+  #zoom { width:56px; }
+  #routeList, #detailList { overflow:auto; flex:1; min-height:0; scrollbar-width:thin; }
+  #hud { padding:7px 10px; background:var(--bar); color:var(--secondary); }
+  #hud::after { content:'双击连线插点 · 方向键微调 · Del 删点'; float:right; font-size:12px; }
+  summary { padding:9px; background:var(--group); cursor:pointer; font-weight:600; }
+  .route, .point { padding:4px 8px; min-height:33px; gap:5px; }
+  .route button, .point, #pointMenu button { background:none; border:0; padding:4px; border-radius:0; text-align:left; }
+  .route:hover, .point:hover, #pointMenu button:hover { background:var(--hover); }
+  .route .name { flex:1; }
+  .route button:focus-visible { outline:0; }
+  .route:has(button:focus-visible), .route.selected, .point.selected { background:var(--selected); box-shadow:inset 3px 0 var(--accent); }
+  .route.selected button { color:var(--accent); }
+  .point.selected { color:var(--text); }
+  .route.replaced { animation:flash 2s; }
+  @keyframes flash { from { background:var(--warning-bg); } }
+  small { color:var(--muted); font-size:11px; }
+  .route small { padding:2px 4px; background:var(--group); border-radius:4px; }
+  .segment { font-size:12px; padding:5px; }
+  .point { width:100%; padding:5px 10px; }
+  .point b { width:23px; text-align:right; }
+  .point code { color:var(--muted); font-size:12px; margin-left:auto; flex:none; }
+  .point.interval, #cutBar .strip { background:color-mix(in srgb, #00ddea 17%,var(--surface)); }
+  .separator { padding:4px 12px; font-size:12px; color:var(--accent); background:var(--active); }
+  #nodeForm { min-width:0; padding:8px; margin:0; border:0; border-top:1px solid var(--border); background:var(--bar); }
+  #nodeForm .strip { padding:0 0 5px; }
+  #nodeForm > label, #nodeForm .line { margin-top:6px; }
+  #saveStatus { color:var(--warning); font-size:12px; }
+  #trialLogs { margin:0; max-height:160px; overflow:auto; white-space:pre-wrap; padding:10px; }
+  progress { accent-color:var(--accent); }
+  #lastLog { flex:1; }
+  dialog, .popup, #toast { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:8px; box-shadow:0 8px 30px var(--shadow); }
+  dialog { width:480px; max-height:90vh; padding:20px; overflow-wrap:anywhere; }
+  dialog::backdrop { background:var(--backdrop); }
+  h2 { margin:0 0 18px; font-size:18px; }
+  p { white-space:pre-line; line-height:1.6; color:var(--secondary); margin:10px; }
+  dialog label { margin:10px 0; gap:14px; }
+  dialog select, dialog input { min-height:30px; }
+  dialog input[type=checkbox] { min-height:0; }
+  .modal-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:20px; }
+  .close { float:right; }
+  .danger, .error { color:var(--danger); }
+  .error:not(:empty) { margin-top:10px; }
+  .choices { max-height:40vh; overflow:auto; }
+  .popup { position:absolute; z-index:3; padding:6px; }
+  #markerPanel { left:8px; top:48px; width:290px; max-height:calc(100% - 90px); overflow:auto; }
+  #markerPanel label { padding:4px 10px; cursor:pointer; }
+  #markerPanel small { margin-left:auto; font-size:12px; }
+  #markerPanel .group { background:var(--group); font-weight:600; padding-block:8px; }
+  #markerCard { top:48px; right:8px; padding:12px; }
+  #markerCard > button { width:100%; }
+  #pointMenu { position:fixed; display:grid; }
+  #pointMenu button { padding:8px 12px; }
+  #toast { position:fixed; bottom:50px; left:50%; transform:translateX(-50%); padding:9px 16px; pointer-events:none; z-index:5; }
+  #toast.error { background:var(--danger-bg); color:var(--danger); }
+  body:has(#cutBar:not([hidden]),#trialBar:not([hidden]),#positionBar:not([hidden])) #toast { bottom:168px; }
+  @media (max-width:1350px) {
+    #routeSection { flex-basis:270px; }
+    #right { flex-basis:320px; }
+    #tools button, #right .strip button { font-size:12px; }
+    #hud::after { content:''; }
+  }

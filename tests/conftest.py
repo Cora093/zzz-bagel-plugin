@@ -62,7 +62,7 @@ def readonly_routes(default_catalog, monkeypatch: pytest.MonkeyPatch) -> None:
     from bagel.route.route_store import BagelRouteStore
 
     catalog = deepcopy(default_catalog)
-    monkeypatch.setattr(BagelRouteStore, 'load_catalog', lambda self: catalog)
+    monkeypatch.setattr(BagelRouteStore, 'load_catalog', lambda self, *, read_only=False: catalog)
 
 
 @pytest.fixture

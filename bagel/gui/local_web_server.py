@@ -32,7 +32,10 @@ if TYPE_CHECKING:
 INDEX_URL_PATH: str = '/'
 """首页路径，对应 ``web/index.html``。"""
 
-SERVED_PREFIXES: tuple[str, ...] = ('assets/game_data/map_locator/',)
+SERVED_PREFIXES: tuple[str, ...] = (
+    'assets/game_data/map_locator/', 'assets/game_data/bagel/layers/',
+    'web/js/', 'web/css/',
+)
 """除首页外允许读取的相对路径前缀，其余一律 404。"""
 
 TOKEN_HEADER: str = 'X-Bagel-Token'
@@ -49,6 +52,15 @@ API_EVENTS_PATH: str = '/api/events'
 
 API_COMMANDS: dict[str, str] = {
     '/api/routes': 'create',
+    '/api/routes/extract-segment': 'extract_segment',
+    '/api/routes/impact': 'impact',
+    '/api/chains/save': 'save_chain',
+    '/api/chains/detach': 'detach_segment',
+    '/api/packs/export': 'export_pack',
+    '/api/packs/preview': 'preview_pack',
+    '/api/packs/import': 'import_pack',
+    '/api/trial/confirm': 'trial_confirm',
+    '/api/trial/heartbeat': 'trial_heartbeat',
     '/api/routes/save': 'save',
     '/api/routes/copy': 'copy',
     '/api/routes/rename': 'rename',
@@ -69,7 +81,7 @@ API_COMMANDS: dict[str, str] = {
 MAX_BODY_BYTES: int = 4 * 1024 * 1024
 """单个 API 请求允许的最大 JSON 体积（4 MiB）。"""
 
-SSE_KEEPALIVE_SECONDS: float = 15.0
+SSE_KEEPALIVE_SECONDS: float = 4.0
 """SSE 空闲心跳间隔（秒），用于保活并及时发现断开的连接。"""
 
 SSE_POLL_SECONDS: float = 0.5
@@ -93,13 +105,13 @@ def resolve_request(root: Path, request_path: str) -> Path | None:
         可读取的文件；不在白名单、含 ``..`` / 反斜杠、符号链接逃逸白名单目录或不是文件时为 None。
     """
     path = unquote(urlsplit(request_path).path)
-    if '..' in path.split('/') or '\\' in path or '\x00' in path:
+    if ':' in path or '..' in path.split('/') or '\\' in path or '\x00' in path:
         return None
     root_resolved = root.resolve()
     if path == INDEX_URL_PATH:
         web_dir = (root_resolved / 'web').resolve()
         target = (web_dir / 'index.html').resolve()
-        if not target.is_relative_to(web_dir):
+        if web_dir != root_resolved / 'web' or not target.is_relative_to(web_dir):
             return None
         return target if target.is_file() else None
     relative = path.lstrip('/')
@@ -111,7 +123,7 @@ def resolve_request(root: Path, request_path: str) -> Path | None:
         return None
     allowed_dir = (root_resolved / matched_prefix).resolve()
     target = (root_resolved / relative).resolve()
-    if not target.is_relative_to(allowed_dir):
+    if allowed_dir != root_resolved / matched_prefix or not target.is_relative_to(allowed_dir):
         return None
     return target if target.is_file() else None
 
@@ -167,6 +179,7 @@ class LocalWebServer:
         self._close_lock: threading.Lock = threading.Lock()
         self._sub_lock: threading.RLock = threading.RLock()
         self._subscribers: set[EventQueue] = set()
+        self._clients: dict[str, EventQueue] = {}
         self._event_seq: int = 0
 
         owner = self
@@ -258,6 +271,12 @@ class LocalWebServer:
                     if clean_path == API_EVENTS_PATH:
                         self._handle_events()
                         return
+                    reads = {'/api/map-markers': 'map_markers', '/api/trial/status': 'trial_status'}
+                    if clean_path in reads and owner._command_handler:
+                        query = parse_qs(urlsplit(self.path).query)
+                        args = {key: values[0] for key, values in query.items() if key != TOKEN_QUERY_KEY}
+                        self._send_json(HTTPStatus.OK, owner._command_handler(reads[clean_path], args))
+                        return
                     self._send_json(
                         HTTPStatus.NOT_FOUND,
                         {'ok': False, 'message': f'未知接口：{clean_path}', 'data': None},
@@ -280,6 +299,15 @@ class LocalWebServer:
                     return
                 if not self._has_valid_token():
                     self._reject_forbidden('无效的访问令牌', as_json=True, close=True)
+                    return
+                if clean_path == '/api/client/disconnect':
+                    client = parse_qs(urlsplit(self.path).query).get('client', [''])[0]
+                    with owner._sub_lock:
+                        sub = owner._clients.pop(client, None)
+                        if sub is not None:
+                            owner._unsubscribe(sub)
+                            owner._enqueue(sub, None)
+                    self._send_json(HTTPStatus.OK, {'ok': True}, close=True)
                     return
                 cmd = API_COMMANDS.get(clean_path)
                 if cmd is None:
@@ -311,10 +339,11 @@ class LocalWebServer:
                     theme = theme_provider()
                     if theme in ('light', 'dark'):
                         data = data.replace(b'data-theme=""', f'data-theme="{theme}"'.encode(), 1)
-                content_type = (
-                    mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
-                )
-                if content_type.startswith('text/') or content_type == 'application/json':
+                content_type = {
+                    '.js': 'text/javascript', '.css': 'text/css',
+                    '.json': 'application/json', '.svg': 'image/svg+xml',
+                }.get(target.suffix.lower()) or mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
+                if content_type.startswith('text/') or content_type in ('application/json', 'image/svg+xml'):
                     content_type += '; charset=utf-8'
                 self.send_response(HTTPStatus.OK)
                 self.send_header('Content-Type', content_type)
@@ -373,7 +402,8 @@ class LocalWebServer:
                         close=True,
                     )
                     return
-                if length > MAX_BODY_BYTES:
+                limit = 2 * MAX_BODY_BYTES + 1024 if cmd in ('import_pack', 'preview_pack') else MAX_BODY_BYTES
+                if length > limit:
                     self._send_json(
                         HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                         {'ok': False, 'message': '请求体过大', 'data': None},
@@ -426,6 +456,13 @@ class LocalWebServer:
                     )
                     return
                 sub, initial, snapshot_version = subscription
+                client = parse_qs(urlsplit(self.path).query).get('client', [''])[0]
+                if client:
+                    with owner._sub_lock:
+                        previous = owner._clients.get(client)
+                        if previous is not None:
+                            owner._enqueue(previous, None)
+                        owner._clients[client] = sub
                 self.close_connection = True
                 try:
                     # 防止对端停止读取时 write 永久阻塞关服线程。
@@ -478,7 +515,10 @@ class LocalWebServer:
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
                     return
                 finally:
-                    owner._unsubscribe(sub)
+                    with owner._sub_lock:
+                        if owner._clients.get(client) is sub:
+                            del owner._clients[client]
+                        owner._unsubscribe(sub)
 
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 """不往控制台刷访问日志。"""

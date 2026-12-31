@@ -33,7 +33,6 @@ from .defs import (
     LOW_PRIORITY_BLUEPRINT,
     LOW_PRIORITY_QUALITIES,
     LOW_PRIORITY_TYPES,
-    MAP_BLACKWATER,
     MAP_RALLY,
     MAPS,
     MAX_RUN_HOURS,
@@ -55,6 +54,7 @@ from .defs import (
     STOP_MODE_DURATION,
     STOP_MODE_OFF,
     STOP_MODES,
+    map_difficulties,
 )
 from .time_limit import format_clock, parse_clock
 
@@ -128,6 +128,8 @@ class BagelConfig(ApplicationConfig):
     def __init__(self, instance_idx: int, group_id: str) -> None:
         """加载当前账号和应用组的配置。"""
         super().__init__(APP_ID, instance_idx, group_id)
+        self.instance_idx = instance_idx
+        self.group_id = group_id
 
     @property
     def mode(self) -> str:
@@ -314,9 +316,7 @@ class BagelConfig(ApplicationConfig):
     @property
     def map_difficulties(self) -> tuple[str, ...]:
         """当前地图支持的跑刀难度。"""
-        if self.map_name == MAP_BLACKWATER:
-            return (DIFFICULTY_HARD, DIFFICULTY_HAZARD)
-        return DIFFICULTIES
+        return map_difficulties(self.map_name)
 
     @property
     def difficulty(self) -> str:
