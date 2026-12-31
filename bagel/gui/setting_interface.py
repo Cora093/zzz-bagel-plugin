@@ -15,9 +15,11 @@ from one_dragon_qt.widgets.setting_card.setting_card_base import SettingCardBase
 from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QCloseEvent,
+    QColor,
     QDesktopServices,
     QHideEvent,
     QKeyEvent,
+    QMouseEvent,
     QResizeEvent,
     QShowEvent,
 )
@@ -48,6 +50,7 @@ from qfluentwidgets import (
     PushButton,
     RadioButton,
     ScrollArea,
+    SegmentedWidget,
     SimpleCardWidget,
     StrongBodyLabel,
     SubtitleLabel,
@@ -112,7 +115,7 @@ from ..defs import (
     STOP_MODE_DURATION,
     STOP_MODE_OFF,
 )
-from ..red_items.names import NAMES
+from ..red_valuables import RedValuable, load_red_valuables, normalize_red_name
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
 from .setting_widgets import (
     WARN_TEXT_COLORS,
@@ -192,92 +195,258 @@ def _confirm_feedback(parent: QWidget) -> None:
         QDesktopServices.openUrl(QUrl(usage.ISSUES_URL))
 
 
+_WATCH_FILTER_ALL: str = 'all'
+_WATCH_FILTER_GENERAL: str = '通用'
+_WATCH_MAP_FILTERS: tuple[tuple[str, str], ...] = (
+    (_WATCH_FILTER_ALL, '全部'),
+    ('城郊幻境', '城郊幻境'),
+    ('雅努斯幻境', '雅努斯幻境'),
+    ('黑水基地', '黑水基地'),
+    ('拉力', '拉力'),
+    (_WATCH_FILTER_GENERAL, _WATCH_FILTER_GENERAL),
+)
+
+
+def _format_valuable_value(value: int) -> str:
+    """格式化贵重物品价位：整万显示如 300万，非整万按千分位显示如 666,666。"""
+    if value % 10000 == 0:
+        return f'{value // 10000}万'
+    return f'{value:,}'
+
+
+def _valuable_map_label(map_name: str) -> str:
+    """返回弹窗展示用的地图标签；跨图通用显示为「通用」。"""
+    return map_name or _WATCH_FILTER_GENERAL
+
+
+class _WatchItemRow(QWidget):
+    """关注物品弹窗中的单项行：左侧勾选框与名称，右侧简明地图标签，悬停显示完整信息。"""
+
+    def __init__(self, item: RedValuable, checked: bool, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.item: RedValuable = item
+        self.map_label: str = _valuable_map_label(item.map)
+        self.value_label: str = _format_valuable_value(item.value)
+        self.meta_text: str = f'· {self.map_label}'
+        self.tooltip_text: str = f'{item.name}\n价值：{item.value:,}\n地图：{self.map_label}'
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(8)
+        self.box: CheckBox = CheckBox(item.name, self)
+        self.box.setChecked(checked)
+        self.meta: CaptionLabel = CaptionLabel(self.meta_text, self)
+        self.meta.setTextColor(QColor(0, 0, 0, 150), QColor(255, 255, 255, 150))
+        self.meta.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.box, 1)
+        layout.addWidget(self.meta, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        for widget in (self, self.box, self.meta):
+            widget.setToolTip(self.tooltip_text)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        """点击右侧地图标签时一并切换勾选状态。"""
+        if event.button() == Qt.MouseButton.LeftButton and not self.box.geometry().contains(event.position().toPoint()):
+            self.box.toggle()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class _WatchValueGroup(QWidget):
+    """关注物品弹窗中的同价值分组：上方一行轻量标题，下方按多列网格排列组内物品。"""
+
+    def __init__(self, value: int, columns: int, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.value: int = value
+        self.visible_count: int = 0
+        self.items: list[RedValuable] = []
+        self.rows: dict[str, _WatchItemRow] = {}
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.title = CaptionLabel(self)
+        self.title.setTextColor(QColor(0, 0, 0, 140), QColor(255, 255, 255, 140))
+        layout.addWidget(self.title)
+        self.grid = QGridLayout()
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setHorizontalSpacing(8)
+        self.grid.setVerticalSpacing(2)
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        for col in range(columns):
+            self.grid.setColumnStretch(col, 1)
+        layout.addLayout(self.grid)
+
+    def set_visible_count(self, count: int) -> None:
+        """更新标题中的当前可见件数，并在空组时自动隐藏。"""
+        self.visible_count = count
+        self.title.setText(f'{_format_valuable_value(self.value)}（{count}）')
+        self.setVisible(count > 0)
+
+
 class _WatchDialog(MessageBoxBase):
-    """搜索仅改变显示范围，保存时提交全部勾选项。"""
+    """按相同价值严格分组展示红色贵重物品，支持地图筛选与搜索叠加过滤，隐藏已选项完整保留。"""
 
     def __init__(self, parent: QWidget, names: list[str]) -> None:
-        """沿用读名用的物品表，按窗口宽度排成一到三列。"""
+        """按静态数据表顺序构建弹窗，兼容亮暗主题与窄窗排版。"""
         super().__init__(parent)
-        width = min(790, max(350, parent.width() - 64))
+        width = min(820, max(420, parent.width() - 64))
         self.widget.setFixedWidth(width)
-        self._columns = max(1, (width - 70) // 235)
-        heading = QHBoxLayout()
-        heading.addWidget(SubtitleLabel('关注 Z 级贵重物品', self))
-        self.count = BodyLabel(self)
-        heading.addStretch(1)
-        heading.addWidget(self.count)
-        self.viewLayout.addLayout(heading)
+        self._columns = 2 if width >= 720 else 1
+
+        self.title_label = SubtitleLabel('关注列表', self)
+        self.viewLayout.addWidget(self.title_label)
+
+        self._map_filter_key: str = _WATCH_FILTER_ALL
+        self.map_filter: SegmentedWidget = SegmentedWidget(self)
+        self.map_filter.setAccessibleName('按地图筛选关注物品')
+        for key, label in _WATCH_MAP_FILTERS:
+            self.map_filter.addItem(key, label)
+        self.map_filter.setCurrentItem(_WATCH_FILTER_ALL)
+        self.map_filter.currentItemChanged.connect(self._on_map_filter_changed)
+        self.viewLayout.addWidget(self.map_filter)
 
         tools = QHBoxLayout()
         self.search = LineEdit(self)
-        self.search.setPlaceholderText('搜索物品名称')
+        self.search.setPlaceholderText('搜索物品名称或地图')
         self.search.setClearButtonEnabled(True)
         tools.addWidget(self.search, 1)
-        for label, state in (('全选', True), ('全不选', False)):
-            button = PushButton(label, self)
-            button.setToolTip(f'{label}对全部物品生效，包括搜索隐藏的物品')
-            button.clicked.connect(lambda _checked=False, checked=state: self._select_all(checked))
-            tools.addWidget(button)
+        self.select_visible_button = PushButton('全选', self)
+        self.select_visible_button.setToolTip('勾选当前筛选显示的全部物品')
+        self.select_visible_button.clicked.connect(lambda _checked=False: self._select_visible(True))
+        tools.addWidget(self.select_visible_button)
+        self.clear_visible_button = PushButton('清空', self)
+        self.clear_visible_button.setToolTip('取消当前筛选显示的已选物品，保留隐藏已选项')
+        self.clear_visible_button.clicked.connect(lambda _checked=False: self._select_visible(False))
+        tools.addWidget(self.clear_visible_button)
         self.viewLayout.addLayout(tools)
 
         self.scroll = ScrollArea(self)
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll.setFixedHeight(max(160, min(460, parent.height() - 260)))
+        self.scroll.setFixedHeight(max(160, min(460, parent.height() - 300)))
         body = QWidget(self.scroll)
-        self.grid = QGridLayout(body)
-        self.grid.setContentsMargins(0, 4, 14, 4)
-        self.grid.setSpacing(10)
-        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
-        for col in range(self._columns):
-            self.grid.setColumnStretch(col, 1)
+        self.body_layout = QVBoxLayout(body)
+        self.body_layout.setContentsMargins(0, 4, 14, 4)
+        self.body_layout.setSpacing(10)
+        self.body_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        chosen = set(names)
+        self.items: tuple[RedValuable, ...] = load_red_valuables()
+        self._total_names: int = len(self.items)
         self.boxes: dict[str, CheckBox] = {}
-        for name in NAMES:
-            box = CheckBox(name, body)
-            box.setChecked(name in names)
-            box.toggled.connect(self._update_count)
-            self.boxes[name] = box
+        self._rows: dict[str, _WatchItemRow] = {}
+        self._search_keys: dict[str, tuple[str, str]] = {}
+        self._visible_names: list[str] = []
+        self.groups: dict[int, _WatchValueGroup] = {}
+        self._value_order: list[int] = sorted({item.value for item in self.items}, reverse=True)
+        for value in self._value_order:
+            group = _WatchValueGroup(value, self._columns, body)
+            self.groups[value] = group
+            self.body_layout.addWidget(group)
+        for item in self.items:
+            group = self.groups[item.value]
+            row = _WatchItemRow(item, item.name in chosen, group)
+            row.box.toggled.connect(self._update_count)
+            group.items.append(item)
+            group.rows[item.name] = row
+            self.boxes[item.name] = row.box
+            self._rows[item.name] = row
+            self._search_keys[item.name] = (
+                normalize_red_name(item.name),
+                normalize_red_name(row.map_label),
+            )
         self.empty = CaptionLabel('没有匹配的物品', body)
+        self.body_layout.addWidget(self.empty)
         self.scroll.setWidget(body)
         self.scroll.enableTransparentBackground()
         self.viewLayout.addWidget(self.scroll)
+
+        self.count = CaptionLabel(self)
+        self.viewLayout.addWidget(self.count)
+
         self.yesButton.setText('保存')
         self.cancelButton.setText('取消')
         self.search.textChanged.connect(self._filter)
         self._filter('')
-        self._update_count()
+
+    def selected(self) -> list[str]:
+        """按静态表顺序返回全部已勾选物品纯名称（含筛选隐藏项）。"""
+        return [item.name for item in self.items if self.boxes[item.name].isChecked()]
 
     def selected_names(self) -> list[str]:
-        """获取勾选项，含搜索暂时隐藏的物品。"""
-        return [name for name, box in self.boxes.items() if box.isChecked()]
+        """兼容旧调用方，返回全部已勾选物品纯名称。"""
+        return self.selected()
+
+    def set_map_filter(self, key: str) -> None:
+        """切换当前地图筛选并刷新列表。"""
+        if key not in {k for k, _ in _WATCH_MAP_FILTERS}:
+            raise ValueError(f'未知地图筛选项：{key}')
+        if self.map_filter.currentRouteKey() != key:
+            self.map_filter.setCurrentItem(key)
+        else:
+            self._on_map_filter_changed(key)
+
+    def _on_map_filter_changed(self, key: str) -> None:
+        self._map_filter_key = key
+        self._filter(self.search.text())
+
+    def _matches_map(self, item: RedValuable) -> bool:
+        if self._map_filter_key == _WATCH_FILTER_ALL:
+            return True
+        if self._map_filter_key == _WATCH_FILTER_GENERAL:
+            return item.map == ''
+        return item.map == self._map_filter_key
 
     def _update_count(self) -> None:
-        self.count.setText(f'已关注 {len(self.selected_names())} / {len(NAMES)}')
+        total_selected = len(self.selected())
+        visible_count = len(self._visible_names)
+        if visible_count < self._total_names:
+            self.count.setText(f'已关注 {total_selected} / {self._total_names}（当前显示 {visible_count} 项）')
+        else:
+            self.count.setText(f'已关注 {total_selected} / {self._total_names}')
 
-    def _select_all(self, checked: bool) -> None:
-        for box in self.boxes.values():
+    def _select_visible(self, checked: bool) -> None:
+        """仅对当前筛选可见项全选或清空，保留隐藏已选项。"""
+        for name in self._visible_names:
+            box = self.boxes[name]
             with QSignalBlocker(box):
                 box.setChecked(checked)
         self._update_count()
 
     def _filter(self, query: str) -> None:
-        """略过间隔号、括号和书名号；空格分隔的关键词同时匹配。"""
-        terms = [re.sub(r'\W', '', term).casefold() for term in query.split()]
-        while self.grid.count():
-            self.grid.takeAt(0).widget().hide()
-        index = 0
-        for name, box in self.boxes.items():
-            key = re.sub(r'\W', '', name).casefold()
-            if all(term in key for term in terms):
-                self.grid.addWidget(box, index // self._columns, index % self._columns)
-                box.show()
-                index += 1
-            else:
-                box.hide()
-        if not index:
-            self.grid.addWidget(self.empty, 0, 0, 1, self._columns)
-        self.empty.setVisible(not index)
+        """叠加地图筛选与搜索词过滤（支持按物品名或地图名匹配，空格分隔多词同时满足），空组自动隐藏。"""
+        terms = [key for term in query.split() if (key := normalize_red_name(term))]
+        visible_names: list[str] = []
+        for value in self._value_order:
+            group = self.groups[value]
+            while group.grid.count():
+                widget = group.grid.takeAt(0).widget()
+                if widget is not None:
+                    widget.hide()
+            group_visible = 0
+            for item in group.items:
+                row = group.rows[item.name]
+                name_key, map_key = self._search_keys[item.name]
+                matched = self._matches_map(item) and all(
+                    term in name_key or term in map_key for term in terms
+                )
+                if matched:
+                    group.grid.addWidget(
+                        row,
+                        group_visible // self._columns,
+                        group_visible % self._columns,
+                    )
+                    row.show()
+                    row.box.show()
+                    visible_names.append(item.name)
+                    group_visible += 1
+                else:
+                    row.hide()
+                    row.box.hide()
+            group.set_visible_count(group_visible)
+        self._visible_names = visible_names
+        self.empty.setVisible(not visible_names)
         self.scroll.verticalScrollBar().setValue(0)
+        self._update_count()
 
 
 class _UsageDialog(MessageBoxBase):
@@ -403,7 +572,7 @@ _TRACKED_KEYS: tuple[str, ...] = ('auto_clean_warehouse', 'read_red_names', *_AD
 """页头「已修改 N 项」统计的配置键：高级设置三组和主页面的运行开关。"""
 _KEY_NAMES: dict[str, str] = {
     'auto_clean_warehouse': '自动出售',
-    'read_red_names': '读取红色贵重物品名称',
+    'read_red_names': '出红记录与提醒',
     'blueprint_priority': '蓝图优先',
     'low_priority_mode': '低优先级物品',
     'skip_low_yield': '低出货跳过',
@@ -982,10 +1151,11 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         title = _KEY_NAMES['read_red_names']
         self.read_red_names: SettingSwitch = SettingSwitch(title, parent)
         self.read_red_names.state_changed.connect(self._refresh_summaries)
-        self.watch_button = PushButton('关注物品', parent)
+        self.watch_button = PushButton('关注列表', parent)
         self.watch_button.clicked.connect(self._edit_watched_names)
         names_card = _row_card(
-            FluentIcon.SEARCH, title, '列出红色贵重物品，命中关注时单独提醒，结束时一并汇总。读名需几秒',
+            FluentIcon.SEARCH, title,
+            '记录本局带出的红色贵重物品，命中关注单独提醒。',
             parent, [self.watch_button, self.read_red_names],
         )
         return [self.stop_condition_card, self.sale_card, names_card]
@@ -2091,7 +2261,12 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             return
         config = self.config
         count = len(config.watched_red_names)
-        self.watch_button.setText(f'关注物品（{count}）' if count else '关注物品')
+        self.watch_button.setText(f'关注列表（{count}）' if count else '关注列表')
+        self.watch_button.setToolTip(
+            '选择获得时单独提醒的物品。'
+            if config.read_red_names
+            else '开启出红记录与提醒后，获得所选物品会单独提醒。'
+        )
         enabled = config.auto_clean_warehouse is True
         craft_tag = f' · 满 {CRAFT_DISK_TRIGGER_COUNT} 盘自动管理' if config.auto_craft_disk is True else ''
         if enabled:

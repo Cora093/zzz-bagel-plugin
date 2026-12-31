@@ -42,6 +42,7 @@ from .operation.operation import (
 )
 from .operation.organize_backpack import BagelOrganizeBackpack
 from .operation.settle import BagelSettleWarehouse
+from .red_name_diag import prune_red_name_failures
 from .route import route_stats
 from .route.input_worker import TurnRatioMemory
 from .route.route_model import now_iso
@@ -502,6 +503,7 @@ class BagelApp(ZApplication):
         self._time_limit_stop_note = None
         self._route_recorder.prune()
         screenshot.prune_screenshots(self.ctx)
+        prune_red_name_failures(self.ctx)
 
     def _reset_round_route(self) -> None:
         """新的一局开始前清空地图、出生点和路线。"""
@@ -1603,8 +1605,15 @@ class BagelApp(ZApplication):
         try:
             result = op.execute()
         finally:
-            # 只开结束通知、手动停止和异常收尾时也要保留本局读数。
-            if current is not None and current.red_names is None:
+            # 仅在产出读名结果，或已开始有效扫描且未停止/未暂停时写入；未开始扫描、暂停或进节点前手停不覆盖原分类计数。
+            if current is not None and current.red_names is None and (
+                op.red_names is not None
+                or (
+                    getattr(op, 'red_names_attempted', False) is True
+                    and not is_context_stopped(self.ctx)
+                    and not is_context_paused(self.ctx)
+                )
+            ):
                 watched = getattr(self.config, 'watched_red_names', ())
                 current.set_red_names(op.red_names, watched if isinstance(watched, (list, tuple)) else ())
         self._record_auction_settlement(op, result.success)

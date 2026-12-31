@@ -5,6 +5,7 @@ from enum import Enum
 
 from one_dragon.base.config.config_item import ConfigItem
 from one_dragon.base.operation.application.application_config import ApplicationConfig
+from one_dragon.utils.log_utils import log
 
 from .const import APP_ID
 from .defs import (
@@ -515,20 +516,22 @@ class BagelConfig(ApplicationConfig):
         value = self.get('watched_red_names', [])
         if not isinstance(value, list) or not value:
             return []
-        from .red_items.names import NAMES
+        from .red_valuables import load_red_valuable_names
 
+        names = load_red_valuable_names()
         chosen = {name for name in value if isinstance(name, str)}
-        return [name for name in NAMES if name in chosen]
+        return [name for name in names if name in chosen]
 
     @watched_red_names.setter
     def watched_red_names(self, value: list[str]) -> None:
         """只保存可识别的 Z 级贵重物品，不改读名开关。"""
-        from .red_items.names import NAMES
+        from .red_valuables import load_red_valuable_names
 
+        names = load_red_valuable_names()
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise ValueError('watched_red_names 必须是物品名称列表')
-        self._set_names_checked(value, NAMES, '关注物品')
-        self.update('watched_red_names', [name for name in NAMES if name in value])
+        self._set_names_checked(value, names, '关注物品')
+        self.update('watched_red_names', [name for name in names if name in value])
 
     @property
     def sell_mode(self) -> str:
@@ -750,6 +753,20 @@ class BagelConfig(ApplicationConfig):
             raise ValueError('auto_clean_warehouse 必须是布尔值')
         if type(self.read_red_names) is not bool:
             raise ValueError('read_red_names 必须是布尔值')
+        raw_watched = self.get('watched_red_names', None)
+        if raw_watched is not None:
+            if not isinstance(raw_watched, list) or any(not isinstance(item, str) for item in raw_watched):
+                log.warning('贝果配置：watched_red_names 不是字符串列表，已忽略无效项')
+            else:
+                from .red_valuables import load_red_valuable_names
+
+                known = set(load_red_valuable_names())
+                unknown = [item for item in raw_watched if item not in known]
+                if unknown:
+                    log.warning(
+                        '贝果配置：watched_red_names 包含未收录的物品，已自动忽略：%s',
+                        '、'.join(unknown[:5]),
+                    )
         if type(self.auto_craft_disk) is not bool:
             raise ValueError('auto_craft_disk 必须是布尔值')
         if self.sell_mode not in SELL_MODES:

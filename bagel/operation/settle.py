@@ -4,6 +4,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from one_dragon.base.geometry.point import Point
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.utils.log_utils import log
@@ -15,10 +16,8 @@ from ..defs import (
     SELL_MODE_WAREHOUSE,
     SELL_MODES,
 )
-from ..red_items import inspect_warehouse
-from ..red_items.recognition import card_top
-from ..red_items.warehouse import WarehouseNotRestored
 from ..vision import screen
+from ..vision.red_names import card_top
 from ..vision.sale_preview import (
     PlannedSaleSlot,
     count_kept_s_disks,
@@ -31,6 +30,7 @@ from ..vision.slots import safe_occupied_indices
 from .clean import BagelCleanWarehouse
 from .deposit import BagelDeposit
 from .operation import is_context_paused, is_context_stopped
+from .read_red_names import WarehouseNotRestored, inspect_warehouse
 from .sell_safe import BagelSellSafeItems, SaleReadFrame
 from .store_carried import BagelStoreCarried
 from .wait_warehouse import BagelWarehouseOperation
@@ -48,6 +48,10 @@ class _ReadonlyRecheck:
     reason: str
     fail_reason: str
     count: int = 1
+
+
+_RED_CARD_CLOSE_POINT = Point(800, 898)
+_RED_CARD_MAX_CLOSES = 2
 
 
 class BagelSettleWarehouse(BagelWarehouseOperation):
@@ -116,6 +120,8 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         """结算仓库刚就绪、出售和入仓前的整屏截图，只用于每局通知；启动转存不记。"""
         self.red_name_attempt = None if starting else red_name_attempt
         self.red_names: tuple[str, ...] | None = None
+        self.red_names_attempted: bool = False
+        self._red_card_close_attempts: int = 0
         self._paused_usage_time: float | None = None
         self._first_pause_start_time: float | None = None
         self._max_seen_frame: float | None = None
@@ -139,6 +145,8 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         self.sale_coins = None
         self.pre_deposit_screenshot = None
         self.red_names = None
+        self.red_names_attempted = False
+        self._red_card_close_attempts = 0
         self.carried_s_disks = 0
         self._disks_counted = False
         self._paused_usage_time = None
@@ -264,9 +272,19 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         if self.pre_deposit_screenshot is None:
             self.pre_deposit_screenshot = self.last_screenshot
             if self.red_name_attempt is not None:
+                def _mark_red_names_started() -> None:
+                    self.red_names_attempted = True
+
                 try:
-                    self.red_names = inspect_warehouse(self.ctx, self.red_name_attempt)
+                    self.red_names = inspect_warehouse(
+                        self.ctx,
+                        self.red_name_attempt,
+                        on_scan_started=_mark_red_names_started,
+                    )
+                    if self.red_names is not None:
+                        self.red_names_attempted = True
                 except WarehouseNotRestored as exc:
+                    self.red_names_attempted = True
                     self.red_names = exc.rows
                     return self.round_fail(str(exc))
                 except Exception as exc:
@@ -274,8 +292,22 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
                 # 读取会开关详情卡，旧画面不能用于出售或入仓。
                 return self.round_wait('重新核对结算仓库', wait=0.2)
         if self.red_name_attempt is not None:
-            if card_top(self.last_screenshot) is not None:
-                return self.round_retry('等待物品详情关闭', wait=0.5)
+            try:
+                detail_open = card_top(self.last_screenshot) is not None
+            except Exception as exc:
+                log.warning('贝果结算：检查红色物品详情卡状态异常，继续核验：%s', exc)
+                detail_open = False
+            if detail_open:
+                if self._red_card_close_attempts < _RED_CARD_MAX_CLOSES:
+                    self._red_card_close_attempts += 1
+                    log.info(
+                        '贝果结算：检测到物品详情未关闭，尝试点击空白处关闭（%s/%s）',
+                        self._red_card_close_attempts, _RED_CARD_MAX_CLOSES,
+                    )
+                    self.ctx.controller.click(_RED_CARD_CLOSE_POINT, press_time=0.08)
+                    return self.round_wait('等待物品详情关闭', wait=0.5)
+                return self.round_fail('读名后物品详情仍未关闭，停止并保留现场')
+            self._red_card_close_attempts = 0
             if self.red_names:
                 # 入仓会直接读取这个区域，详情卡关闭动画结束前不能把旧帧当作基线。
                 header = screen.read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量')

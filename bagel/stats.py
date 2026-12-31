@@ -176,6 +176,15 @@ def format_red_names(names: Sequence[str]) -> str:
     return ' / '.join(names) or '无'
 
 
+def _unknown_red_valuable_count(items: Sequence[BagelItemRecord]) -> int:
+    """统计本局账本中红色贵重物品的件数；数量未读到时按 1 件计。"""
+    return sum(
+        item.quantity or 1
+        for item in items
+        if item.quality == QUALITY_RED and item.item_type == '贵重物品'
+    )
+
+
 @dataclass
 class BagelContainerStat:
     """路线里一个容器的收益与用时，只用于路线数据记录。"""
@@ -222,14 +231,11 @@ class BagelRound:
     def set_red_names(self, names: tuple[str, ...] | None, watched: Sequence[str] = ()) -> None:
         """以结算页为准。无法确认画面时，只给本局已记账的红色贵重物品占位。"""
         if names is None:
-            names = tuple(
-                '未识别' for item in self.items
-                if item.quality == QUALITY_RED and item.item_type == '贵重物品'
-            )
+            names = ('未识别',) * _unknown_red_valuable_count(self.items)
         self.red_names = names
-        from .red_items.names import NAMES
+        from .red_valuables import load_red_valuable_names
 
-        chosen = set(NAMES).intersection(watched)
+        chosen = set(load_red_valuable_names()).intersection(watched)
         self.watch_hits = tuple(name for name in names if name in chosen)
 
 
@@ -252,6 +258,9 @@ class BagelRunStats:
         """调查收益没读到的局数，不计入合计。"""
         self.red_totals: dict[str, int] = {}
         self.red_names: list[str] | None = None
+        self._round_red_entries: list[tuple[str, ...] | int] = []
+        """按入场顺序记录每局读名状态：已读名局存名单元组，未读名局存本局账本红贵重物品件数。"""
+        self._has_red_name_scan: bool = False
         self.watch_hits: list[str] = []
         self.sale_count: int = 0
         self.sale_coins: int = 0
@@ -346,10 +355,13 @@ class BagelRunStats:
             self.income_unknown_rounds += 1
         red = red_counts(current.items)
         if current.red_names is not None:
-            if self.red_names is None:
-                self.red_names = []
-            self.red_names.extend(current.red_names)
+            self._round_red_entries.append(current.red_names)
+            self._has_red_name_scan = True
             self.watch_hits.extend(current.watch_hits)
+        else:
+            self._round_red_entries.append(_unknown_red_valuable_count(current.items))
+        if self._has_red_name_scan:
+            self.red_names = self._merged_red_names()
         for item_type, count in red.items():
             self.red_totals[item_type] = self.red_totals.get(item_type, 0) + count
         room = ''
@@ -387,9 +399,14 @@ class BagelRunStats:
         if (keycard := self._keycard_text()) is not None:
             lines.append(keycard)
         if self.finished_rounds:
-            red = format_red_names(self.red_names) if self.red_names is not None else format_red(self.red_totals)
+            merged_red_names = self._merged_red_names()
+            red = (
+                format_red_names(merged_red_names)
+                if merged_red_names is not None
+                else format_red(self.red_totals)
+            )
             lines.append(f'红色物品：{red}')
-            if self.red_names is not None:
+            if merged_red_names is not None:
                 lines.append(f'关注物品：{format_red_names(self.watch_hits)}')
         if rally and self._map_counts:
             lines.append('分图统计')
@@ -439,6 +456,18 @@ class BagelRunStats:
             '贝果出售统计：本次获得 %s 齿轮硬币；累计出售 %s 次，共 %s（%s 次未读到）',
             coins, self.sale_count, self.sale_coins, self.sale_unknown,
         )
+
+    def _merged_red_names(self) -> list[str] | None:
+        """仅当至少一局进入名单模式时按入场顺序汇总，未读名局按账本红贵重物品件数补占位。"""
+        if not self._has_red_name_scan:
+            return None
+        merged: list[str] = []
+        for entry in self._round_red_entries:
+            if isinstance(entry, int):
+                merged.extend(('未识别',) * entry)
+            else:
+                merged.extend(entry)
+        return merged
 
     def _elapsed(self) -> float:
         """任务开始以来扣除暂停后的秒数。"""
