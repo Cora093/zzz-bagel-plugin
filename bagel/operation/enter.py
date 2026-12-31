@@ -13,7 +13,6 @@ from zzz_od.operation.back_to_normal_world import BackToNormalWorld
 from zzz_od.operation.transport import Transport
 
 from ..defs import (
-    DEFAULT_CLEAN_FILTER_GROUPS,
     DEFAULT_DIFFICULTY,
     DEFAULT_SELL_MODE,
     DIFFICULTY_HAZARD,
@@ -21,7 +20,7 @@ from ..defs import (
     MAP_JANUS,
     RECOMMENDED_VALUE,
     SELECT_PAGE_MAPS,
-    SELL_MODE_WAREHOUSE,
+    SELL_MODE_SAFE,
 )
 from ..route.route_recorder import is_foreground
 from ..vision.screen import (
@@ -57,6 +56,7 @@ from .world_recovery import BagelWorldRecovery, Scene
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
 
+    from cv2.typing import MatLike
     from one_dragon.base.operation.operation_base import OperationResult
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
@@ -99,6 +99,7 @@ class BagelEnter(BagelOperation):
         """正式应用首次入场允许清空并重建快捷手册入口；独立工具默认复用现有贝果页。
 
         Args:
+            recovery_auto_clean, recovery_sell_mode, recovery_filter_groups: 兼容旧调用，启动恢复一律只转存。
             map_name: 选图页要选择的入口名称（单张地图或「拉力调查模式」）。
             check_card_stock: 是否在入场前核对已选房间门禁卡的持有张数；不核对时只做零携带。
             card_rooms: 单图开房卡已选房间 ``(标识, 显示名称)``，按房间清单顺序。
@@ -142,11 +143,6 @@ class BagelEnter(BagelOperation):
         self.target_recommended_value: str = DIFFICULTY_RECOMMENDED_VALUES.get(difficulty, RECOMMENDED_VALUE)
         """目标难度的推荐价值；三张地图共用同一张表。"""
         self.need_investment: bool = (self.difficulty == DIFFICULTY_HAZARD)
-        self.recovery_auto_clean: bool = recovery_auto_clean
-        self.recovery_sell_mode: str = recovery_sell_mode
-        self.recovery_filter_groups: tuple[tuple[str, ...], ...] = (
-            recovery_filter_groups if recovery_filter_groups is not None else DEFAULT_CLEAN_FILTER_GROUPS
-        )
         self.allow_clear_loadout: bool = allow_clear_loadout
         self.allow_world_recovery: bool = allow_world_recovery
         self.prepare_shortcut_entry: bool = prepare_shortcut_entry
@@ -166,6 +162,9 @@ class BagelEnter(BagelOperation):
         self._warning_started_at: float = 0
         self._warning_reclicked: bool = False
         self._resume_check: bool = False
+        self._pause_epoch: int = 0
+        self._capture_epoch: int = 0
+        self._discarded_until: float = -1
 
     def handle_init(self) -> None:
         """重复运行时清除上一局的确认状态。"""
@@ -186,6 +185,8 @@ class BagelEnter(BagelOperation):
         self._warning_started_at = 0
         self._warning_reclicked = False
         self._resume_check = False
+        self._pause_epoch = self._capture_epoch = 0
+        self._discarded_until = -1
         self.card_stock = None
         self.stock_checked = False
         self.auction_coin_claimed = False
@@ -257,11 +258,31 @@ class BagelEnter(BagelOperation):
             return 'wrong'
         return 'unknown'
 
-    def handle_pause(self) -> None:
-        """暂停后撤销入场资格，不能信任用户可能已改变的携带与选择。"""
-        super().handle_pause()
+    def screenshot(self) -> MatLike | None:
+        """截屏或后续识别跨过暂停时，连同缓存中同一时间戳的画面一起作废。"""
+        self._capture_epoch = self._pause_epoch
+        frame = super().screenshot()
+        if self._capture_epoch != self._pause_epoch:
+            self._discarded_until = max(self._discarded_until, self.last_screenshot_time)
+        return frame
+
+    def _invalidate_entry(self) -> None:
+        self._pause_epoch += 1
+        self._discarded_until = max(self._discarded_until, self.last_screenshot_time)
         self._resume_check = True
         self.zero_checked = False
+
+    def handle_pause(self) -> None:
+        self._invalidate_entry()
+        super().handle_pause()
+
+    def handle_resume(self) -> None:
+        """快速恢复时宿主可能跳过暂停回调，仍要重新核对携带和难度。"""
+        self._invalidate_entry()
+        super().handle_resume()
+
+    def _interrupted_frame(self) -> bool:
+        return self._capture_epoch != self._pause_epoch or self.last_screenshot_time <= self._discarded_until
 
     def _at_compendium(self) -> bool:
         """无颜色过滤识别快捷手册页签，兼容亮黄页签环境。"""
@@ -310,13 +331,7 @@ class BagelEnter(BagelOperation):
         if scene == Scene.HUB and self._hub_in_progress():
             return self.round_fail(self.STATUS_IN_PROGRESS)
         if scene == Scene.REWARD:
-            if not self.node_clicked:
-                error = self._click_guarded_text(
-                    self.last_screenshot, '贝果-仓库', '撤离奖励确认', self._check_start_click,
-                )
-                if error is not None:
-                    return error
-            return self.round_wait('等待撤离奖励提示关闭', wait=0.5)
+            return self.round_fail('无法核对撤离奖励与仓库空位，停止并保留现场，请手动处理')
         if scene in (Scene.RESULT, Scene.COIN, Scene.MATERIAL):
             if scene == Scene.RESULT:
                 error = self._click_guarded_text(self.last_screenshot, '贝果-结算', '继续', self._check_start_click)
@@ -349,8 +364,13 @@ class BagelEnter(BagelOperation):
     def _check_start_click(self) -> OperationRoundResult | None:
         """文字定位期间暂停、过期或失焦时，不再操作旧画面。"""
         hwnd = self.ctx.controller.game_win.get_hwnd()
-        if (hwnd is None or not is_foreground(hwnd) or is_context_stopped(self.ctx)
-                or is_context_paused(self.ctx) or self._resume_check or not 0 <= time.time() - self.last_screenshot_time <= 2):
+        if self._input_timed_out():
+            return self.round_fail('贝果入口已超时，停止并保留现场')
+        if hwnd is None or not is_foreground(hwnd) or is_context_stopped(self.ctx):
+            return self.round_fail('贝果入口已停止或失去焦点，停止并保留现场')
+        if is_context_paused(self.ctx) or self._interrupted_frame():
+            return self.round_wait('暂停后重新识别贝果入口', wait=0.2)
+        if not 0 <= time.time() - self.last_screenshot_time <= 2:
             return self.round_fail('贝果入口画面已过期或失去焦点，停止并保留现场')
         return None
 
@@ -369,24 +389,28 @@ class BagelEnter(BagelOperation):
                 or parse_capacity_pair(read_area(self.ctx, self.last_screenshot, '贝果-仓库', '仓库数量')) is None):
             return self.round_retry('无法核对启动仓库数量', wait=0.5)
         settlement = self._has('返回研究站', '贝果-仓库')
-        if self.recovery_sell_mode == SELL_MODE_WAREHOUSE:
-            stored = BagelSettleWarehouse(
-                self.ctx, self.recovery_auto_clean,
-                sell_mode=SELL_MODE_WAREHOUSE,
-                filter_groups=self.recovery_filter_groups,
-                sell_due=False, starting=True,
-            ).execute()
-        else:
-            # 仅卖本局模式下启动遗留携带物只入仓、绝不出售，保护用户进入前携带或库存物品。
-            stored = BagelSettleWarehouse(
-                self.ctx, False, starting=True, starting_settlement=settlement,
-            ).execute()
+        epoch = self._capture_epoch
+        if self._interrupted_frame():
+            return self.round_wait('暂停后重新核对启动仓库', wait=0.2)
+        # 启动前的物资不属于本次刷取，不能用批量出售腾位或跳过独立奖励的容量检查。
+        stored = BagelSettleWarehouse(
+            self.ctx, False, sell_mode=SELL_MODE_SAFE, starting=True, starting_settlement=settlement,
+        ).execute()
         self.screenshot()
         if not stored.success:
             return self.round_by_op_result(stored)
         if not settlement:
             return self.round_success('启动仓库返回')
-        result = BagelReturn(self.ctx).execute()
+        reserved = (stored.data or {}).get('reward_reserve', 0)
+
+        def can_return(stamp: float, reward: bool) -> bool:
+            hwnd = self.ctx.controller.game_win.get_hwnd()
+            return (hwnd is not None and is_foreground(hwnd) and not is_context_stopped(self.ctx)
+                    and not is_context_paused(self.ctx) and not self._input_timed_out() and epoch == self._pause_epoch
+                    and stamp > self.last_screenshot_time and 0 <= time.time() - stamp <= 2
+                    and (not reward or reserved > 0))
+
+        result = BagelReturn(self.ctx, startup_check=can_return).execute()
         self.screenshot()
         return self.round_by_op_result(result)
 
@@ -570,7 +594,10 @@ class BagelEnter(BagelOperation):
     @operation_node(name='选择难度', timeout_seconds=15)
     def choose_difficulty(self) -> OperationRoundResult:
         """选中后用对应推荐价值与地图名复核，不能只检测页签文字存在。"""
-        if self._map_state() == 'ok':
+        state = self._map_state()
+        if self._interrupted_frame():
+            return self.round_wait('暂停后重新核对选图', wait=0.25)
+        if state == 'ok':
             self._resume_check = False
             return self.round_success()
         selected = read_area(self.ctx, self.last_screenshot, '贝果-选图', '选中地图')

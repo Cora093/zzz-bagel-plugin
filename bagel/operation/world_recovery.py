@@ -15,6 +15,7 @@ from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.base.screen import screen_utils
 from one_dragon.utils import str_utils
 
+from ..defs import SELL_MODE_SAFE
 from ..route.route_recorder import is_foreground
 from ..screens import ensure_screens
 from ..vision.screen import read_area, warehouse_sale_state
@@ -25,6 +26,7 @@ from .operation import (
     is_context_paused,
     is_context_stopped,
 )
+from .settle import BagelSettleWarehouse
 from .store_carried import BagelStoreCarried, carried_is_empty
 
 if TYPE_CHECKING:
@@ -96,11 +98,21 @@ class BagelWorldRecovery(BagelOperation):
 
     def __init__(self, ctx: ZContext) -> None:
         super().__init__(ctx, op_name='贝果-安全返回大世界', timeout_seconds=75, need_check_game_win=False)
+        self._reset_recovery()
+
+    def handle_init(self) -> None:
+        """重复执行时不能沿用上次的入仓结论或奖励确认资格。"""
+        super().handle_init()
+        self._reset_recovery()
+
+    def _reset_recovery(self) -> None:
         self._previous = Scene.UNKNOWN
         self._stamp = 0.0
         self._after = 0.0
         self._epoch = 0
         self._stored = False
+        self._capacity_check: BagelSettleWarehouse | None = None
+        self._reward_epoch: int | None = None
         self._sent: set[Scene] = set()
 
     @classmethod
@@ -235,14 +247,24 @@ class BagelWorldRecovery(BagelOperation):
         epoch = self._epoch
         super().screenshot()
         if self._epoch != epoch:
+            self._stamp = max(self._stamp, self.last_screenshot_time)
             self.last_screenshot = None
         return self.last_screenshot
 
+    def _discard_observation(self) -> None:
+        self._epoch += 1
+        self._stamp = max(self._stamp, self.last_screenshot_time)
+        self._previous = Scene.UNKNOWN
+
     def handle_pause(self) -> None:
         """暂停期间即使 OCR 已经返回，也不得沿用其结果。"""
-        self._epoch += 1
-        self._previous = Scene.UNKNOWN
+        self._discard_observation()
         super().handle_pause()
+
+    def handle_resume(self) -> None:
+        """暂停通知到达时若已恢复，宿主可能只调用恢复回调。"""
+        self._discard_observation()
+        super().handle_resume()
 
     def execute(self) -> OperationResult:
         """只在实际执行时切换输入模式，返回后恢复。"""
@@ -308,7 +330,22 @@ class BagelWorldRecovery(BagelOperation):
         if self._stored:
             if not carried_is_empty(self.ctx, self.last_screenshot):
                 return self.round_fail('未能确认携带物已入仓，停止并保留现场')
-            return self._leave_page(Scene.WAREHOUSE, epoch)
+            # 撤离奖励要到返回研究站时才转移。只复用结算末验，绝不执行出售或清仓流程。
+            if self._capacity_check is None:
+                self._capacity_check = BagelSettleWarehouse(self.ctx, auto_clean=False, sell_mode=SELL_MODE_SAFE)
+            check = self._capacity_check
+            # 这里只调用只读核验，未单独订阅暂停事件。复核期限沿用本次恢复的运行时间。
+            check.operation_start_time = self.operation_start_time
+            check.pause_total_time = self.pause_total_time
+            check.last_screenshot = self.last_screenshot
+            check.last_screenshot_time = self.last_screenshot_time
+            verified = check.verify_warehouse_capacity()
+            if not verified.is_success:
+                return verified
+            result = self._leave_page(Scene.WAREHOUSE, epoch)
+            if Scene.WAREHOUSE in self._sent and verified.data['reward_reserve'] > 0:
+                self._reward_epoch = epoch
+            return result
         result = BagelStoreCarried(self.ctx, allow_input=lambda: self._active() and epoch == self._epoch).execute()
         if not result.success:
             return self.round_by_op_result(result)
@@ -318,6 +355,8 @@ class BagelWorldRecovery(BagelOperation):
 
     def _leave_page(self, scene: Scene, epoch: int) -> OperationRoundResult:
         """仅处理已经结算的奖励和局外返回，不进入任何开局或交易流程。"""
+        if scene == Scene.REWARD and self._reward_epoch != epoch:
+            return self.round_fail('未能核对撤离奖励与仓库空位，停止并保留现场')
         if scene in (Scene.PREPARE, Scene.MAP, Scene.HUB, Scene.COMPENDIUM):
             result = self.round_by_click_area('菜单', '返回')
             if not result.is_success:
@@ -342,6 +381,8 @@ class BagelWorldRecovery(BagelOperation):
         return self._sent_once(scene)
 
     def _sent_once(self, scene: Scene) -> OperationRoundResult:
+        # 进入其他页面后再出现的奖励提示不属于刚才核对的仓库。
+        self._reward_epoch = None
         self._sent.add(scene)
         self._after = time.time() + 0.6
         return self.round_wait('已操作，等待贝果画面切换', wait=0.6)

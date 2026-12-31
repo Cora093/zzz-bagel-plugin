@@ -238,7 +238,7 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
     def _deposit(self, retry: bool = False) -> OperationResult:
         """启动转存核对全部携带物，正式结算核对安全箱剩余物品。"""
         if self.starting:
-            result = BagelStoreCarried(self.ctx, return_on_remaining=True, click_when_empty=retry).execute()
+            result = BagelStoreCarried(self.ctx, return_on_remaining=True, click_when_empty=retry, startup=True).execute()
             if result.success and result.status != BagelDeposit.STATUS_FULL:
                 result.status = BagelDeposit.STATUS_DONE if result.data.get('moved', 0) else BagelDeposit.STATUS_EMPTY
             return result

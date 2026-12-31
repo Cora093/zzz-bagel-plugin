@@ -11,6 +11,8 @@ from one_dragon.utils import cv2_utils
 
 from bagel.defs import PLUGIN_DIR
 from bagel.operation import enter as module
+from bagel.operation import go_back
+from bagel.operation import operation as common
 from bagel.operation.claim_auction_coin import BagelClaimAuctionCoin
 from bagel.operation.enter import BagelEnter
 from bagel.operation.exit import BagelExit
@@ -84,13 +86,15 @@ def test_finished_raid_and_safe_preparation_keep_existing_entry_path(entry, monk
         assert entry._click_guarded_text.call_args.args[1:3] == ('贝果-结算', '继续')
 
 
-def test_reward_acknowledgement_is_limited_to_one_click(entry, monkeypatch):
+def test_standalone_reward_prompt_without_capacity_proof_must_stop(entry, monkeypatch):
     monkeypatch.setattr(BagelWorldRecovery, 'identify', Mock(return_value=Scene.REWARD))
-    assert not entry.recover_start().is_success
-    entry.node_clicked = True
-    assert not entry.recover_start().is_success
-    entry._click_guarded_text.assert_called_once()
-    assert entry._click_guarded_text.call_args.args[1:3] == ('贝果-仓库', '撤离奖励确认')
+    result = entry.recover_start()
+    assert result.is_fail and '仓库' in result.status
+    assert entry._get_next_node(result) is None
+    assert entry.out_of_raid_retry_failure(OperationResult(False, result.status)) is None
+    entry._click_guarded_text.assert_not_called()
+    entry.ctx.controller.click.assert_not_called()
+    BagelWaitWarehouse.execute.assert_not_called()
     BagelExit.execute.assert_not_called()
 
 
@@ -140,3 +144,161 @@ def test_standard_hub_still_opens_selection(entry, monkeypatch):
     assert not entry.open_map().is_fail
     entry._click_guarded_text.assert_called_once()
     assert entry._click_guarded_text.call_args.args[1:3] == ('贝果计划-主页面', '前往空洞')
+
+
+@pytest.fixture
+def map_entry(entry, monkeypatch):
+    """走真实截图与点击前复核，只替换画面来源、OCR、键鼠和时钟。"""
+    del entry.screenshot, entry._click_guarded_text
+    entry._current_node = entry._node_map['打开贝果选图']
+    entry._at_main_page.return_value = True
+    entry.update_screen_after_operation = Mock()
+    entry.ctx.screen_loader.get_area.return_value = Mock(text='前往空洞', lcs_percent=1.0)
+    entry.ctx.ocr_service.get_ocr_result_list.return_value = [Mock(data='前往空洞')]
+    entry.ctx.controller.screenshot.side_effect = [(stamp, entry.last_screenshot) for stamp in (99.4, 99.6, 99.8)]
+    monkeypatch.setattr(module, 'read_area', Mock(return_value='前往空洞'))
+    monkeypatch.setattr(module, 'is_foreground', lambda hwnd: True)
+    monkeypatch.setattr(module, 'time', Mock(time=lambda: 100.0))
+    monkeypatch.setattr(common, 'time', Mock())
+    return entry
+
+
+@pytest.mark.parametrize('step', ['传送', '领币'])
+def test_pause_before_map_allows_fresh_hub_but_requires_difficulty_recheck(map_entry, monkeypatch, step):
+    op = map_entry
+
+    def pause_in_child(*_):
+        op.handle_pause()
+        op.handle_resume()
+        return OperationResult(True)
+
+    if step == '传送':
+        monkeypatch.setattr(module, 'Transport', Mock())
+        monkeypatch.setattr(module, 'execute_foreign_operation', pause_in_child)
+        assert op.transport_for_shortcut().is_success
+    else:
+        BagelClaimAuctionCoin.execute.side_effect = pause_in_child
+        assert op.claim_daily_auction_coin_step().is_success
+    op.screenshot()
+    assert not op.open_map().is_fail
+    op.ctx.controller.click.assert_called_once()
+    assert op._resume_check
+    op._map_state = Mock(return_value='ok')
+    assert op.choose_difficulty().is_success
+    assert not op._resume_check
+
+
+@pytest.mark.parametrize('step', ['截图', 'OCR'])
+def test_pause_interleaved_with_map_detection_discards_only_current_frame(map_entry, step):
+    op = map_entry
+
+    def interrupted(*args, **kwargs):
+        op.handle_pause()
+        op.handle_resume()
+        return (99.4, op.last_screenshot) if step == '截图' else [Mock(data='前往空洞')]
+
+    interrupt = op.ctx.controller.screenshot if step == '截图' else op.ctx.ocr_service.get_ocr_result_list
+    interrupt.side_effect = interrupted
+    op.screenshot()
+    assert not op.open_map().is_fail
+    op.ctx.controller.click.assert_not_called()
+    interrupt.side_effect = None
+    op.ctx.controller.screenshot.side_effect = [(99.8, op.last_screenshot)]
+    op.screenshot()
+    assert not op.open_map().is_fail
+    op.ctx.controller.click.assert_called_once()
+    assert op._resume_check
+
+
+def test_repeated_frame_after_pause_is_not_new_evidence(map_entry):
+    op = map_entry
+    op.ctx.controller.screenshot.side_effect = [(stamp, op.last_screenshot) for stamp in (99.4, 99.4, 99.8)]
+    op.screenshot()
+    op.handle_pause()
+    op.handle_resume()
+    op.screenshot()
+    assert not op.open_map().is_fail
+    op.ctx.controller.click.assert_not_called()
+    op.screenshot()
+    assert not op.open_map().is_fail
+    op.ctx.controller.click.assert_called_once()
+
+
+def test_resume_event_alone_invalidates_interrupted_screenshot(map_entry):
+    op = map_entry
+    op.screenshot()
+    op.handle_resume()
+    assert not op.open_map().is_fail
+    op.ctx.controller.click.assert_not_called()
+    op.screenshot()
+    assert not op.open_map().is_fail
+    op.ctx.controller.click.assert_called_once()
+    assert op._resume_check
+
+
+def test_pause_during_difficulty_check_does_not_authorize_preparation(map_entry):
+    op = map_entry
+    op.screenshot()
+
+    def interrupted():
+        op.handle_pause()
+        op.handle_resume()
+        return 'ok'
+
+    op._map_state = interrupted
+    assert not op.choose_difficulty().is_success
+    assert op._resume_check
+    op.ctx.controller.click.assert_not_called()
+
+
+@pytest.mark.parametrize('interrupt', ['无奖励', '未返回', '已暂停', '超时', '正常'])
+def test_starting_reward_requires_uninterrupted_verified_return(map_entry, monkeypatch, interrupt):
+    op = map_entry
+    op.screenshot()
+    op._has = lambda name, _: name in ('放入仓库', '返回研究站')
+    monkeypatch.setattr(module, 'warehouse_sale_state', lambda *_: None)
+    monkeypatch.setattr(go_back, 'warehouse_sale_state', lambda *_: None)
+    monkeypatch.setattr(module, 'read_carried_backpack', lambda *_: 0)
+    monkeypatch.setattr(module, 'read_area', lambda *_: '全部(270/280)')
+    stored = OperationResult(True, data={'reward_reserve': int(interrupt != '无奖励')})
+    monkeypatch.setattr(module.BagelSettleWarehouse, 'execute', lambda _: stored)
+
+    def run_return(child):
+        child._has = lambda *_: True
+        child.last_screenshot = op.last_screenshot
+        child.last_screenshot_time = 99.9
+        child.round_by_find_and_click_area = Mock(return_value=child.round_success())
+        actions = []
+
+        def guarded(_image, _screen, area, check):
+            if area == '撤离奖励确认' and interrupt == '已暂停':
+                op.handle_pause()
+                op.handle_resume()
+            if area == '撤离奖励确认' and interrupt == '超时':
+                child.operation_start_time = 1.0
+            error = check()
+            if error is None:
+                actions.append(area)
+            return error
+
+        child._click_guarded_text = guarded
+        if interrupt != '未返回':
+            assert child.return_station().is_success
+        child.last_screenshot_time = 100.2
+        monkeypatch.setattr(module, 'time', Mock(time=lambda: 100.3))
+        result = child.wait_entry()
+        assert result.is_fail == (interrupt != '正常')
+        assert actions.count('撤离奖励确认') == int(interrupt == '正常')
+        child.round_by_find_and_click_area.assert_not_called()
+        return OperationResult(not result.is_fail, result.status)
+
+    monkeypatch.setattr(module.BagelReturn, 'execute', run_return)
+    assert op.handle_starting_warehouse().is_success == (interrupt == '正常')
+
+
+def test_map_click_checks_timeout_after_ocr(map_entry):
+    op = map_entry
+    op.screenshot()
+    op.operation_start_time = 1.0
+    assert op.open_map().is_fail
+    op.ctx.controller.click.assert_not_called()

@@ -318,6 +318,14 @@ class BagelOperation(ZOperation):
         """程序异常不在局内继续重试输入。"""
         return execute_bagel_round(self)
 
+    def _input_timed_out(self) -> bool:
+        """节点开始时尚有时间，文字定位结束后却可能已经超时。"""
+        if self.operation_start_time and self.timeout_seconds >= 0 and self.operation_usage_time >= self.timeout_seconds:
+            return True
+        node = self._current_node
+        return (node is not None and node.timeout_seconds is not None and self._current_node_start_time is not None
+                and time.time() - self._current_node_start_time >= node.timeout_seconds)
+
     def _click_guarded_text(
         self, image: MatLike, screen_name: str, area_name: str,
         check_before_click: Callable[[], OperationRoundResult | None],

@@ -6,13 +6,16 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from one_dragon.base.operation import operation as framework
 from one_dragon.utils import cv2_utils
 
 from bagel.defs import PLUGIN_DIR
 from bagel.factory import BagelFactory
-from bagel.operation import store_carried
+from bagel.operation import settle, store_carried
 from bagel.operation import world_recovery as recovery
 from bagel.operation.world_recovery import BagelWorldRecovery, Scene
+
+from .sale_frames import sale_frame
 
 
 @pytest.fixture
@@ -235,7 +238,8 @@ def test_buttons_must_have_one_unambiguous_label(op, cancel, confirm, expected):
     assert op._dialog() == expected
 
 
-def test_pause_during_capture_invalidates_first_vote(op):
+@pytest.mark.parametrize('stamps', [(102.0,), (101.0, 102.0)])
+def test_pause_during_capture_invalidates_first_vote(op, stamps):
     def capture():
         op.handle_pause()
         return 101.0, object()
@@ -244,11 +248,15 @@ def test_pause_during_capture_invalidates_first_vote(op):
     op._observe = Mock(return_value=Scene.KEEP)
     op.screenshot()
     op.recover()
-    op.ctx.controller.screenshot.side_effect = None
-    op.ctx.controller.screenshot.return_value = (102.0, object())
+    # 中断时的截图可能被控制器再次返回，时间戳未推进的图不能投票。
+    op.ctx.controller.screenshot.side_effect = [(stamp, object()) for stamp in (*stamps, 103.0)]
+    for _ in stamps:
+        op.screenshot()
+        op.recover()
+    op.ctx.controller.click.assert_not_called()
     op.screenshot()
     op.recover()
-    op.ctx.controller.click.assert_not_called()
+    op.ctx.controller.click.assert_called_once()
 
 
 def test_ocr_older_than_limit_never_clicks(op, monkeypatch):
@@ -294,6 +302,113 @@ def test_warehouse_sale_cannot_be_ignored_after_deposit(op, monkeypatch):
     op._click_guarded_text.assert_not_called()
 
 
+@pytest.mark.parametrize(('header', 'title', 'allowed'), [
+    ('全部(280/280)', '撤离奖励', False),
+    ('全部(279/280)', '撤离奖励', True),
+    ('材料(20/280)', '撤离奖励', False),
+    ('', '撤离奖励', False),
+    ('全部(279/280)', '', False),
+    ('全部(280/280)', '背包(0/20)', True),
+])
+def test_reward_only_needs_verified_space_before_leaving(op, monkeypatch, header, title, allowed):
+    # 保留归档图里的撤离奖励，只把安全箱替换成已清空的实拍画面。
+    frame = sale_frame('warehouse_after_settle')
+    empty = sale_frame('warehouse_after_deposit')
+    frame[830:960] = empty[830:960]
+    op.last_screenshot = empty if title.startswith('背包') else frame
+    op._stored = True
+    op._click_guarded_text = Mock(return_value=None)
+    op.ctx.ocr_service.get_ocr_result_list.return_value = [Mock(data=title, x=0, y=0)]
+    monkeypatch.setattr(recovery, 'warehouse_sale_state', Mock(return_value=None))
+    monkeypatch.setattr(store_carried, 'read_carried_backpack', Mock(return_value=(0, 20)))
+    monkeypatch.setattr(settle.BagelSettleWarehouse, '_warehouse_ready', lambda _: True)
+    monkeypatch.setattr(settle.BagelSettleWarehouse, 'execute', Mock(side_effect=AssertionError))
+    monkeypatch.setattr(settle.screen, 'read_area', Mock(return_value=header))
+    for _ in range(10):
+        result = _stable(op, Scene.WAREHOUSE)
+        if result.is_fail or op._click_guarded_text.called:
+            break
+    if allowed:
+        assert op._click_guarded_text.call_args.args[1:3] == ('贝果-仓库', '返回研究站')
+        popup = _stable(op, Scene.REWARD)
+        if title == '撤离奖励':
+            assert op._click_guarded_text.call_args.args[1:3] == ('贝果-仓库', '撤离奖励确认')
+        else:
+            assert popup.is_fail
+            op._click_guarded_text.assert_called_once()
+    else:
+        op._click_guarded_text.assert_not_called()
+        assert result.is_fail
+        if header == '全部(280/280)':
+            assert '空位不足' in result.status
+
+
+@pytest.mark.parametrize('stored', [False, True])
+def test_reward_prompt_alone_never_confirms_transfer(op, stored):
+    op._stored = stored
+    op._click_guarded_text = Mock(return_value=None)
+    assert _stable(op, Scene.REWARD).is_fail
+    op._click_guarded_text.assert_not_called()
+
+
+@pytest.mark.parametrize('event', ['暂停恢复', '仅恢复通知', '重新执行', '返回入口', '点击未发送'])
+def test_reward_authorization_expires_before_confirmation(op, monkeypatch, event):
+    """奖励确认只属于刚刚核对过的结算仓库。"""
+    op._stored = True
+    monkeypatch.setattr(recovery, 'warehouse_sale_state', Mock(return_value=None))
+    monkeypatch.setattr(recovery, 'carried_is_empty', Mock(return_value=True))
+    check = Mock()
+    check.verify_warehouse_capacity.return_value = op.round_success(data={'reward_reserve': 1})
+    monkeypatch.setattr(recovery, 'BagelSettleWarehouse', Mock(return_value=check))
+    blocked = op.round_retry('未找到 返回研究站') if event == '点击未发送' else None
+    op._click_guarded_text = Mock(return_value=blocked)
+    _stable(op, Scene.WAREHOUSE)
+    op._click_guarded_text.assert_called_once()
+    assert op._click_guarded_text.call_args.args[1:3] == ('贝果-仓库', '返回研究站')
+    if event == '暂停恢复':
+        op.handle_pause()
+        op.handle_resume()
+    elif event == '仅恢复通知':
+        # 暂停通知送达前就恢复时，宿主会跳过暂停回调。
+        op.handle_resume()
+    elif event == '重新执行':
+        monkeypatch.setattr(recovery.BagelOperation, 'handle_init', Mock())
+        op.handle_init()
+    elif event == '返回入口':
+        op.round_by_click_area = Mock(return_value=op.round_success())
+        _stable(op, Scene.HUB)
+        op.round_by_click_area.assert_called_once()
+    assert _stable(op, Scene.REWARD).is_fail
+    op._click_guarded_text.assert_called_once()
+
+
+@pytest.mark.parametrize('paused', [True, False])
+def test_warehouse_recheck_counts_running_time_only(op, monkeypatch, paused):
+    """首次容量模糊后，暂停不占复核期限，正常运行超时则不能点击。"""
+    op._stored = True
+    op._current_node_start_time = op.last_screenshot_time
+    op._click_guarded_text = Mock(return_value=None)
+    monkeypatch.setattr(framework, 'time', recovery.time)
+    monkeypatch.setattr(recovery, 'warehouse_sale_state', Mock(return_value=None))
+    monkeypatch.setattr(recovery, 'carried_is_empty', Mock(return_value=True))
+    monkeypatch.setattr(settle.BagelSettleWarehouse, '_warehouse_ready', lambda _: True)
+    monkeypatch.setattr(settle, 'safe_occupied_indices', Mock(return_value=()))
+    monkeypatch.setattr(settle, 'reward_occupied_indices', Mock(return_value=(0,)))
+    monkeypatch.setattr(settle.screen, 'read_area', Mock(side_effect=['', '全部(279/280)']))
+    assert not _stable(op, Scene.WAREHOUSE).is_fail
+    op._click_guarded_text.assert_not_called()
+    if paused:
+        op.ctx.run_context.is_context_running = False
+        op._on_pause()
+    op.last_screenshot_time += 6
+    if paused:
+        op.ctx.run_context.is_context_running = True
+        op._on_resume()
+    result = _stable(op, Scene.WAREHOUSE)
+    assert result.is_fail is not paused
+    assert op._click_guarded_text.called is paused
+
+
 @pytest.mark.parametrize(('backpack', 'safe', 'empty'), [
     ((0, 20), (), True), ((4, 20), (), False), ((0, 20), (1,), False),
     (None, (), False), ((0, 20), None, False),
@@ -305,11 +420,27 @@ def test_confirm_both_containers_empty(op, monkeypatch, backpack, safe, empty):
     assert store_carried.carried_is_empty(op.ctx, op.last_screenshot) is empty
 
 
-@pytest.mark.parametrize(('stamp', 'focus', 'clicks'), [
-    (100.0, True, 0), (101.0, False, 0), (101.0, True, 1),
+@pytest.mark.parametrize(('stamp', 'focus', 'clicks', 'startup'), [
+    (100.0, True, 0, ''), (101.0, False, 0, ''), (101.0, True, 1, ''),
+    (101.0, True, 0, '暂停'), (101.0, True, 0, '恢复'), (101.0, True, 0, '停止'),
+    (101.0, False, 0, '正常'), (101.0, True, 1, '正常'),
 ])
-def test_recovery_deposit_requires_new_frame_and_focus(op, monkeypatch, stamp, focus, clicks):
-    store = store_carried.BagelStoreCarried(op.ctx, allow_input=lambda: focus)
+def test_recovery_deposit_requires_new_frame_and_focus(op, monkeypatch, stamp, focus, clicks, startup):
+    store = store_carried.BagelStoreCarried(
+        op.ctx, startup=bool(startup), return_on_remaining=bool(startup), allow_input=None if startup else lambda: focus,
+    )
+
+    def interrupt(*_):
+        if startup == '暂停':
+            store.handle_pause()
+            store.handle_resume()
+        if startup == '恢复':
+            store.handle_resume()
+        if startup == '停止':
+            op.ctx.run_context.is_context_running = False
+
+    monkeypatch.setattr(store_carried, 'log', Mock(info=interrupt))
+    monkeypatch.setattr(store_carried, 'is_foreground', lambda hwnd: focus)
     store.last_screenshot = np.zeros((2, 2, 3), dtype=np.uint8)
     store.last_screenshot_time = 100.0
     monkeypatch.setattr(store_carried, 'time', Mock(time=lambda: 101.0))
