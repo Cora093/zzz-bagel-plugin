@@ -711,7 +711,7 @@ class BagelEnter(BagelOperation):
             check_op = BagelCheckKeycard(
                 self.ctx, stock_map, stock_rooms, from_prepare=True,
                 reserve=self.card_reserve, unavailable=self.card_unavailable, need_groups=self.card_need_groups if len(groups) == 1 else (),
-                buy_pending=pending,
+                buy_pending=pending, allow_reset=not self.card_buy_pending,
             )
             result = check_op.execute()
             if is_stop(self.ctx, result.status):
@@ -732,7 +732,9 @@ class BagelEnter(BagelOperation):
                     if isinstance(self._stock_retry_failure, BagelOutOfRaidRetryableFailure):
                         return self.round_success(self.STATUS_RESET_REQUIRED, data=self._stock_retry_failure)
                 if result.success:
-                    return self.round_fail('查卡复位条件不符，停止任务')
+                    reason = (result.data.reason if isinstance(result.data, BagelOutOfRaidRetryableFailure)
+                              else '查卡复位条件不符，停止任务')
+                    return self.round_fail(reason, data=self.card_stock)
                 return self.round_fail(result.status, data=self.card_stock or result.data)
         self.card_stock = KeycardStock(merged_counts, capacity)
         if len(groups) == 1 and result.status in BagelCheckKeycard.STOP_STATUSES:

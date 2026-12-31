@@ -247,6 +247,7 @@ class BagelRecoverableFailure:
     """明确可结算重开的业务失败；框架异常不会产生此标记。"""
 
     reason: str
+    interrupted: bool = False
 
 
 @dataclass(frozen=True)
@@ -366,9 +367,9 @@ class BagelOperation(ZOperation):
         self.update_screen_after_operation(screen_name, area_name)
         return None
 
-    def round_failed_run(self, reason: str) -> OperationRoundResult:
+    def round_failed_run(self, reason: str, *, interrupted: bool = False) -> OperationRoundResult:
         """子操作已取得本局失败结论，由应用决定退出和结算。"""
-        return self.round_success(self.STATUS_ROUND_FAILED, data=BagelRecoverableFailure(reason))
+        return self.round_success(self.STATUS_ROUND_FAILED, data=BagelRecoverableFailure(reason, interrupted))
 
     def retry_plan(self, result: OperationResult) -> BagelOutOfRaidRetryableFailure | None:
         """在消费端按当前页面、点击和订单状态复核，硬超时沿用原有白名单。"""

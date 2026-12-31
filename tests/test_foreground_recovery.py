@@ -466,7 +466,7 @@ def test_unlock_nodes_guard_prompt_and_ring_input(
                 op.last_screenshot_time = 105
                 getattr(op, node)()
                 env.ctx.controller.interact.assert_called_once()
-            return OperationResult(True)
+            return OperationResult(True, unlock_safe.BagelUnlockSafe.STATUS_UNLOCKED)
         assert result.is_fail and result.status == env.walker.STATUS_NOT_FOREGROUND
         return OperationResult(False, result.status, result.data)
 
@@ -868,6 +868,8 @@ def test_app_run_flow_passes_not_foreground_through_without_defeat_round(
         keycard_room_id = None
         pickup_presses = 0
         needs_backpack_organize = False
+        search_interrupted = False
+        fail_image_path = None
         last_screenshot = None
 
         def execute(self) -> OperationResult:
@@ -877,7 +879,14 @@ def test_app_run_flow_passes_not_foreground_through_without_defeat_round(
             pass
 
     monkeypatch.setattr(bagel_app, 'collect_round_garbage', Mock())
-    monkeypatch.setattr(bagel_app, 'BagelRouteWalker', Mock(return_value=NotForegroundWalker()))
+    monkeypatch.setattr(
+        bagel_app, 'BagelRouteWalker',
+        Mock(
+            return_value=NotForegroundWalker(),
+            STATUS_CONFIG_INVALID=BagelRouteWalker.STATUS_CONFIG_INVALID,
+            STATUS_NOT_FOREGROUND=BagelRouteWalker.STATUS_NOT_FOREGROUND,
+        ),
+    )
     monkeypatch.setattr(app, 'exit_after_defeat', Mock(side_effect=AssertionError('不应进失败局退出')))
 
     result = app.run_flow()

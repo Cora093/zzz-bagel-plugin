@@ -53,7 +53,11 @@ from ..operation.operation import (
     is_stop,
     release_flow_inputs,
 )
-from ..operation.organize_backpack import BagelOrganizeBackpack, organize_completed
+from ..operation.organize_backpack import (
+    BagelOrganizeBackpack,
+    organize_completed,
+    organize_incomplete_reason,
+)
 from ..operation.store import BagelStoreSafe, store_completed
 from ..operation.unlock_safe import BagelUnlockSafe
 from ..screenshot import save_screenshot
@@ -947,6 +951,8 @@ class BagelRouteWalker(BagelOperation):
         """
         self.fail_reason: str | None = None
         """装箱或关闭面板失败的原因；补读调查收益后按它结束本局。"""
+        self.search_interrupted = False
+        self.fail_image_path: str | None = None
         self.fail_screenshot: tuple[float, MatLike] | None = None
         """失败时的截图时间和截图；补读结束后恢复，现场截图仍是失败画面。"""
         self.fail_survey_started: float | None = None
@@ -997,6 +1003,8 @@ class BagelRouteWalker(BagelOperation):
             self.capture_stats.finish_round('其他', close=True)
             return blocked
         result = super()._execute_one_round()
+        if is_stop(self.ctx, result.status):
+            return result
         interrupted = self._take_foreground_interrupt()
         if interrupted is not None:
             return interrupted
@@ -1926,7 +1934,8 @@ class BagelRouteWalker(BagelOperation):
         if result.status == BagelUnlockSafe.STATUS_UNLOCKED and result.data is None:
             return self.round_success('电子保险箱已解锁')
         if result.status == self.STATUS_ROUND_FAILED and isinstance(result.data, BagelRecoverableFailure):
-            return self.round_failed_run(f'电子保险箱解锁失败：{result.data.reason}')
+            self.search_interrupted = result.data.interrupted
+            return self.round_failed_run(f'电子保险箱解锁失败：{result.data.reason}', interrupted=self.search_interrupted)
         return self._defeat_or_invalid(result, '电子保险箱解锁')
 
     def _defeat_or_invalid(self, result: OperationResult, stage: str) -> OperationRoundResult:
@@ -2752,6 +2761,7 @@ class BagelRouteWalker(BagelOperation):
         if not result.success:
             return self.round_by_op_result(result)
         if result.status == self.STATUS_ROUND_FAILED and isinstance(result.data, BagelRecoverableFailure):
+            self.search_interrupted = result.data.interrupted
             return self._fail_after_survey(f'入箱失败：{result.data.reason}')
         if not store_completed(result):
             return self._defeat_or_invalid(result, '收集入箱')
@@ -2845,6 +2855,10 @@ class BagelRouteWalker(BagelOperation):
         self._adopt_screenshot(op)
         if is_stop(self.ctx, result.status):
             return self.round_fail('人工结束')
+        reason = organize_incomplete_reason(result)
+        if reason:
+            log.warning('贝果容器内整理跳过：%s，退出前再整理', reason)
+            return self.round_success('容器内整理跳过')
         if not result.success:
             return self.round_by_op_result(result)
         if not organize_completed(result):
@@ -2859,6 +2873,7 @@ class BagelRouteWalker(BagelOperation):
         return self.round_success('容器内背包整理完成')
 
     @node_from(from_name='容器内整理背包', status='无需容器内整理')
+    @node_from(from_name='容器内整理背包', status='容器内整理跳过')
     @node_from(from_name='容器内整理背包', status='容器内背包整理完成')
     @operation_node(name='关闭面板')
     def close_panel(self) -> OperationRoundResult:
@@ -2885,6 +2900,9 @@ class BagelRouteWalker(BagelOperation):
         """
         log.info('贝果%s；先补读调查收益，再结束本局', reason)
         self.fail_reason = reason
+        # 补读会刷新本轮截图，先记住入箱核验时已经保存的原帧。
+        if getattr(self, 'failure_image', None):
+            self.fail_image_path = str(self.failure_image)
         if self.last_screenshot is not None:
             self.fail_screenshot = (self.last_screenshot_time, self.last_screenshot)
         return self.round_fail(self.STATUS_FAIL_SURVEY)
@@ -2937,7 +2955,7 @@ class BagelRouteWalker(BagelOperation):
             self.last_screenshot_time, self.last_screenshot = self.fail_screenshot
         if defeated:
             return self.round_success(self.STATUS_DEFEATED, data=self.fail_reason)
-        return self.round_failed_run(self.fail_reason or self.STATUS_FAIL_SURVEY)
+        return self.round_failed_run(self.fail_reason or self.STATUS_FAIL_SURVEY, interrupted=self.search_interrupted)
 
     @node_from(from_name='按类型交互', status='已完成')
     @node_from(from_name='现场交互', status='已完成')

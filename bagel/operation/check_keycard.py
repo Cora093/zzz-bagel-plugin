@@ -133,7 +133,7 @@ class BagelCheckKeycard(BagelOperation):
         self, result: OperationResult,
     ) -> BagelOutOfRaidRetryableFailure | None:
         """仅入场前非买后核账的白名单 UI/开关/切页/读数失败允许复位。"""
-        if (result.success or not self.from_prepare or self.buy_pending
+        if (result.success or not self.from_prepare or not self.allow_reset or self.buy_pending
                 or result.status in self.STOP_STATUSES
                 or is_context_stopped(self.ctx)
                 or is_non_retryable_status(result.status)):
@@ -152,7 +152,7 @@ class BagelCheckKeycard(BagelOperation):
     def __init__(
         self, ctx: ZContext, map_name: str, rooms: Sequence[tuple[str, str]], *, from_prepare: bool,
         reserve: int = 0, unavailable: Collection[str] = (), need_groups: Sequence[Collection[str]] = (),
-        buy_pending: Mapping[str, int] | None = None,
+        buy_pending: Mapping[str, int] | None = None, allow_reset: bool = True,
     ) -> None:
         """
         Args:
@@ -165,11 +165,13 @@ class BagelCheckKeycard(BagelOperation):
             need_groups: 每组是一个出生点能去的房间；某组都不可用时以 ``STATUS_NEED_BUY`` 结束，
                 由调用方先买卡。为空时只在全部房间都不可用时停止。
             buy_pending: 待核验的房间 -> 购前张数加计划增量；入场前必须逐房间完全相符。
+            allow_reset: 任一地图有待核订单时，整批查卡都禁止复位。
         """
         super().__init__(ctx, op_name='贝果-核对房卡库存', timeout_seconds=90)
         self.map_name: str = map_name
         self.rooms: tuple[tuple[str, str], ...] = tuple(rooms)
         self.from_prepare: bool = from_prepare
+        self.allow_reset = allow_reset
         self.reserve: int = reserve
         self.unavailable: frozenset[str] = frozenset(unavailable)
         self.need_groups: tuple[frozenset[str], ...] = tuple(frozenset(group) for group in need_groups)

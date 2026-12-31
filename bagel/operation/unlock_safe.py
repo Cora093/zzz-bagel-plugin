@@ -181,7 +181,7 @@ class BagelUnlockSafe(BagelContainerOperation):
             if self.search_hud_since is None:
                 self.search_hud_since = self.last_screenshot_time
             elif self.last_screenshot_time - self.search_hud_since >= self.INTERRUPT_CONFIRM_SECONDS:
-                return self.round_failed_run('解锁被打断，已返回局内')
+                return self.round_failed_run('解锁被打断，已返回局内', interrupted=True)
             return self.round_wait('疑似解锁中断，复核局内画面', wait=0.5)
         self.search_hud_since = None
         return self.round_wait('等待电子保险箱面板', wait=0.5)

@@ -21,7 +21,11 @@ from one_dragon.base.operation.application.application_run_context import (
 from one_dragon.utils.log_utils import log
 from PySide6.QtCore import QThread, Signal, SignalInstance
 
-from ..operation.operation import foreground_input_mode, register_release_at_exit
+from ..operation.operation import (
+    BagelRecoverableFailure,
+    foreground_input_mode,
+    register_release_at_exit,
+)
 from ..route.route_model import BagelRouteRef
 from ..route.route_recorder import GAME_FOREGROUND_TIMEOUT, wait_foreground
 from ..route.route_walker import BagelRouteWalker
@@ -189,7 +193,8 @@ class BagelRouteTestThread(QThread):
             points = len(walker.routes[0].points) if walker.routes else 0
             self.done.emit(True, f'试跑完成，{points} 点走完：{result.status}')
             return
-        detail = f'：{result.data}' if isinstance(result.data, str) and result.data else ''
+        reason = result.data.reason if isinstance(result.data, BagelRecoverableFailure) else result.data
+        detail = f'：{reason}' if isinstance(reason, str) and reason else ''
         self.done.emit(False, f'试跑失败：{result.status}{detail}')
 
     def _run_with_state(self, walker: BagelRouteWalker, layer_images: dict[str, Path]) -> OperationResult:

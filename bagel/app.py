@@ -42,7 +42,11 @@ from .operation.operation import (
     is_stop,
     release_flow_inputs,
 )
-from .operation.organize_backpack import BagelOrganizeBackpack, organize_completed
+from .operation.organize_backpack import (
+    BagelOrganizeBackpack,
+    organize_completed,
+    organize_incomplete_reason,
+)
 from .operation.settle import BagelSettleWarehouse
 from .red_name_diag import prune_red_name_failures
 from .route import route_stats
@@ -220,6 +224,7 @@ class BagelApp(ZApplication):
         self._round_containers: list[BagelContainerStat] = []
         self._round_safe_capacity: int | None = None
         self._round_failure: tuple[str, str] | None = None
+        self._round_failure_image: str | None = None
         """失败局的（失败状态, 原因原文）。"""
         self._round_settle_screenshot: MatLike | None = None
         """本局结算时入仓前的整屏截图，每局通知附带；没结算到入仓时为 None。"""
@@ -529,6 +534,7 @@ class BagelApp(ZApplication):
         self._round_containers = []
         self._round_safe_capacity = None
         self._round_failure = None
+        self._round_failure_image = None
         self._round_settle_screenshot = None
 
     def _failure_progress(self) -> str:
@@ -1382,8 +1388,9 @@ class BagelApp(ZApplication):
         walker.remember_turn_ratio()
         self._round_ledger = walker.ledger
         self._carried_auction_gold_card = walker.carried_auction_gold_card
-        if outcome.status == BagelOperation.STATUS_INTERRUPTED:
+        if walker.search_interrupted is True:
             self._auction_interrupted = True
+        self._round_failure_image = walker.fail_image_path
         self._round_survey = walker.survey_value
         self._round_spawn = walker.spawn
         self._round_route = walker.routes[0] if walker.routes else None
@@ -1413,7 +1420,7 @@ class BagelApp(ZApplication):
         if not outcome.success:
             if outcome.status == BagelRouteWalker.STATUS_CONFIG_INVALID:
                 return self.round_fail(f'贝果路线配置无效：{outcome.data}')
-            if outcome.status == self.STATUS_TIMEOUT:
+            if outcome.status in (self.STATUS_TIMEOUT, BagelRouteWalker.STATUS_NOT_FOREGROUND):
                 return self.round_by_op_result(outcome)
             # 禁止未知失败恰好撞上应用内部的失败边。
             return self.round_fail(f'路线执行失败：{outcome.status}', data=outcome.data)
@@ -1528,17 +1535,21 @@ class BagelApp(ZApplication):
             organized = organizer.execute()
             if is_stop(self.ctx, organized.status):
                 return self.round_fail('人工结束')
-            if not organized.success:
-                return self.round_fail(f'退出前整理失败：{organized.status}', data=organized.data)
-            if organized.status == BagelOperation.STATUS_DEFEATED and (
+            reason = organize_incomplete_reason(organized)
+            if reason:
+                log.warning('贝果退出前整理未完成：%s，照常退出结算', reason)
+            elif not organized.success:
+                return self.round_by_op_result(organized)
+            elif organized.status == BagelOperation.STATUS_DEFEATED and (
                 organized.data is None or isinstance(organized.data, str)
             ):
                 self.last_screenshot = organizer.last_screenshot
                 self.last_screenshot_time = organizer.last_screenshot_time
                 return self.round_fail(BagelOperation.STATUS_DEFEATED, data=organized.data)
-            if not organize_completed(organized):
+            elif organize_completed(organized):
+                self._carried_auction_gold_card = organizer.carried_auction_gold_card
+            else:
                 return self.round_fail(f'退出前整理返回未知结果：{organized.status}')
-            self._carried_auction_gold_card = organizer.carried_auction_gold_card
         self._record_round_income(read_hud=True)
         return self.round_by_op_result(self._exit_to_warehouse())
 
@@ -1735,7 +1746,7 @@ class BagelApp(ZApplication):
                 self.last_screenshot_time = op.last_screenshot_time
         except Exception as error:
             log.error('贝果自动管理迷宫存盘出现意外异常：%s', error, exc_info=True)
-            return self.op_fail('异常', data=str(error))
+            return self.op_fail('人工结束') if is_context_stopped(self.ctx) else None
         if is_stop(self.ctx, result.status):
             return self.op_fail('人工结束')
         if not result.success:
@@ -1811,7 +1822,6 @@ class BagelApp(ZApplication):
     @node_from(from_name='执行局内流程', success=False, status=ZApplication.STATUS_TIMEOUT)
     @node_from(from_name='执行局内流程', success=False, status=BagelOperation.STATUS_CONTAINER_FAILED)
     @node_from(from_name='执行局内流程', success=False, status=BagelOperation.STATUS_DEFEATED)
-    @node_from(from_name='执行局内流程', success=False, status=BagelOperation.STATUS_INTERRUPTED)
     @node_from(from_name='正常局退出', success=False, status=BagelOperation.STATUS_DEFEATED)
     @operation_node(name='失败局退出', screenshot_before_round=False)
     def exit_after_defeat(self) -> OperationRoundResult:
@@ -1830,7 +1840,7 @@ class BagelApp(ZApplication):
         self.consecutive_failures += 1
         self._stats.set_outcome(stats.OUTCOME_FAILED)
         self._record_round_income(read_hud=False)
-        path = self._save_limit_image()
+        path = self._round_failure_image or self._save_limit_image()
         self.failure_history.append({
             'stage': '局内',
             'reason': self.failure_reason,
@@ -1912,7 +1922,7 @@ class BagelApp(ZApplication):
             self.failure_retry_pending = True
             return self.round_success('继续入场')
         self._close_round()
-        self.failure_image = self.failure_history[-1]['screenshot'] if self.failure_history else None
+        self.failure_image = (self.failure_history[-1]['screenshot'] or None) if self.failure_history else None
         return self.round_fail(
             f'{subject}，达到上限 {limit}，已完成仓库结算，停止自动重开；'
             f'最后一局失败：{self.failure_reason}',

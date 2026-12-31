@@ -277,8 +277,9 @@ def test_app_refreshes_priority_on_entry_and_rechecks_on_exit(monkeypatch):
     monkeypatch.setattr(bagel_app, 'BagelOrganizeBackpack', organize)
     monkeypatch.setattr(bagel_app, 'release_flow_inputs', Mock())
     monkeypatch.setattr(app, '_record_round_income', Mock())
-    monkeypatch.setattr(app, '_exit_to_warehouse', lambda: OperationResult(True, '退出'))
-    assert app.exit_after_success().is_fail
+    monkeypatch.setattr(app, '_exit_to_warehouse', Mock(return_value=OperationResult(True, '退出')))
+    assert app.exit_after_success().is_success
+    app._exit_to_warehouse.assert_called_once()
     assert organize.call_args.kwargs['auction_card_capped'] is True
     assert app._carried_auction_gold_card is None
     record.is_auction_card_capped.return_value = False

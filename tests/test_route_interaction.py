@@ -663,7 +663,11 @@ def test_organize_in_panel_last_container_and_followup_pickup(
     # 末尾现场容器：整理失败保留兜底；DEFEAT 透传失败
     walker.cursor = 3
     outcomes.append(OperationResult(False, '搜查面板已关闭'))
-    assert walker.organize_in_panel().is_fail
+    skipped = walker.organize_in_panel()
+    assert skipped.is_success and skipped.status == '容器内整理跳过'
+    walker._init_network()
+    walker._current_node = walker._node_map['容器内整理背包']
+    assert walker._get_next_node(skipped).cn == '关闭面板'
     assert walker.needs_backpack_organize
 
     outcomes.append(OperationResult(True, BagelOperation.STATUS_DEFEATED))
@@ -789,7 +793,7 @@ def test_exit_after_success_fallback_organize_lifts_blacklist(
 def test_organize_backpack_in_search_panel_and_empty_recheck(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """容器内模式不按 B/esc，失败直接透传；刚全部拾取后 0 件先复核一帧再跳过。"""
+    """容器内模式不按 B/esc，面板关闭时报告未完成；刚全部拾取后 0 件先复核一帧再跳过。"""
     ctx = Mock()
     clock = [100.0]
     monkeypatch.setattr(organize_backpack.time, 'monotonic', lambda: clock[0])
@@ -798,12 +802,13 @@ def test_organize_backpack_in_search_panel_and_empty_recheck(
     monkeypatch.setattr(op, 'screenshot', Mock())
     monkeypatch.setattr(op, 'is_bagel_result', lambda: False)
 
-    # 面板已关闭：直接失败、不按 B/esc，关闭节点透传失败
+    # 面板已关闭：不按 B/esc，关闭节点保留未完成原因
     monkeypatch.setattr(op, '_has', lambda *_: False)
     opened = op.open_backpack()
     assert opened.is_fail
     op._previous_round_result = opened
-    assert op.close_backpack().is_fail
+    incomplete = op.close_backpack()
+    assert incomplete.is_success and incomplete.status == op.STATUS_INCOMPLETE and incomplete.data == opened.status
     ctx.controller.btn_press.assert_not_called()
 
     # 面板开着、刚按过全部拾取且读到 0 件：先复核一帧再完成，结束不按 esc

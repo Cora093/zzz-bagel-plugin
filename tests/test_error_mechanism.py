@@ -16,9 +16,14 @@ from one_dragon.utils.log_utils import log
 from bagel import app as bagel_app
 from bagel.gui import route_test_thread
 from bagel.operation import operation as base
+from bagel.operation import store
 from bagel.operation.check_keycard import BagelCheckKeycard, KeycardStock
+from bagel.operation.close_search import BagelCloseSearch
 from bagel.operation.enter import BagelEnter
 from bagel.operation.operation import BagelOperation, BagelRecoverableFailure
+from bagel.operation.organize_backpack import BagelOrganizeBackpack
+from bagel.operation.store import BagelStoreSafe
+from bagel.operation.unlock_safe import BagelUnlockSafe
 from bagel.route import route_walker
 from bagel.route.route_walker import BagelRouteWalker
 
@@ -187,13 +192,16 @@ def test_trial_only_done(ctx, monkeypatch, status):
     thread._state.is_context_stop = False
     thread._run_lock = Lock()
     ctx.run_context.current_application = None
-    thread._run_with_state.return_value = OperationResult(True, status)
+    data = BagelRecoverableFailure('前方有能量屏障挡路') if status == BagelOperation.STATUS_ROUND_FAILED else None
+    thread._run_with_state.return_value = OperationResult(True, status, data)
     monkeypatch.setattr(route_test_thread, 'load_map_locators', lambda: [])
     monkeypatch.setattr(route_test_thread, 'register_release_at_exit', Mock())
     monkeypatch.setattr(route_test_thread, 'BagelRouteWalker', Mock(STATUS_DONE=BagelRouteWalker.STATUS_DONE, return_value=Mock(routes=[])))
     route_test_thread.BagelRouteTestThread.run(thread)
     success, detail = thread.done.emit.call_args.args
     assert success == ('走完' in detail) == (status == BagelRouteWalker.STATUS_DONE)
+    if data:
+        assert data.reason in detail
 
 
 class _Child(BagelOperation):
@@ -277,6 +285,158 @@ def test_stock_execute(ctx, faults, monkeypatch, counts, need, expected):
     base.screenshot.save_screenshot.assert_not_called()
 
 
+@pytest.mark.parametrize('order', ['ab', 'ba'])
+@pytest.mark.parametrize('force_reset', [False, True])
+def test_cross_map_pending_blocks_reset(ctx, faults, monkeypatch, order, force_reset):
+    groups = tuple((room, ((room, '房间'),)) for room in order)
+    enter = BagelEnter(ctx, check_card_stock=True, card_rooms_by_map=groups, card_buy_pending={'b': 3})
+    reason = '点了钥匙按钮卡包仍没有打开'
+
+    def init_check(check):
+        if check.map_name == 'b':
+            check._current_node = check._node_map['核对后返回备战']
+            check.counts = {'b': 3}
+            check.capacity = (10, 50)
+            check.outcome = check._stock_outcome()
+            check._at_prepare = lambda: True
+        else:
+            check._current_node = check._node_map['打开卡包']
+            check._pack_open = lambda: False
+            if force_reset:
+                # 模拟子操作违规返回复位请求，父操作仍须保留原因和已读库存。
+                check.allow_reset = True
+
+    monkeypatch.setattr(BagelCheckKeycard, 'handle_init', init_check)
+    enter.handle_init = lambda: setattr(enter, '_current_node', enter._node_map['核对房卡库存'])
+    result = enter.execute()
+    assert not result.success and result.status == reason
+    assert result.data == enter.card_stock == (KeycardStock({'b': 3}, (10, 50)) if order == 'ba' else None)
+    assert enter.retry_plan(result) is None
+    check_result = faults.finished[-2]
+    assert check_result.success == force_reset
+    assert check_result.status == (enter.STATUS_RESET_REQUIRED if force_reset else reason)
+
+
+@pytest.mark.parametrize('defeated', [False, True])
+def test_organize_open_execute(ctx, faults, defeated):
+    op = BagelOrganizeBackpack(ctx, in_search_panel=True)
+    op.is_bagel_result = lambda: defeated
+    op._backpack_open = Mock(return_value=False)
+    result = op.execute()
+    assert result.success
+    if defeated:
+        assert result.status == op.STATUS_DEFEATED
+    else:
+        assert result.status == op.STATUS_INCOMPLETE and '面板已关闭' in result.data
+    assert op._backpack_open.call_count == int(not defeated)
+    ctx.controller.btn_press.assert_not_called()
+    assert not faults.errors and not faults.exhausted
+
+
+def test_organize_unrecognized_hud_exits(ctx, faults, monkeypatch):
+    app = bagel_app.BagelApp(ctx, Mock(), None)
+    app._round_needs_organize = True
+    app._record_round_income = Mock()
+    app._exit_to_warehouse = Mock(return_value=OperationResult(True, '已到结算仓库'))
+    monkeypatch.setattr(BagelOrganizeBackpack, 'round_by_find_area', lambda op, *a: op.round_fail('未找到'))
+    monkeypatch.setattr(BagelOrganizeBackpack, '_has', lambda op, *a: False)
+    assert app.exit_after_success().is_success
+    app._exit_to_warehouse.assert_called_once()
+    assert faults.finished[0].status == BagelOrganizeBackpack.STATUS_INCOMPLETE
+    assert not faults.errors and not faults.exhausted
+    base.screenshot.save_screenshot.assert_not_called()
+
+
+@pytest.mark.parametrize('status', ['异常', '区域未配置 背包标题', '初始化失败', '人工结束', '未知成功'])
+def test_organize_fault_never_skipped(ctx, monkeypatch, status):
+    outcome = OperationResult(status == '未知成功', status)
+    monkeypatch.setattr(BagelOrganizeBackpack, 'execute', lambda self: outcome)
+    monkeypatch.setattr(route_walker, 'BagelRouteStore', Mock())
+    walker = BagelRouteWalker(ctx, map_layers=[Mock()], organize_backpack=True)
+    walker.pickup_presses = 1
+    try:
+        panel = walker.organize_in_panel()
+        assert panel.is_fail and status in panel.status
+        assert walker.needs_backpack_organize
+    finally:
+        walker.input_worker.shutdown()
+    app = bagel_app.BagelApp(ctx, Mock(), None)
+    app._round_needs_organize = True
+    app._exit_to_warehouse = Mock()
+    result = app.exit_after_success()
+    assert result.is_fail and status in result.status
+    app._exit_to_warehouse.assert_not_called()
+
+
+@pytest.mark.parametrize('operation', [BagelStoreSafe, BagelUnlockSafe, BagelCloseSearch])
+def test_container_defeat_execute(ctx, faults, operation):
+    op = operation(ctx)
+    op._has = lambda area, *_: area == '失败'
+    op.is_bagel_result = lambda: True
+    result = op.execute()
+    assert result.success and result.status == op.STATUS_DEFEATED
+    assert faults.finished == [result] and not faults.errors and not faults.exhausted
+    base.screenshot.save_screenshot.assert_not_called()
+
+
+@pytest.mark.parametrize('case', ['搜查打断', '解锁打断', '格位不明', '缺少对照'])
+def test_container_failure_to_app(ctx, faults, monkeypatch, case):
+    app = bagel_app.BagelApp(ctx, Mock(is_rally=False, is_keycard=False, uses_keycard=False), None)
+    app._map_layers = [Mock()]
+    app._init_network()
+    app._current_node = app._node_map['执行局内流程']
+    monkeypatch.setattr(bagel_app, 'collect_round_garbage', Mock())
+    monkeypatch.setattr(route_walker, 'BagelRouteStore', Mock())
+    monkeypatch.setattr(BagelRouteWalker, 'is_bagel_result', lambda self: False)
+    monkeypatch.setattr(BagelRouteWalker, '_has', lambda self, area, *_: area == '搜查安全箱')
+
+    def start(walker):
+        if case == '解锁打断':
+            walker._current_node = walker._node_map['按类型交互']
+            monkeypatch.setattr(walker._current_node, 'op_method', BagelRouteWalker._run_unlock_safe)
+        else:
+            walker._current_node = walker._node_map['收集入箱']
+
+    monkeypatch.setattr(BagelRouteWalker, 'handle_init', start)
+    if case == '解锁打断':
+        def wait_search(op):
+            op._current_node = op._node_map['等待电子保险箱搜查面板']
+            op.search_hud_since = 0
+            op.is_bagel_result = lambda: False
+            op._has = lambda area, *_: area == '按键-普通攻击'
+
+        monkeypatch.setattr(BagelUnlockSafe, 'handle_init', wait_search)
+    elif case == '搜查打断':
+        monkeypatch.setattr(BagelStoreSafe, '_has', lambda self, area, *_: area == '按键-普通攻击')
+    else:
+        monkeypatch.setattr(BagelStoreSafe, '_check_search_panel', lambda self: None)
+        if case == '缺少对照':
+            monkeypatch.setattr(BagelStoreSafe, 'handle_init', lambda op: setattr(op, '_current_node', op._node_map['核对入箱变化']))
+        else:
+            monkeypatch.setattr(store, 'inspect_safe_slots', lambda screen: None)
+            monkeypatch.setattr(store, 'inspect_occupied', lambda *args: [])
+
+    result = app.run_flow()
+    assert result.is_fail and result.status == BagelOperation.STATUS_ROUND_FAILED
+    assert app._get_next_node(result).cn == '失败局退出'
+    assert not faults.errors and not faults.exhausted
+    assert len(faults.finished) == 2
+    assert app._auction_interrupted == case.endswith('打断')
+    ctx.controller.drag_to.assert_not_called()
+    if app._auction_interrupted:
+        assert '被打断' in result.data
+        base.screenshot.save_screenshot.assert_not_called()
+    else:
+        assert ('缺少入箱前后对照数据' if case == '缺少对照' else '安全箱格子状态不明') in result.data
+        app.config.max_consecutive_failures = 1
+        app._previous_round_result = result
+        app._record_round_income = Mock()
+        app._exit_to_warehouse = Mock(return_value=OperationResult(True, '已到结算仓库'))
+        assert app.exit_after_defeat().is_success
+        assert app.failure_history[-1]['screenshot'] == '原始帧.png'
+        base.screenshot.save_screenshot.assert_called_once_with(ctx, app.last_screenshot, 'BagelStoreSafe')
+
+
 @pytest.mark.parametrize('submitted', [False, True])
 def test_reset_before_child_finishes(ctx, faults, submitted, monkeypatch):
     buy = bagel_app.BagelBuyKeycard(ctx, [('甲', 1)])
@@ -317,6 +477,32 @@ def test_limit_only_saves_original(ctx, faults, limit):
     assert app.decide_defeat_rounds().is_fail
 
 
+@pytest.mark.parametrize('frame_available', [True, False])
+def test_limit_missing_image_falls_back(ctx, monkeypatch, frame_available):
+    app = bagel_app.BagelApp(ctx, Mock(max_consecutive_failures=1), None)
+    app._record_round_income = Mock()
+    app._finish_stats = Mock()
+    app._exit_to_warehouse = Mock(return_value=OperationResult(True, '已到结算仓库'))
+    app._previous_round_result = app.round_fail(BagelOperation.STATUS_DEFEATED)
+    app.last_screenshot = object() if frame_available else None
+    save = base.screenshot.save_screenshot
+    save.side_effect = [None, '终态.png']
+    assert app.exit_after_defeat().is_success
+    assert app.failure_history[-1]['screenshot'] == ''
+    decision = app.decide_defeat_rounds()
+    assert decision.is_fail
+    warning = Mock()
+    monkeypatch.setattr(log, 'warning', warning)
+    monkeypatch.setattr(bagel_app.ZApplication, 'after_operation_done', Mock())
+    app.after_operation_done(app.op_fail(decision.status))
+    if frame_available:
+        assert save.call_count == 2
+        save.assert_called_with(ctx, ctx.controller.screenshot.return_value[1], 'BagelApp')
+    else:
+        save.assert_not_called()
+        warning.assert_any_call('没有可保存的现场截图。')
+
+
 @pytest.mark.parametrize(('user', 'retries'), [(True, True), (False, True), (True, False)])
 def test_stop_after_recovery(ctx, faults, user, retries):
     child = _Child(ctx, need_check_game_win=False)
@@ -352,3 +538,53 @@ def test_application_retry_exhaustion(ctx, faults, monkeypatch):
     result = Operation.execute(app)
     assert not result.success and not faults.exhausted
     assert faults.capture.call_count == 1 and len(faults.errors) == 2
+
+
+@pytest.mark.parametrize('case', ['达限', '到点', '复位失败', '正常结算'])
+def test_application_reset_execute(ctx, faults, monkeypatch, case):
+    config = Mock(is_rally=False, is_keycard=False, uses_keycard=False, map_name='城郊幻境', run_difficulty='困难',
+                  max_consecutive_failures=1 if case == '达限' else 2, max_success_rounds=1)
+    app = bagel_app.BagelApp(ctx, config, None)
+    app._time_limit_reason = lambda: '结束时间已到' if case == '到点' else None
+    app._cooldown_after_reset = lambda: True
+    app._record_round_income = Mock()
+    app._close_round = Mock()
+    app._finish_stats = Mock()
+    app._exit_to_warehouse = Mock(return_value=OperationResult(True, '已到结算仓库'))
+    app._settle_warehouse = Mock(return_value=OperationResult(True, '已入仓并清空安全箱'))
+    app._return_to_entry = Mock(return_value=OperationResult(True, '已返回贝果入口'))
+    app.round_by_find_area = lambda screen, name, area: Mock(is_success=area == '按键-普通攻击')
+    reset = Mock()
+    reset.execute.return_value = (OperationResult(False, '无法返回') if case == '复位失败'
+                                  else OperationResult(True, bagel_app._RESET_STATUS_AT_HOME))
+    monkeypatch.setattr(bagel_app, 'BagelBackToHome', Mock(return_value=reset))
+    failure = base.BagelOutOfRaidRetryableFailure('入场', '未找到迷宫诡域')
+    enter = Mock(auction_coin_claimed=False)
+    enter.retry_plan.return_value = failure
+    enter.execute.side_effect = [
+        OperationResult(True, BagelOperation.STATUS_RESET_REQUIRED, failure),
+        OperationResult(True, f'已进入{app._entry_map_name()}{config.run_difficulty}'),
+    ]
+    monkeypatch.setattr(bagel_app, 'BagelEnter', Mock(return_value=enter))
+
+    def init():
+        app._current_node = app._node_map['零携带入场']
+        monkeypatch.setattr(app._node_map['执行局内流程'], 'op_method', lambda op: op.round_success(BagelRouteWalker.STATUS_DONE))
+
+    app.handle_init = init
+    monkeypatch.setattr(bagel_app.ZApplication, 'after_operation_done', Operation.after_operation_done)
+    result = Operation.execute(app)
+    assert len(app.failure_history) == 1 and failure.reason in app.failure_history[0]['reason']
+    assert reset.execute.call_count == int(case in ('复位失败', '正常结算'))
+    assert app.success_rounds == app.attempts == app._settle_warehouse.call_count == int(case == '正常结算')
+    assert app.consecutive_failures == int(case != '正常结算')
+    assert result.success == (case in ('到点', '正常结算'))
+    assert len(faults.errors) == int(not result.success) and not faults.exhausted
+    assert base.screenshot.save_screenshot.call_count == int(not result.success)
+    if case == '到点':
+        assert result.status == '结束时间已到'
+    elif case == '正常结算':
+        assert result.status == '已成功 1 局'
+    else:
+        assert failure.reason in result.status
+        assert ('达到上限' if case == '达限' else '无法返回') in result.status

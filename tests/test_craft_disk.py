@@ -1236,7 +1236,10 @@ def test_app_disk_trigger_decoupled_and_reset_on_skip(empty_work_dir: Path) -> N
         app.disks_since_craft = 3
         app._craft_pending = True
         mock_craft.return_value.execute.side_effect = RuntimeError('unexpected')
-        assert app.decide_success_rounds().is_fail
+        with patch('bagel.app.log.error') as error:
+            assert app.decide_success_rounds().is_success
+            error.assert_called_once()
+            assert error.call_args.kwargs['exc_info'] is True
         assert mock_craft.call_count == 3
         assert app.disks_since_craft == 0 and not app._craft_pending
 
