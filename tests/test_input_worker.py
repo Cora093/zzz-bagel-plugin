@@ -61,6 +61,38 @@ def test_forward_steps_and_hold_transition_keep_rest(worker: tuple[BagelInputWor
     assert min(rests) >= input_worker.STEP_REST_SECONDS
 
 
+def test_cancel_pending_inputs_clears_turn_queue_and_held_keys(
+    worker: tuple[BagelInputWorker, _Keys],
+) -> None:
+    """失焦取消接口同时作废转向目标、排队即时动作、前进后退并松开按键。"""
+    w, keys = worker
+    w._turn_enabled = True
+    w._turn_worker.submit(30.0)
+    with w._instant_channel._lock:
+        w._instant_channel._queue.append(input_worker._Command(input_worker.SIDE_STEP, duration=0.2))
+    with w._forward_lock:
+        w._forward_want = True
+    with w._backward_lock:
+        w._backward_want = True
+    w._action_epoch = 0
+
+    w.cancel_pending_inputs()
+
+    assert w._turn_worker._paused is True
+    assert w._turn_worker._target is None
+    assert w._turn_enabled is False
+    with w._instant_channel._lock:
+        assert not w._instant_channel._queue
+    with w._forward_lock:
+        assert w._forward_want is False
+    with w._backward_lock:
+        assert w._backward_want is False
+    assert w._action_epoch == 1
+    assert keys.events[-1][0] == 'up'
+    w.set_turn_paused(False)
+    assert w._turn_worker._paused is False
+
+
 @pytest.fixture
 def independent_turns(monkeypatch: pytest.MonkeyPatch) -> None:
     """这些用例只提供独立采样器。主线样本的等待、回退和过期有专门的节拍测试。"""

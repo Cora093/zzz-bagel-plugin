@@ -1061,6 +1061,17 @@ class BagelInputWorker:
         self.stop_backward()
         self._release_all_keys()
 
+    def cancel_pending_inputs(self) -> None:
+        """失焦时调用：作废转向目标、排队即时动作与前进/后退，并松开全部按键。
+
+        暂停转向线程会清空在途样本并递增其代次；恢复后调用 ``set_turn_paused(False)``
+        才会接受新目标，失焦期间不会把旧目标或旧队列继续发出去。
+        """
+        self.set_turn_paused(True)
+        with self._mouse_lock:
+            self._turn_enabled = False
+        self.release_all()
+
     def _release_all_keys(self) -> None:
         """逐个松开本模块会按的 W/S/A/D/F；一个键失败不影响其余键。"""
         controller = self.ctx.controller
