@@ -7,9 +7,11 @@ from one_dragon.base.operation.application.application_factory import Applicatio
 from . import const
 from .app import BagelApp
 from .config import BagelConfig
+from .operation.world_recovery import BagelWorldRecovery
 from .run_record import BagelRunRecord
 
 if TYPE_CHECKING:
+    from cv2.typing import MatLike
     from zzz_od.context.zzz_context import ZContext
 
 
@@ -20,6 +22,10 @@ class BagelFactory(ApplicationFactory):
         """保存上下文，实例配置由工厂缓存管理。"""
         super().__init__(const)
         self.ctx: ZContext = ctx
+
+    def create_world_recovery(self, screen: MatLike) -> BagelWorldRecovery | None:
+        """只认领已识别的贝果画面，由主程序决定何时执行。"""
+        return BagelWorldRecovery.from_screen(self.ctx, screen)
 
     def create_application(self, instance_idx: int, group_id: str) -> BagelApp:
         """使用调用者指定的账号和应用组。"""

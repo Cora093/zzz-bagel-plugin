@@ -4,11 +4,11 @@ import re
 import time
 from typing import TYPE_CHECKING
 
+import cv2
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.utils import str_utils
 from one_dragon.utils.i18_utils import gt
-from one_dragon.utils.log_utils import log
 from zzz_od.operation.back_to_normal_world import BackToNormalWorld
 from zzz_od.operation.transport import Transport
 
@@ -23,6 +23,7 @@ from ..defs import (
     SELECT_PAGE_MAPS,
     SELL_MODE_WAREHOUSE,
 )
+from ..route.route_recorder import is_foreground
 from ..vision.screen import (
     complete_containers,
     entry_warning,
@@ -37,19 +38,21 @@ from ..vision.screen import (
 from .check_keycard import BagelCheckKeycard, KeycardStock
 from .claim_auction_coin import BagelClaimAuctionCoin, in_auction_lobby
 from .clear_loadout import LOADOUT_CENTERS, BagelClearLoadout
-from .exit import BagelExit
 from .go_back import BagelReturn
 from .open_compendium import BagelOpenCompendium, count_compendium_tabs
 from .operation import (
     BagelOperation,
     BagelOutOfRaidRetryableFailure,
     execute_foreign_operation,
+    is_context_paused,
     is_context_stopped,
     is_non_retryable_status,
 )
 from .settle import BagelSettleWarehouse
 from .store_carried import read_carried_backpack
 from .transfer import carried_slot_state
+from .wait_warehouse import BagelWaitWarehouse
+from .world_recovery import BagelWorldRecovery, Scene
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
@@ -75,6 +78,7 @@ class BagelEnter(BagelOperation):
     STATUS_NEED_STOCK_CHECK: str = '需要核对房卡库存'
     STATUS_RECOVER_AUCTION: str = '每日领币未完成，尝试返回贝果主页面'
     STATUS_TIME_LIMIT: str = '已到结束时间'
+    STATUS_IN_PROGRESS: str = '贝果调查进行中，本次任务已停止，请先手动处理原调查'
 
     def __init__(
         self, ctx: ZContext, *, allow_clear_loadout: bool = False,
@@ -286,27 +290,45 @@ class BagelEnter(BagelOperation):
 
     @operation_node(name='恢复启动贝果局', is_start_node=True, timeout_seconds=150)
     def recover_start(self) -> OperationRoundResult:
-        """只在首次入场恢复遗留局，按当前画面正常退出。"""
+        """只在首次入场检查遗留局。对局中直接暂离，已结束的调查才可进入结算仓库。"""
         if not self.allow_clear_loadout:
             return self.round_success()
-        if (self.is_bagel_result() or self._has('提示', '贝果-退出确认')
-                or self._settle_notice() is not None):
-            return self._exit_starting_game()
-        if self._has('玩法引导标题', '贝果-局内'):
+        if self.last_screenshot is None:
+            return self.round_retry('等待启动画面', wait=0.5)
+        recovery = BagelWorldRecovery(self.ctx)
+        scene = recovery.identify(self.last_screenshot)
+        if scene in (Scene.UNKNOWN, Scene.PANEL) and self._has('玩法引导标题', '贝果-局内'):
             return self._close_entry_guide()
-        if self._has('大地图图例'):
-            result = self.round_by_click_area('贝果-局内', '大地图返回')
-            if not result.is_success:
-                return result
-            return self.round_wait('等待关闭大地图后恢复局内画面', wait=0.5)
-        if self._has('搜查安全箱') and any(self._has(name) for name in ('搜查容器标题', '电子保险箱标题')):
-            self.ctx.controller.btn_press('esc', press_time=0.1)
-            return self.round_retry('关闭贝果搜查面板，等待恢复局内画面', wait=0.5)
-        if self._has('按键-普通攻击', '战斗画面'):
-            timer = read_area(self.ctx, self.last_screenshot, '贝果-局内', '计时')
-            if not self._valid_battle_timer(timer):
-                return self.round_fail(f'当前战斗画面不能确认为贝果（计时：{timer}），停止并保留现场')
-            return self._exit_starting_game()
+        if scene in (Scene.HUD, Scene.PANEL, Scene.PAUSE, Scene.KEEP, Scene.LOSS, Scene.BLOCKED):
+            result = recovery.execute()
+            self.last_screenshot = recovery.last_screenshot
+            self.last_screenshot_time = recovery.last_screenshot_time
+            if not result.success:
+                return self.round_by_op_result(result)
+            # 入场节点返回成功会接着选图、开局，必须在这里结束本次任务。
+            return self.round_fail('已返回大世界，贝果任务已停止，请先手动处理原调查')
+        if scene == Scene.HUB and self._hub_in_progress():
+            return self.round_fail(self.STATUS_IN_PROGRESS)
+        if scene == Scene.REWARD:
+            if not self.node_clicked:
+                error = self._click_guarded_text(
+                    self.last_screenshot, '贝果-仓库', '撤离奖励确认', self._check_start_click,
+                )
+                if error is not None:
+                    return error
+            return self.round_wait('等待撤离奖励提示关闭', wait=0.5)
+        if scene in (Scene.RESULT, Scene.COIN, Scene.MATERIAL):
+            if scene == Scene.RESULT:
+                error = self._click_guarded_text(self.last_screenshot, '贝果-结算', '继续', self._check_start_click)
+                if error is not None:
+                    return error
+            waiter = BagelWaitWarehouse(self.ctx)
+            waiter.need_check_game_win = False
+            return self.round_by_op_result(waiter.execute())
+        if scene == Scene.UNKNOWN and (
+            self._has('按键-普通攻击', '战斗画面') or self._has('按钮-退出战斗', '战斗-菜单')
+        ):
+            return self.round_fail('当前战斗画面不能确认为贝果，停止并保留现场')
         return self.round_success()
 
     @staticmethod
@@ -314,15 +336,23 @@ class BagelEnter(BagelOperation):
         """七段计时的冒号可能被识别为数字 1。"""
         return re.fullmatch(r'\d{1,2}[:：1]\d{2}(?:[.:：]\d{1,2})?', timer.replace(' ', '')) is not None
 
-    def _exit_starting_game(self) -> OperationRoundResult:
-        """复用正常退出，子操作结束后的新截图交给下一节点处理仓库。"""
-        log.info('贝果启动恢复：正常退出遗留局，仅保留安全箱，不续原路线')
-        result = BagelExit(self.ctx).execute()
-        self.screenshot()
-        if not result.success:
-            return self.round_by_op_result(result)
-        log.info('贝果启动恢复：已到结算仓库，转存不计成功、出售间隔或失败重试')
-        return self.round_success()
+    def _hub_in_progress(self) -> bool:
+        """暂离后主页面按钮仍写着「前往空洞」，下方多了黄色「进行中」标签。"""
+        text = read_area(self.ctx, self.last_screenshot, '贝果计划-主页面', '前往空洞')
+        if '进行中' in str_utils.remove_whitespace(text):
+            return True
+        # 1080p 的标签底色在此区域约占 1450 像素，普通入口无底色。漏字时也不能点入原调查。
+        badge = self.last_screenshot[912:945, 1380:1480]
+        yellow = cv2.inRange(cv2.cvtColor(badge, cv2.COLOR_RGB2HSV), (12, 60, 130), (38, 255, 255))
+        return cv2.countNonZero(yellow) >= 700
+
+    def _check_start_click(self) -> OperationRoundResult | None:
+        """文字定位期间暂停、过期或失焦时，不再操作旧画面。"""
+        hwnd = self.ctx.controller.game_win.get_hwnd()
+        if (hwnd is None or not is_foreground(hwnd) or is_context_stopped(self.ctx)
+                or is_context_paused(self.ctx) or self._resume_check or not 0 <= time.time() - self.last_screenshot_time <= 2):
+            return self.round_fail('贝果入口画面已过期或失去焦点，停止并保留现场')
+        return None
 
     @node_from(from_name='恢复启动贝果局')
     @operation_node(name='处理启动仓库')
@@ -389,6 +419,8 @@ class BagelEnter(BagelOperation):
         at_prepare = self._has('预设组合', '贝果-备战')
         at_map = self._has('前往备战', '贝果-选图')
         at_main = self._at_main_page()
+        if at_main and self._hub_in_progress():
+            return self.round_fail(self.STATUS_IN_PROGRESS)
         if not self.prepare_shortcut_entry:
             if at_prepare:
                 return self.round_success('已在备战')
@@ -459,6 +491,8 @@ class BagelEnter(BagelOperation):
         self.screenshot()
         if not self._at_main_page():
             return self.round_success()
+        if self._hub_in_progress():
+            return self.round_fail(self.STATUS_IN_PROGRESS)
         result = BagelClaimAuctionCoin(self.ctx).execute()
         if result.success:
             self.auction_coin_claimed = result.status in (
@@ -491,10 +525,13 @@ class BagelEnter(BagelOperation):
             return self.round_success()
         if not self._at_main_page():
             return self.round_retry('请从贝果计划-主页面开始', wait=1)
-        return self.round_by_find_and_click_area(
-            self.last_screenshot, '贝果计划-主页面', '前往空洞',
-            until_find_all=[('贝果-选图', '前往备战')], success_wait=1, retry_wait=1,
-        )
+        if self._hub_in_progress():
+            return self.round_fail(self.STATUS_IN_PROGRESS)
+        if not self.node_clicked:
+            error = self._click_guarded_text(self.last_screenshot, '贝果计划-主页面', '前往空洞', self._check_start_click)
+            if error is not None:
+                return error
+        return self.round_wait('等待进入贝果选图', wait=1)
 
     @node_from(from_name='打开贝果主页面', status='已在备战')
     @node_from(from_name='核对零携带', status='重新核对选图')

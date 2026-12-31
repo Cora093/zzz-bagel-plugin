@@ -141,6 +141,7 @@ def _enter() -> BagelEnter:
     op.ctx.run_context.is_context_stop = False
     op.screenshot = Mock()
     op._at_main_page = Mock(return_value=True)
+    op._hub_in_progress = Mock(return_value=False)
     op.need_check_game_win = False
     op._init_network()
     op._current_node = op._node_map['领取每日竞拍硬币']
