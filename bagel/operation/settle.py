@@ -17,7 +17,7 @@ from ..defs import (
     SELL_MODES,
 )
 from ..vision import screen
-from ..vision.red_names import card_top
+from ..vision.red_names import EXCLUDED, card_top
 from ..vision.sale_preview import (
     PlannedSaleSlot,
     count_kept_s_disks,
@@ -30,7 +30,6 @@ from .clean import BagelCleanWarehouse
 from .deposit import BagelDeposit
 from .operation import is_context_paused, is_context_stopped
 from .read_red_names import WarehouseNotRestored, inspect_warehouse
-from ..vision.red_names import EXCLUDED
 from .sell_safe import BagelSellSafeItems, SaleReadFrame
 from .store_carried import BagelStoreCarried
 from .wait_warehouse import BagelWarehouseOperation
