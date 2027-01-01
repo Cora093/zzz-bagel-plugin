@@ -1665,6 +1665,8 @@ class BagelApp(ZApplication):
                 self.ctx, self.config.auto_clean_warehouse,
                 sell_mode=sell_mode,
                 sell_items=sell_items,
+                watched_red_names=self.config.watched_red_names,
+                sell_unwatched_red=self.config.sell_unwatched_red,
                 **extra_kwargs,
             )
         try:

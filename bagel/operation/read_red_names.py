@@ -436,11 +436,13 @@ def inspect_warehouse(
     attempt: int,
     *,
     on_scan_started: Callable[[], None] | None = None,
+    on_named: Callable[[int, str], None] | None = None,
 ) -> tuple[str, ...] | None:
     """首次出售、入仓前读取左栏；既不操作右侧库存，也不依赖本局成败或通知开关。
 
     未能确认页面时返回 None 且不触发 ``on_scan_started``，由调用方保留原账本分类计数。
     通过前置画面、安全箱状态、选框检查及首轮稳定条件后才调用 ``on_scan_started``；
+    每确认一格名字即调用 ``on_named(格下标, 名字)``，下标沿用 ``_left_slots`` 与出售格编号一致的顺序。
     确认无目标时返回空元组，遇到中断保留已识别的名称和剩余目标的「未识别」占位。
     关闭详情后确认浮层残留无法恢复时，通过 WarehouseNotRestored 将读数交给结算节点。
     """
@@ -492,6 +494,8 @@ def inspect_warehouse(
         status, name = _read_one(ctx, sample, points, i, deadline, attempt)
         if name:
             rows[j] = name
+            if on_named is not None:
+                on_named(i, name)
         log.info(
             '贝果红色物品：第 %s 次入场，%s，%s',
             attempt, points[i].tuple(), '已排除' if name == EXCLUDED else rows[j],

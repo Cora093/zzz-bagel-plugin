@@ -22,7 +22,6 @@ from ..vision.sale_preview import (
     PlannedSaleSlot,
     count_kept_s_disks,
     is_sellable,
-    plan_safe_sale,
     reward_occupied_indices,
     scan_sale_slots,
 )
@@ -31,6 +30,7 @@ from .clean import BagelCleanWarehouse
 from .deposit import BagelDeposit
 from .operation import is_context_paused, is_context_stopped
 from .read_red_names import WarehouseNotRestored, inspect_warehouse
+from ..vision.red_names import EXCLUDED
 from .sell_safe import BagelSellSafeItems, SaleReadFrame
 from .store_carried import BagelStoreCarried
 from .wait_warehouse import BagelWarehouseOperation
@@ -76,6 +76,8 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         filter_groups: tuple[tuple[str, ...], ...] | None = None,
         count_carried_disks: bool = False,
         red_name_attempt: int | None = None,
+        watched_red_names: Collection[str] = (),
+        sell_unwatched_red: bool = False,
     ) -> None:
         """
         Args:
@@ -89,6 +91,9 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
             filter_groups: ``warehouse`` 模式下每步快速选择筛选区域；None 使用 ``DEFAULT_CLEAN_FILTER_GROUPS``。
             count_carried_disks: 是否在入仓前只读统计本局实际入仓的 S 级数据存盘数（与自动出售解耦）。
             red_name_attempt: 要读取红色贵重物品名称的入场序号，默认不读取。
+            watched_red_names: 关注名单。``sell_unwatched_red`` 开启时，名单外的红色贵重物品出售。
+            sell_unwatched_red: 关注名单开关「没选中的红色卖掉」。需同时满足读名开启（即 ``red_name_attempt``
+                非 None），否则不生效；名字未读出的红色一律保留。
         """
         super().__init__(ctx, op_name='贝果-结算仓库', timeout_seconds=180)
         if sell_mode not in SELL_MODES:
@@ -121,6 +126,14 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         self.red_name_attempt = None if starting else red_name_attempt
         self.red_names: tuple[str, ...] | None = None
         self.red_names_attempted: bool = False
+        self.red_slot_names: dict[int, str] = {}
+        """读名得到的「格下标 -> 物品名」；仅 ``red_name_attempt`` 非 None 且读名成功时非空。"""
+        self.sell_unwatched_red: bool = (
+            sell_unwatched_red and self.red_name_attempt is not None and bool(watched_red_names is not None)
+        )
+        self.watched_red_names: tuple[str, ...] = (
+            tuple(watched_red_names) if watched_red_names is not None else ()
+        )
         self._red_card_close_attempts: int = 0
         self._paused_usage_time: float | None = None
         self._first_pause_start_time: float | None = None
@@ -146,6 +159,7 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         self.pre_deposit_screenshot = None
         self.red_names = None
         self.red_names_attempted = False
+        self.red_slot_names = {}
         self._red_card_close_attempts = 0
         self.carried_s_disks = 0
         self._disks_counted = False
@@ -235,6 +249,19 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         if self.carried_s_disks > 0:
             log.info('贝果自动合成高速存盘：入仓前只读识别到 %s 张 S 级数据存盘', self.carried_s_disks)
 
+    def _slot_sellable(self, mark: PlannedSaleSlot) -> bool:
+        """综合出售范围与关注名单判断一格是否出售；mark 下标须与读名格编号同源。"""
+        if is_sellable(mark, self.sell_items):
+            return True
+        if not self.sell_unwatched_red:
+            return False
+        # 撤离奖励排红色默认排除（is_sellable 原逻辑），开启开关后名单外红色也卖。
+        name = self.red_slot_names.get(mark.index)
+        if name is None:
+            # 名字没读出来的红色一律保留，避免误卖未确认的物品。
+            return False
+        return name not in self.watched_red_names
+
     def _deposit(self, retry: bool = False) -> OperationResult:
         """启动转存核对全部携带物，正式结算核对安全箱剩余物品。"""
         if self.starting:
@@ -275,11 +302,17 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
                 def _mark_red_names_started() -> None:
                     self.red_names_attempted = True
 
+                def _record_slot_name(slot_index: int, name: str) -> None:
+                    # 仅记录红色贵重物品目标格的名字，与出售格编号同源，供按名单决定卖留。
+                    if name and name != EXCLUDED:
+                        self.red_slot_names[slot_index] = name
+
                 try:
                     self.red_names = inspect_warehouse(
                         self.ctx,
                         self.red_name_attempt,
                         on_scan_started=_mark_red_names_started,
+                        on_named=_record_slot_name,
                     )
                     if self.red_names is not None:
                         self.red_names_attempted = True
@@ -331,12 +364,20 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
                 planned = tuple(
                     PlannedSaleSlot(mark.index, mark.center, mark.quality, mark.item_type)
                     for mark in marks
-                    if is_sellable(mark, self.sell_items)
+                    if self._slot_sellable(mark)
                 )
                 carried_s_disks = count_kept_s_disks(marks, {slot.index for slot in planned})
                 plan = occupied, planned
         else:
-            plan = plan_safe_sale(self.ctx, frame.image, self.sell_items)
+            scanned = scan_sale_slots(self.ctx, frame.image)
+            plan = None
+            if scanned is not None:
+                occupied, marks = scanned
+                plan = occupied, tuple(
+                    PlannedSaleSlot(mark.index, mark.center, mark.quality, mark.item_type)
+                    for mark in marks
+                    if self._slot_sellable(mark)
+                )
         gated = self._readonly_recheck_gate(frame)
         if gated is not None:
             return gated
@@ -361,6 +402,19 @@ class BagelSettleWarehouse(BagelWarehouseOperation):
         if not planned:
             log.info('贝果结算：本局没有符合出售范围的物品，跳过出售')
             return self.round_success('跳过出售')
+        if self.sell_unwatched_red and self.red_slot_names:
+            kept = sorted(
+                name for idx, name in self.red_slot_names.items()
+                if name in self.watched_red_names
+            )
+            sold = sorted(
+                name for idx, name in self.red_slot_names.items()
+                if name not in self.watched_red_names
+            )
+            if kept:
+                log.info('贝果结算：关注名单保留 %s', '、'.join(kept))
+            if sold:
+                log.info('贝果结算：名单外红色出售 %s', '、'.join(sold))
         result = BagelSellSafeItems(self.ctx, planned, occupied).execute()
         if not result.success:
             return self.round_by_op_result(result)
