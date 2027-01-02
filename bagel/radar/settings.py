@@ -45,7 +45,7 @@ def normalize_radar_kinds(value: object) -> list[str]:
     for item in value:
         if not isinstance(item, str):
             continue
-        key = 'crates' if item == 'cabinet' else item
+        key = 'crates' if item in ('cabinet', 'luggage') else item
         if key in KIND_STYLES and key not in seen:
             seen.add(key)
             result.append(key)

@@ -61,8 +61,6 @@ BOX_CATEGORIES: dict[str, str] = {
     'crate': '板条箱',
     'trash_can': '垃圾桶',
     'medical_station': '医疗站',
-    'suitcase': '行李箱',
-    'handbag': '提包',
     'cabinet': '单斗柜',
     'briefcase': '公文包',
     'weapon_box': '武备箱',
@@ -76,6 +74,12 @@ BOX_CATEGORIES: dict[str, str] = {
 相同；打开低出货跳过开关时均按默认 1 格上限判断，标注具体类别也有助于相邻容器
 跳过后区分名称、避免误重开。
 """
+
+LEGACY_KIND_ALIASES: dict[str, str] = {
+    'suitcase': 'box',
+    'handbag': 'box',
+}
+"""已移除的旧路线点类型别名，加载旧自定义路线时静默归并到当前类型。"""
 
 ELECTRONIC_SAFE_CATEGORIES: dict[str, str] = {
     'electronic_safe_optional': '电子保险箱（概率出现）',
@@ -239,6 +243,7 @@ class BagelRoutePoint:
             y = float(item['y'])
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f'点位字段缺失或不是数字：{error}') from error
+        kind = LEGACY_KIND_ALIASES.get(kind, kind)
         if kind not in KIND_LABELS:
             raise ValueError(f'不支持的点的类型：{kind}')
         if not layer or '/' not in layer:

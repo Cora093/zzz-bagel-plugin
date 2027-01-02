@@ -1,6 +1,6 @@
 """点位标记的矢量绘制与按需缓存：小地图、大地图浮层与设置页图例共用同一套方案 1 v2 图标。
 
-全部 11 类点位均以纯代码矢量路径在 ``[-12, 12] × [-12, 12]`` 标准坐标系中绘制，
+全部 10 类点位均以纯代码矢量路径在 ``[-12, 12] × [-12, 12]`` 标准坐标系中绘制，
 保留实机容器的轮廓比例与高反差双色特征，外圈加粗深色描边以适配暗亮底图；
 条件点在图标外侧叠加金色虚线环，与固定点位区分。
 """
@@ -57,7 +57,6 @@ _MAX_CACHE_ENTRIES: int = 512
 _PIXMAP_CACHE: OrderedDict[tuple[str, int, int, int], QPixmap] = OrderedDict()
 
 KIND_DRAW_PRIORITY: dict[str, int] = {
-    'luggage': 0,
     'crates': 0,
     'trash': 1,
     'medical': 1,
@@ -348,18 +347,6 @@ def _draw_medical(painter: QPainter, outer_w: float) -> None:
     _fill_rect(painter, -2.6, 5.3, 5.2, 1.2, '#ffb5bc')
 
 
-def _draw_luggage(painter: QPainter, outer_w: float) -> None:
-    """行李箱与提包：酒红方箱 + 顶部拉杆 + 双浅米色竖绑带。"""
-    shell = _poly_path([
-        (-3.4, -5.6), (-3.4, -9.8), (3.4, -9.8), (3.4, -5.6),
-        (8.0, -5.6), (8.0, 9.4), (-8.0, 9.4), (-8.0, -5.6),
-    ])
-    _draw_shell(painter, shell, '#b33450', outer_w)
-    _fill_rect(painter, -1.7, -8.2, 3.4, 2.6, _INK_COLOR)
-    _fill_rect(painter, -4.6, -5.2, 2.2, 14.2, '#f5dcba')
-    _fill_rect(painter, 2.4, -5.2, 2.2, 14.2, '#f5dcba')
-
-
 def _draw_crates(painter: QPainter, outer_w: float) -> None:
     """普通箱柜：暖木棕板条箱 + 外框边与斜撑木条。"""
     _draw_shell(painter, _rr_path(-8.4, -8.4, 16.8, 16.8, 1.8), '#c49258', outer_w)
@@ -379,7 +366,6 @@ _KIND_PAINTERS: dict[str, Callable[[QPainter, float], None]] = {
     'workstation': _draw_workstation,
     'trash': _draw_trash,
     'medical': _draw_medical,
-    'luggage': _draw_luggage,
     'crates': _draw_crates,
 }
 

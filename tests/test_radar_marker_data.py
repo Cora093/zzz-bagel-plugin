@@ -96,9 +96,13 @@ def test_shared_markers_match_layers_and_positions(map_layers, empty_work_dir: P
     assert len({(p.layer, p.x, p.y) for p in by_id.values()}) == 728
     assert Counter(p.kind for p in by_id.values()) == {
         'electronic': 170, 'mechanical': 72, 'gear': 12, 'briefcase': 65, 'data_chassis': 27,
-        'server_rack': 11, 'workstation': 38, 'trash': 32, 'medical': 14, 'luggage': 71,
-        'crates': 216,
+        'server_rack': 11, 'workstation': 38, 'trash': 32, 'medical': 14,
+        'crates': 287,
     }
+    assert {map_id: sum(p.kind == 'crates' for p in items) for map_id, items in points.items()} == {
+        '城郊幻境': 90, '雅努斯幻境': 98, '黑水基地': 99,
+    }
+    assert not any(p.kind == 'luggage' for p in by_id.values())
     assert {p.kind for p in by_id.values()} == set(KIND_STYLES)
     assert sum(p.kind in DEFAULT_SHOW_KINDS for p in by_id.values()) == 395
     assert {key: sum(p.random_spawn for p in items) for key, items in points.items()} == {
@@ -111,9 +115,9 @@ def test_shared_markers_match_layers_and_positions(map_layers, empty_work_dir: P
     alpha = {name: Image.open(layer.image_path).convert('RGBA').getchannel('A') for name, layer in layers.items()}
     # 校验每个点的类别、状态和原图层坐标，防止总数相同的误改漏检。
     expected = {
-        '城郊幻境': '26180a6dc9525917d87d24524df8bcc099c620bd20d649058fd77f95ff1c186d',
-        '雅努斯幻境': '3af24cf10a25c190db4c54b33ba6bebc92ab366122a2e2ae26c4e56332aa635d',
-        '黑水基地': '86cf35de1261ad1280fdce23921ed0047a03d64c29c3e5f409271b6af64c5861',
+        '城郊幻境': '113bdefad25b76c5195f61391b73bc6f4ae7cacac786a3f0fd0cc9e16d7e0a59',
+        '雅努斯幻境': '45a93430ae4b9b5d4f7bbb95770e58871226b98bf386e35c2ce23fb31eab9691',
+        '黑水基地': '4e3b4947f6a76b30491caddbebdef4da70fa757ae6b4b9804345fa6ccaae1af7',
     }
     for map_id, loaded in points.items():
         items = json.loads((directory / f'{map_id}.json').read_text(encoding='utf-8'))
@@ -156,13 +160,13 @@ def test_load_points_rejects_invalid_status(tmp_path: Path, monkeypatch, fields:
 
 
 def test_kind_styles_integrity_and_marker_rendering() -> None:
-    """全部 11 类点位元数据自洽，图标在 14px/28px 离屏渲染可见、互异且缓存命中。"""
+    """全部 10 类点位元数据自洽，图标在 14px/28px 离屏渲染可见、互异且缓存命中。"""
     section_keys = {key for key, _ in KIND_GROUPS}
     hex_color = re.compile(r'^#[0-9A-Fa-f]{6}$')
 
-    assert len(KIND_STYLES) == 11
+    assert len(KIND_STYLES) == 10
     assert section_keys == {'chest', 'container'}
-    assert Counter(s.group for s in KIND_STYLES.values()) == {'chest': 7, 'container': 4}
+    assert Counter(s.group for s in KIND_STYLES.values()) == {'chest': 7, 'container': 3}
     assert 'facility' not in section_keys
     assert set(KIND_STYLES) == SUPPORTED_KINDS
     assert set(KIND_STYLES).isdisjoint(REMOVED_LEGACY_KINDS)
@@ -253,9 +257,9 @@ def test_kind_styles_integrity_and_marker_rendering() -> None:
             raw, vis = _qimage_rgba_bytes(pm.toImage())
             assert vis > 0
             pm_hashes.add(hashlib.sha256(raw).hexdigest())
-        assert len(pm_hashes) == 11
+        assert len(pm_hashes) == 10
 
-    # 直接通过 draw_marker 在离屏画布绘制全部 11 类（含轮换分支）
+    # 直接通过 draw_marker 在离屏画布绘制全部 10 类（含轮换分支）
     canvas = QImage(64, 64, QImage.Format.Format_ARGB32_Premultiplied)
     canvas.fill(0)
     painter = QPainter(canvas)
@@ -270,7 +274,7 @@ def test_kind_styles_integrity_and_marker_rendering() -> None:
     _, canvas_vis = _qimage_rgba_bytes(canvas)
     assert canvas_vis > 0
 
-    for bad_kind in ('nonexistent_kind', *sorted(REMOVED_LEGACY_KINDS)):
+    for bad_kind in ('nonexistent_kind', 'luggage', *sorted(REMOVED_LEGACY_KINDS)):
         with pytest.raises(ValueError, match='未知的标记类型'):
             render_marker_image(bad_kind, 14.0)
         with pytest.raises(ValueError, match='未知的标记类型'):
@@ -293,7 +297,10 @@ def test_settings_clamping_and_manager_safety_helpers() -> None:
     ]
     assert normalize_radar_kinds(legacy_mix) == ['electronic', 'crates']
     assert normalize_radar_kinds(['cabinet', 'gear', 'crates']) == ['crates', 'gear']
+    assert normalize_radar_kinds(['luggage', 'gear', 'crates']) == ['crates', 'gear']
+    assert normalize_radar_kinds(['cabinet', 'luggage', 'crates']) == ['crates']
     assert normalize_radar_kinds(['cabinet', *KIND_STYLES]) == ['crates', *list(KIND_STYLES)[:-1]]
+    assert normalize_radar_kinds(['luggage', *KIND_STYLES]) == ['crates', *list(KIND_STYLES)[:-1]]
     assert normalize_radar_kinds(sorted(REMOVED_LEGACY_KINDS)) == []
     assert normalize_radar_kinds(None) == list(DEFAULT_SHOW_KINDS)
     assert RadarSettings.default().kinds == frozenset(DEFAULT_SHOW_KINDS)

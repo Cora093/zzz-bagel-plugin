@@ -401,7 +401,7 @@ def test_low_yield_skip_by_point_kind(scene: Scene, monkeypatch: pytest.MonkeyPa
         BagelRoutePoint(20, 0, '测试/L', 'briefcase'),
         BagelRoutePoint(30, 0, '测试/L', 'data_chassis'),
         BagelRoutePoint(40, 0, '测试/L', 'electronic_safe'),
-        BagelRoutePoint(50, 0, '测试/L', 'handbag'),
+        BagelRoutePoint(50, 0, '测试/L', 'cardboard_box'),
         BagelRoutePoint(60, 0, '测试/L', BEACON),
     ])]
     for idx in (0, 1, 2, 3):
@@ -554,7 +554,7 @@ def test_low_yield_adjacent_containers_do_not_reopen_skipped(
     trash = PromptRow(634, 'box', '垃圾桶')
     safe = PromptRow(555, 'electronic_safe', '电子保险箱')
     walker.routes = [BagelRoute('r', '测试', 's', points=[
-        BagelRoutePoint(190, 236, '黑水基地/L', 'handbag'),
+        BagelRoutePoint(190, 236, '黑水基地/L', 'box'),
         BagelRoutePoint(197, 232, '黑水基地/L', 'file_cabinet'),
         BagelRoutePoint(541, 649, '城郊幻境/L', 'electronic_safe_optional'),
         BagelRoutePoint(537, 664, '城郊幻境/L', 'electronic_safe_optional'),
