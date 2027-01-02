@@ -1781,7 +1781,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         )
         skip_card = _row_card(
             FluentIcon.FILTER, '低出货跳过',
-            '机械保险箱和数据机箱 ≤ 3 格，公文包 1 格',
+            '机械保险箱和数据机箱 ≤ 3 格，其余任意容器 ≤ 1 格',
             parent, [self.skip_low_yield],
         )
         return [blueprint_card, skip_card, self._make_low_priority_card(parent)]
