@@ -285,7 +285,7 @@ class _WatchValueGroup(QWidget):
 class _WatchDialog(MessageBoxBase):
     """按相同价值严格分组展示红色贵重物品，支持地图筛选与搜索叠加过滤，隐藏已选项完整保留。"""
 
-    def __init__(self, parent: QWidget, names: list[str]) -> None:
+    def __init__(self, parent: QWidget, names: list[str], sell_unwatched: bool = False) -> None:
         """按静态数据表顺序构建弹窗，兼容亮暗主题与窄窗排版。"""
         super().__init__(parent)
         width = min(820, max(420, parent.width() - 64))
@@ -317,6 +317,14 @@ class _WatchDialog(MessageBoxBase):
         self.clear_visible_button.setToolTip('取消当前筛选显示的已选物品，保留隐藏已选项')
         self.clear_visible_button.clicked.connect(lambda _checked=False: self._select_visible(False))
         tools.addWidget(self.clear_visible_button)
+        self.sell_unwatched_box: CheckBox = CheckBox('没选中的红色卖掉', self)
+        self.sell_unwatched_box.setToolTip(
+            '仅卖本局 + 自动出售 + 出红记录与提醒都开启时生效：'
+            '结算时清单里勾选的红色贵重物品保留，未勾选的出售；名字没读出来的红色一律保留。'
+            '清单为空时，读到名字的红色全部出售。'
+        )
+        self.sell_unwatched_box.setChecked(sell_unwatched)
+        tools.addWidget(self.sell_unwatched_box)
         self.viewLayout.addLayout(tools)
 
         self.scroll = ScrollArea(self)
@@ -375,6 +383,10 @@ class _WatchDialog(MessageBoxBase):
     def selected_names(self) -> list[str]:
         """兼容旧调用方，返回全部已勾选物品纯名称。"""
         return self.selected()
+
+    def sell_unwatched_checked(self) -> bool:
+        """返回「没选中的红色卖掉」开关状态。"""
+        return self.sell_unwatched_box.isChecked()
 
     def set_map_filter(self, key: str) -> None:
         """切换当前地图筛选并刷新列表。"""
@@ -2263,7 +2275,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         count = len(config.watched_red_names)
         self.watch_button.setText(f'关注列表（{count}）' if count else '关注列表')
         self.watch_button.setToolTip(
-            '选择获得时单独提醒的物品。'
+            '选择获得时单独提醒的物品；勾选「没选中的红色卖掉」后，未勾选的红色贵重物品会在结算时出售。'
             if config.read_red_names
             else '开启出红记录与提醒后，获得所选物品会单独提醒。'
         )
@@ -2349,10 +2361,11 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         config = self.config
         if not self._config_loaded or config is None:
             return
-        dialog = _WatchDialog(self.window(), config.watched_red_names)
+        dialog = _WatchDialog(self.window(), config.watched_red_names, config.sell_unwatched_red)
         try:
             if dialog.exec() and self._config_loaded and self.config is config:
                 config.watched_red_names = dialog.selected_names()
+                config.sell_unwatched_red = dialog.sell_unwatched_checked()
                 self._refresh_summaries()
         finally:
             dialog.deleteLater()

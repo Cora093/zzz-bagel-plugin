@@ -66,6 +66,7 @@ STRATEGY_DEFAULTS: dict[str, object] = {
     'skip_low_yield': False,
     'auto_clean_warehouse': True,
     'read_red_names': False,
+    'sell_unwatched_red': False,
     'sell_mode': DEFAULT_SELL_MODE,
     'sell_interval': 5,
     'clean_mode': CLEAN_MODE_DEFAULT,
@@ -511,6 +512,18 @@ class BagelConfig(ApplicationConfig):
         self.update('read_red_names', value)
 
     @property
+    def sell_unwatched_red(self) -> bool:
+        """关注列表弹窗内开关：仅卖本局时出售未关注的红色贵重物品，缺项关闭。"""
+        return self.get('sell_unwatched_red', STRATEGY_DEFAULTS['sell_unwatched_red'])
+
+    @sell_unwatched_red.setter
+    def sell_unwatched_red(self, value: bool) -> None:
+        """保存未关注红色出售开关。"""
+        if type(value) is not bool:
+            raise ValueError('sell_unwatched_red 必须是布尔值')
+        self.update('sell_unwatched_red', value)
+
+    @property
     def watched_red_names(self) -> list[str]:
         """按名称表顺序读取关注项。空列表不影响原有红色物品读名。"""
         value = self.get('watched_red_names', [])
@@ -753,6 +766,8 @@ class BagelConfig(ApplicationConfig):
             raise ValueError('auto_clean_warehouse 必须是布尔值')
         if type(self.read_red_names) is not bool:
             raise ValueError('read_red_names 必须是布尔值')
+        if type(self.sell_unwatched_red) is not bool:
+            raise ValueError('sell_unwatched_red 必须是布尔值')
         raw_watched = self.get('watched_red_names', None)
         if raw_watched is not None:
             if not isinstance(raw_watched, list) or any(not isinstance(item, str) for item in raw_watched):
