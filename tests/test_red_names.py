@@ -1053,18 +1053,25 @@ def test_watch_dialog_search_select_all_and_account_switch_guard() -> None:
         # 不同价值分组各自持有独立网格，绝不同行混排。
         assert len({id(group.grid) for group in dialog.groups.values()}) == len(dialog.groups)
 
-        # 单条仅展示名称与简明地图标签，悬停提示完整名称、精确价值与地图。
-        assert dialog._rows['纯金冰淇淋'].meta.text() == '· 通用'
-        assert dialog._rows['金摆件·招财纳福'].meta.text() == '· 拉力'
-        assert dialog._rows['挂饰「血蝉」'].meta.text() == '· 城郊幻境'
-        assert dialog._rows['天青碧玉'].meta.text() == '· 黑水基地'
+        # 单条仅展示名称与简明地图标签（无前缀点号，保留物品名自带中点），悬停提示完整名称、精确价值与地图。
+        assert dialog._rows['纯金冰淇淋'].meta.text() == '通用'
+        assert dialog._rows['金摆件·招财纳福'].meta.text() == '拉力'
+        assert dialog._rows['挂饰「血蝉」'].meta.text() == '城郊幻境'
+        assert dialog._rows['天青碧玉'].meta.text() == '黑水基地'
+        assert all(
+            row.meta.text() == row.map_label and not row.meta.text().startswith('·')
+            for row in dialog._rows.values()
+        )
+        assert all(row.box.text() == row.item.name for row in dialog._rows.values())
+        assert dialog._rows['金摆件·王下一桶'].box.text() == '金摆件·王下一桶'
+        assert dialog._rows['月夜密语·柔声面纱'].box.text() == '月夜密语·柔声面纱'
         ice_tip = '纯金冰淇淋\n价值：3,000,000\n地图：通用'
         assert dialog._rows['纯金冰淇淋'].toolTip() == ice_tip
         assert dialog._rows['纯金冰淇淋'].box.toolTip() == ice_tip
         assert dialog._rows['纯金冰淇淋'].meta.toolTip() == ice_tip
         barrel_tip = '金摆件·王下一桶\n价值：666,666\n地图：通用'
         assert dialog._rows['金摆件·王下一桶'].box.toolTip() == barrel_tip
-        assert dialog._rows['金摆件·王下一桶'].meta.text() == '· 通用'
+        assert dialog._rows['金摆件·王下一桶'].meta.text() == '通用'
 
         assert dialog.selected() == ['黄玉']
         assert dialog.selected_names() == ['黄玉']

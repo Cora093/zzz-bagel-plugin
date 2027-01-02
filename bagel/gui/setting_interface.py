@@ -230,7 +230,7 @@ class _WatchItemRow(QWidget):
         self.item: RedValuable = item
         self.map_label: str = _valuable_map_label(item.map)
         self.value_label: str = _format_valuable_value(item.value)
-        self.meta_text: str = f'· {self.map_label}'
+        self.meta_text: str = self.map_label
         self.tooltip_text: str = f'{item.name}\n价值：{item.value:,}\n地图：{self.map_label}'
         layout = QHBoxLayout(self)
         layout.setContentsMargins(4, 2, 4, 2)
