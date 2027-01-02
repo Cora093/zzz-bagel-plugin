@@ -120,20 +120,14 @@ DEFAULT_SELL_ITEMS: dict[str, tuple[str, ...]] = {
 }
 """仅卖本局默认出售 C 至 S 级贵重物品、战术棱镜和材料。"""
 
-# 低出货跳过：路线点类型 -> 出货格数上限，不超过上限就直接关面板，不搬运也不全部拾取。
+# 默认低出货跳过上限：开启低出货跳过后，任意容器出货不超过该格数就直接关面板，不搬运也不全部拾取。
+LOW_YIELD_DEFAULT_SKIP_MAX: int = 1
+# 低出货跳过（按容器类型覆盖默认上限）：路线点类型 -> 出货格数上限。
 LOW_YIELD_SKIP_MAX: dict[str, int] = {
     'mechanical_safe': 3,
     'mechanical_safe_optional': 3,
     'data_chassis': 3,
-    'briefcase': 1,
 }
-# 额外低出货跳过：路线点类型 -> (出货格数, 第 1 格品质, 第 1 格类型)。
-# 出货恰好等于该格数、第 1 格确认是该品质该类型时直接关面板；类型与 item_vision 的类型名一致。
-LOW_YIELD_FIRST_ITEM_SKIP: dict[str, tuple[int, str, str]] = {
-    'briefcase': (2, 'A', '材料'),
-}
-# 按第 1 格判断时，从数清格数起最多等这么久让第 1 格确认；超时就放弃这条规则照常搜查。
-LOW_YIELD_FIRST_ITEM_WAIT_SECONDS: float = 3.0
 
 # 运行模式：跑刀零携带进单图；开房卡刷仓库门禁卡；拉力模式三图随机高危，按各图策略执行跑刀、开房卡或跳过。
 MODE_RUN: str = 'run'

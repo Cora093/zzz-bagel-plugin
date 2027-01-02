@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from math import atan2, cos, degrees, hypot, radians, sin
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -36,7 +37,7 @@ from one_dragon.utils.log_utils import log
 
 from ..defs import (
     INTERACT_TAP_SECONDS,
-    LOW_YIELD_FIRST_ITEM_SKIP,
+    LOW_YIELD_DEFAULT_SKIP_MAX,
     LOW_YIELD_SKIP_MAX,
     MAP_BLACKWATER,
     MAP_JANUS,
@@ -93,12 +94,14 @@ from .input_worker import (
 from .round_perf import RepeatMerger, RoundPerf
 from .route_model import (
     BEACON,
+    BOX_CATEGORIES,
     CONTAINER_KINDS,
     ELEVATOR,
     ELEVATOR_EXIT_BACKWARD,
     KEYCARD_DOOR,
     KIND_LABELS,
     OPTIONAL_CONTAINER_KINDS,
+    SAFE_CATEGORIES,
     BagelRoute,
     BagelRoutePoint,
     BagelRouteRef,
@@ -578,6 +581,29 @@ SELECT_TIMEOUT: float = 8.0
 STRAY_UNLOCK_ESC_LIMIT: int = 2
 """移动中误开了非目标电子保险箱的解锁界面时，同一个点最多按几次 esc 退出。"""
 
+SKIPPED_NEAR_DISTANCE: float = 20.0
+"""已跳过容器的防重开半径（地图像素）：距该容器超过此值时不再屏蔽同名提示。"""
+
+
+@dataclass(frozen=True)
+class _SkippedContainer:
+    """本局按低出货跳过的容器，防止中途误重开相邻容器及路线末尾重开。"""
+
+    row: PromptRow
+    layer: str | None
+    point_pos: tuple[float, float] | None
+    stand_pos: tuple[float, float] | None
+    is_tail: bool
+
+    def distance_to(self, pos: tuple[float, float]) -> float | None:
+        """给定位置到该容器（路线点与跳过时站位的较近者）的距离。"""
+        dists = [
+            hypot(pos[0] - ref[0], pos[1] - ref[1])
+            for ref in (self.point_pos, self.stand_pos)
+            if ref is not None
+        ]
+        return min(dists) if dists else None
+
 FOREGROUND_LOST_WAIT_SECONDS: float = 2.0
 """游戏失焦后先松开全部输入并静等自行回到前台的时长（秒）。"""
 
@@ -674,7 +700,7 @@ class BagelRouteWalker(BagelOperation):
                 每层约 6 MiB，23 层合计约 135 MiB，逐局加载会让内存随局数上涨。
             low_priority: 低优先级物品（类型 -> 选中的品质），开箱入箱与整理背包共用。
             auction_card_capped: 本区服本周是否已达到竞拍金卡上限。
-            skip_low_yield: 是否按 `LOW_YIELD_SKIP_MAX` 跳过低出货容器；路线试跑默认关闭。
+            skip_low_yield: 是否跳过低出货容器（机械保险箱和数据机箱不超过 3 格，其余任意容器不超过 1 格）；路线试跑默认关闭。
             difficulty: 本局难度；出生点识别只比较该难度会出现的出生点。
                 None 表示难度未知（路线试跑），比较全部出生点。
             keycard_reserve: 开房卡模式每个房间保留张数；刷卡处持卡数不多于它时放弃刷卡，绝不消耗保留卡。
@@ -849,8 +875,8 @@ class BagelRouteWalker(BagelOperation):
         """当前容器按低出货跳过；关闭面板记下明细后清掉。"""
         self._target_row: PromptRow | None = None
         """最近一次按 F 前选中的目标行，用于记下按低出货跳过的是哪一行。"""
-        self._skipped_tail_row: PromptRow | None = None
-        """路线最后一个容器按低出货跳过时的提示行；路线末尾的现场交互不再打开它。"""
+        self._skipped_containers: list[_SkippedContainer] = []
+        """本局按低出货跳过的容器记录，防止中途误重开及路线末尾重开。"""
         """本次「全部拾取」点按 F 的时刻（monotonic）；等待生效期间不为 None。"""
         self._last_pick_all_at: float | None = None
         """最近一次「全部拾取」点按 F 的时刻，供容器内整理空包复核使用。"""
@@ -1606,7 +1632,7 @@ class BagelRouteWalker(BagelOperation):
         return self.round_success('现场无交互物')
 
     def _nearby_kind(self) -> str | None:
-        """路线只接当前点对应的类型；路线末尾可处理可见的新容器或门，但跳过按低出货放弃的最后一个容器。"""
+        """路线只接当前点对应的类型；路线末尾可处理可见的新容器或门，但跳过本局已按低出货放弃的容器。"""
         point = self._current_point()
         if point is None:
             kinds = ('box', 'door', 'mechanical_safe', 'electronic_safe')
@@ -1614,17 +1640,81 @@ class BagelRouteWalker(BagelOperation):
             kinds = ('card_reader' if point.kind == KEYCARD_DOOR else interaction_kind(point.kind),)
         return next((
             row.kind for row in self._prompts().rows
-            if row.kind in kinds and not (point is None and self._is_skipped_tail(row))
+            if row.kind in kinds and not self._is_skipped_row(row)
         ), None)
 
-    def _is_skipped_tail(self, row: PromptRow) -> bool:
-        """提示行是否就是路线最后一个按低出货跳过的容器；同类型且名称近似即算。
+    @staticmethod
+    def _target_expected_name(point: BagelRoutePoint) -> str | None:
+        """路线点对应的明确游戏内容器名；通用「普通箱子」无法预知名称，返回 None。"""
+        if point.kind == 'box':
+            return None
+        if point.kind in ('electronic_safe', 'electronic_safe_optional'):
+            return '电子保险箱'
+        if point.kind in ('mechanical_safe', 'mechanical_safe_optional'):
+            return '机械保险箱'
+        if point.kind in BOX_CATEGORIES:
+            return BOX_CATEGORIES[point.kind]
+        if point.kind in SAFE_CATEGORIES:
+            return SAFE_CATEGORIES[point.kind]
+        return None
 
-        提示列表不带位置，同名的另一个容器也会被当成它。
+    def _matches_nearby_skipped(self, row: PromptRow) -> bool:
+        """提示行是否匹配附近任意已跳过容器（同层、同类型、名称近似且在防重开半径内）。"""
+        if not self._skipped_containers:
+            return False
+        point = self._current_point()
+        pos = self.last_position or self.position
+        layer = point.layer if point is not None else self.position_layer
+        for item in self._skipped_containers:
+            if row.kind != item.row.kind or not str_utils.find_by_lcs(item.row.text, row.text, 0.7):
+                continue
+            if layer is not None and item.layer is not None and layer != item.layer:
+                continue
+            skip_dist = item.distance_to(pos) if pos is not None else None
+            if skip_dist is None or skip_dist <= SKIPPED_NEAR_DISTANCE:
+                return True
+        return False
+
+    def _is_skipped_row(self, row: PromptRow) -> bool:
+        """提示行当前是否应按「已跳过低出货容器」屏蔽。
+
+        - 路线末尾（没有当前点）：屏蔽附近所有已跳过容器；未定位时兜底屏蔽最后一个容器的记录。
+        - 路线行进中（前往容器点）：目标标有具体类别且与已跳过容器不同名时直接屏蔽；
+          可能同名时，仅在角色离已跳过容器比离目标点更近时屏蔽，让角色先走向目标点。
         """
-        tail = self._skipped_tail_row
-        return (tail is not None and row.kind == tail.kind
-                and str_utils.find_by_lcs(tail.text, row.text, 0.7))
+        if not self._skipped_containers:
+            return False
+        point = self._current_point()
+        pos = self.last_position or self.position
+        layer = point.layer if point is not None else self.position_layer
+        for item in self._skipped_containers:
+            if row.kind != item.row.kind or not str_utils.find_by_lcs(item.row.text, row.text, 0.7):
+                continue
+            if layer is not None and item.layer is not None and layer != item.layer:
+                continue
+            skip_dist = item.distance_to(pos) if pos is not None else None
+            if point is None:
+                if skip_dist is not None:
+                    if skip_dist <= SKIPPED_NEAR_DISTANCE:
+                        return True
+                elif item.is_tail:
+                    return True
+                continue
+            if skip_dist is not None and skip_dist > SKIPPED_NEAR_DISTANCE:
+                continue
+            expected = self._target_expected_name(point)
+            if expected is not None:
+                expected_text = gt(expected, 'game')
+                same_name = str_utils.find_by_lcs(expected_text, item.row.text, 0.7) or (
+                    len(item.row.text) >= 2 and str_utils.find_by_lcs(item.row.text, expected_text, 0.7)
+                )
+                if not same_name:
+                    return True
+            if pos is not None and skip_dist is not None:
+                target_dist = hypot(point.x - pos[0], point.y - pos[1])
+                if skip_dist < target_dist:
+                    return True
+        return False
 
     @node_from(from_name='现场交互判断', status='现场有交互物')
     @operation_node(name='现场交互')
@@ -2499,7 +2589,11 @@ class BagelRouteWalker(BagelOperation):
             if blocked is not None:
                 return blocked
             return self.round_wait('等待选中行稳定', wait=0.1)
-        step = frame.step_toward(kind)
+        step = (
+            self._step_toward_target(frame, kind)
+            if self._skipped_containers
+            else frame.step_toward(kind)
+        )
         if step == 0:
             self.pickup_pending = False
             self.select_since = None
@@ -2508,6 +2602,21 @@ class BagelRouteWalker(BagelOperation):
         if step is None:
             return self.round_wait('等待目标条目', wait=0.1)
         return self._scroll(step > 0)
+
+    def _step_toward_target(self, frame: PromptFrame, kind: str) -> int | None:
+        """选行时避开本局已按低出货跳过的容器；通用箱子场景优先选未跳过的同类行。"""
+        selected = frame.selected
+        if selected is None:
+            return None
+        rows = frame.rows
+        candidates = [row for row in rows if row.kind == kind and not self._is_skipped_row(row)]
+        if candidates:
+            preferred = [row for row in candidates if not self._matches_nearby_skipped(row)]
+            targets = preferred or candidates
+            if selected in targets:
+                return 0 if selected.text else None
+            return 1 if targets[0].y > selected.y else -1
+        return 1 if len(rows) >= 3 else None
 
     def _ready(self, frame: PromptFrame) -> bool:
         """在真实的新截图上确认选中行，输入通道空闲且游戏在前台才接受本帧。"""
@@ -2748,7 +2857,6 @@ class BagelRouteWalker(BagelOperation):
         op = BagelStoreSafe(
             self.ctx, blueprint_priority=self.blueprint_priority, ledger=self.ledger,
             low_priority=low_priority, low_yield_max=self._low_yield_max(),
-            low_yield_first_item=self._low_yield_first_item(),
             auction_card_capped=self.auction_card_capped,
         )
         result = op.execute()
@@ -2769,28 +2877,38 @@ class BagelRouteWalker(BagelOperation):
         self._pick_all_sent_at = None
         self._low_yield_skipped = result.status == BagelStoreSafe.STATUS_LOW_YIELD
         self._container_low_yield = self._low_yield_skipped
-        if self._low_yield_skipped and self._current_point() is not None and self._is_last_container():
-            self._skipped_tail_row = self._target_row
-            if self._target_row is not None:
-                log.info('贝果低出货：路线最后一个容器「%s」已跳过，路线末尾不再打开', self._target_row.text)
+        if self._low_yield_skipped and self._current_point() is not None:
+            point = self._current_point()
+            row = self._target_row
+            if row is not None and row.kind != interaction_kind(point.kind):
+                row = None
+            if row is None:
+                expected = self._target_expected_name(point)
+                if expected is not None:
+                    row = PromptRow(0, interaction_kind(point.kind), gt(expected, 'game'))
+            if row is not None:
+                self._skipped_containers.append(_SkippedContainer(
+                    row=row,
+                    layer=point.layer,
+                    point_pos=(point.x, point.y),
+                    stand_pos=self.last_position or self.position,
+                    is_tail=self._is_last_container(),
+                ))
+                log.info(
+                    '贝果低出货：第 %s 点「%s」已跳过，记录防重开',
+                    self.cursor + 1, row.text,
+                )
         if op.safe_capacity is not None:
             self.safe_capacity = op.safe_capacity
         self._last_result_centers = op.result_centers
         return self.round_success('已入箱')
 
     def _low_yield_max(self) -> int | None:
-        """当前路线点的出货格数上限；开关关闭、路线末尾现场交互或类型不在规则表里时为 None。"""
+        """当前路线点的出货格数上限；开关关闭、路线末尾现场交互或非容器点时为 None。"""
         point = self._current_point()
-        if not self.skip_low_yield or point is None:
+        if not self.skip_low_yield or point is None or point.kind not in CONTAINER_KINDS:
             return None
-        return LOW_YIELD_SKIP_MAX.get(point.kind)
-
-    def _low_yield_first_item(self) -> tuple[int, str, str] | None:
-        """当前路线点的按第 1 格品质与类型额外跳过规则；开关关闭或无规则时为 None。"""
-        point = self._current_point()
-        if not self.skip_low_yield or point is None:
-            return None
-        return LOW_YIELD_FIRST_ITEM_SKIP.get(point.kind)
+        return LOW_YIELD_SKIP_MAX.get(point.kind, LOW_YIELD_DEFAULT_SKIP_MAX)
 
     @node_from(from_name='收集入箱', status='已入箱')
     @operation_node(name='拾取剩余')
@@ -3985,6 +4103,7 @@ class BagelRouteWalker(BagelOperation):
         self.route_index = route_index
         self.cursor = point_index
         self.point_started_at = self._route_time()
+        self._target_row = None
         self._reset_point_state()
 
     def _reset_point_state(self) -> None:

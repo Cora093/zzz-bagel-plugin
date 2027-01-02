@@ -393,34 +393,42 @@ def test_box_f_not_retapped_while_panel_opening(scene: Scene) -> None:
 
 
 def test_low_yield_skip_by_point_kind(scene: Scene, monkeypatch: pytest.MonkeyPatch) -> None:
-    """开关打开时按点类型传出货上限（含数据机箱）；收集返回低出货后，「拾取剩余」不按 F。"""
+    """开关打开时机械保险箱与数据机箱 3 格、其余任意容器 1 格跳过；收集返回低出货后，「拾取剩余」不按 F。"""
     walker = scene.walker
     walker.routes = [BagelRoute('r', '测试', 's', points=[
         BagelRoutePoint(0, 0, '测试/L', 'mechanical_safe'),
         BagelRoutePoint(10, 0, '测试/L', 'box'),
         BagelRoutePoint(20, 0, '测试/L', 'briefcase'),
         BagelRoutePoint(30, 0, '测试/L', 'data_chassis'),
+        BagelRoutePoint(40, 0, '测试/L', 'electronic_safe'),
+        BagelRoutePoint(50, 0, '测试/L', 'handbag'),
+        BagelRoutePoint(60, 0, '测试/L', BEACON),
     ])]
-    walker.cursor = 0
-    assert walker._low_yield_max() is None and walker._low_yield_first_item() is None
-    walker.cursor = 3
-    assert walker._low_yield_max() is None and walker._low_yield_first_item() is None
+    for idx in (0, 1, 2, 3):
+        walker.cursor = idx
+        assert walker._low_yield_max() is None
 
     walker.skip_low_yield = True
     for idx, expected in (
-        (0, (3, None)),
-        (1, (None, None)),
-        (2, (1, (2, 'A', '材料'))),
-        (3, (3, None)),
+        (0, 3),
+        (1, 1),
+        (2, 1),
+        (3, 3),
+        (4, 1),
+        (5, 1),
+        (6, None),
     ):
         walker.cursor = idx
-        assert (walker._low_yield_max(), walker._low_yield_first_item()) == expected, idx
+        assert walker._low_yield_max() == expected, idx
+    # 路线末尾现场交互没有当前点，保持不跳过
+    walker.cursor = len(walker.routes[0].points)
+    assert walker._low_yield_max() is None
 
     walker.cursor = 0
-    received: list[tuple[int | None, tuple[int, str, str] | None]] = []
+    received: list[int | None] = []
 
     def fake_store(ctx, **kwargs):
-        received.append((kwargs['low_yield_max'], kwargs['low_yield_first_item']))
+        received.append(kwargs['low_yield_max'])
         op = Mock()
         op.last_screenshot = None
         op.result_centers = ()
@@ -430,14 +438,16 @@ def test_low_yield_skip_by_point_kind(scene: Scene, monkeypatch: pytest.MonkeyPa
     fake_store.STATUS_LOW_YIELD = BagelStoreSafe.STATUS_LOW_YIELD
     monkeypatch.setattr(route_walker, 'BagelStoreSafe', fake_store)
     assert walker.collect().status == '已入箱'
-    assert received == [(3, None)]
+    assert received == [3]
     presses = walker.pickup_presses
     assert walker.pick_all_rest().status == '低出货，跳过全部拾取'
     assert walker.pickup_presses == presses
 
+    walker.cursor = 1
+    assert walker.collect().status == '已入箱'
     walker.cursor = 2
     assert walker.collect().status == '已入箱'
-    assert received == [(3, None), (1, (2, 'A', '材料'))]
+    assert received == [3, 1, 1]
 
 
 def test_data_chassis_interacts_as_mechanical_safe(scene: Scene) -> None:
@@ -469,11 +479,12 @@ def test_data_chassis_interacts_as_mechanical_safe(scene: Scene) -> None:
 def test_low_yield_tail_container_not_reopened_at_route_end(
     scene: Scene, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#189：路线最后一个容器按低出货跳过后，路线末尾现场交互不再打开它，旁边的其他容器照常接手。"""
+    """#189：路线末尾不再重开已按低出货跳过的容器，且旁有同类型容器时选行会滚离已跳过项。"""
     walker = scene.walker
     walker.skip_low_yield = True
     chassis = PromptRow(555, 'mechanical_safe', '数据机箱')
     crate = PromptRow(634, 'box', '板条箱')
+    mech = PromptRow(634, 'mechanical_safe', '机械保险箱')
     walker.routes = [BagelRoute('r', '测试', 's', points=[
         BagelRoutePoint(0, 0, '测试/L', 'box'),
         BagelRoutePoint(10, 0, '测试/L', 'data_chassis'),
@@ -490,14 +501,16 @@ def test_low_yield_tail_container_not_reopened_at_route_end(
     fake_store.STATUS_LOW_YIELD = BagelStoreSafe.STATUS_LOW_YIELD
     monkeypatch.setattr(route_walker, 'BagelStoreSafe', fake_store)
 
-    # 中途容器按低出货跳过：不记，路线末尾仍可打开同名容器
+    # 中途容器按低出货跳过：记下位置记录，未定位时末尾仍不误拦非末点同名容器
     walker._enter_point(0, 0)
     walker._target_row = PromptRow(555, 'box', '板条箱')
     assert walker.collect().status == '已入箱'
-    assert walker._skipped_tail_row is None
+    assert len(walker._skipped_containers) == 1
+    assert walker._skipped_containers[0].is_tail is False
 
     # 最后一个容器：选中并长按时记下目标行，按低出货跳过后记为末尾已跳过
     walker._enter_point(0, 1)
+    assert walker._target_row is None
     walker.current_kind = 'mechanical_safe'
     scene.show(100.1, chassis)
     walker.interact()
@@ -506,9 +519,10 @@ def test_low_yield_tail_container_not_reopened_at_route_end(
     scene.worker.hold_interact.assert_called_once_with()
     assert walker._target_row == chassis
     assert walker.collect().status == '已入箱'
-    assert walker._skipped_tail_row == chassis
+    assert walker._skipped_containers[-1].row == chassis
+    assert walker._skipped_containers[-1].is_tail is True
 
-    # 路线走完：同一个数据机箱不再算交互物，旁边的板条箱照常接手
+    # 路线走完：同一个数据机箱不再算交互物，旁边的板条箱与机械保险箱照常接手
     walker._enter_point(0, 3)
     scene.show(101, chassis)
     assert walker._nearby_kind() is None
@@ -516,72 +530,146 @@ def test_low_yield_tail_container_not_reopened_at_route_end(
     assert walker._nearby_kind() is None
     scene.show(101.2, chassis, crate)
     assert walker._nearby_kind() == 'box'
-    scene.show(101.3, MECHANICAL)
+    scene.show(101.3, mech)
     assert walker._nearby_kind() == 'mechanical_safe'
 
+    # 选中行停在刚跳过的数据机箱、下方有未搜机械保险箱时，选行必须下滚而不重开数据机箱
+    walker.current_kind = 'mechanical_safe'
+    scene.show(101.4, chassis, mech)
+    walker._prepare_interaction('mechanical_safe')
+    scene.show(101.5, chassis, mech)
+    res = walker._prepare_interaction('mechanical_safe')
+    assert res is not None and res.status == '已滚动一格，复核高亮条目'
+    scene.worker.scroll_prompt.assert_called_once_with(True)
 
-def test_low_yield_briefcase_two_slots_first_purple_material(monkeypatch: pytest.MonkeyPatch) -> None:
-    """公文包出货 2 格且第 1 格确认为紫色材料时跳过；只按两帧确认结果判断，限时内确认不了照常搜查。"""
-    from bagel.defs import LOW_YIELD_FIRST_ITEM_WAIT_SECONDS
-    from bagel.vision.slots import SLOT_EMPTY, SLOT_ITEM, SLOT_LOADING
 
-    clock = [10.0]
-    monkeypatch.setattr(BagelStoreSafe, 'operation_usage_time', property(lambda _self: clock[0]))
-    rule = (2, 'A', '材料')
+def test_low_yield_adjacent_containers_do_not_reopen_skipped(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """中途跳过容器后，相邻不同名容器直接忽略已跳过行，相邻同名容器待靠近目标点后再交互，末尾屏蔽附近全部跳过项。"""
+    walker = scene.walker
+    walker.skip_low_yield = True
+    handbag = PromptRow(555, 'box', '提包')
+    cabinet = PromptRow(634, 'box', '文件柜')
+    trash = PromptRow(634, 'box', '垃圾桶')
+    safe = PromptRow(555, 'electronic_safe', '电子保险箱')
+    walker.routes = [BagelRoute('r', '测试', 's', points=[
+        BagelRoutePoint(190, 236, '黑水基地/L', 'handbag'),
+        BagelRoutePoint(197, 232, '黑水基地/L', 'file_cabinet'),
+        BagelRoutePoint(541, 649, '城郊幻境/L', 'electronic_safe_optional'),
+        BagelRoutePoint(537, 664, '城郊幻境/L', 'electronic_safe_optional'),
+    ])]
 
-    def make_store(states: list[str | None], required: set[int]) -> BagelStoreSafe:
-        op = BagelStoreSafe(Mock(), low_yield_max=1, low_yield_first_item=rule)
-        op._search_progress.observe([SLOT_LOADING, SLOT_LOADING, SLOT_EMPTY, SLOT_EMPTY], 1.0, 0.0)
-        op._search_progress.observe(states, 2.0, 0.1)
-        op._search_progress.required = set(required)
+    def fake_store(ctx, **kwargs):
+        op = Mock()
+        op.last_screenshot = None
+        op.result_centers = ()
+        op.execute.return_value = OperationResult(True, BagelStoreSafe.STATUS_LOW_YIELD)
         return op
 
-    def decide(op: BagelStoreSafe):
-        assert op._check_low_yield_count() is None
-        return op._check_low_yield_first_item()
+    fake_store.STATUS_LOW_YIELD = BagelStoreSafe.STATUS_LOW_YIELD
+    monkeypatch.setattr(route_walker, 'BagelStoreSafe', fake_store)
 
-    # 格数符合但第 1 格还没确认：等待，不清空规则；单帧读数不参与判断
-    op = make_store([SLOT_LOADING, SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY], {0, 1})
-    res = decide(op)
-    assert res is not None and res.result == OperationRoundResultEnum.WAIT
-    assert op.low_yield_first_item == rule
+    # 1. 第 1 点提包跳过后，切到 8px 外的文件柜：原地只见提包时不重开，同屏出现时滚去文件柜
+    walker._enter_point(0, 0)
+    walker.last_position = (189.0, 236.0)
+    walker.position_layer = '黑水基地/L'
+    walker._target_row = handbag
+    assert walker.collect().status == '已入箱'
+
+    walker._enter_point(0, 1)
+    scene.show(100.1, handbag)
+    assert walker._nearby_kind() is None
+    walker.last_position = (196.0, 232.0)
+    scene.show(100.2, handbag, cabinet)
+    assert walker._nearby_kind() == 'box'
+    assert walker._prepare_interaction('box').status == '等待选中行稳定'
+    scene.show(100.3, handbag, cabinet)
+    assert walker._prepare_interaction('box').status == '已滚动一格，复核高亮条目'
+    scene.worker.scroll_prompt.assert_called_once_with(True)
+
+    # 2. 文件柜也跳过；若路线末尾仍在附近，提包与文件柜一并屏蔽，旁边新垃圾桶可正常滚选
+    walker._target_row = cabinet
+    assert walker.collect().status == '已入箱'
+    walker._enter_point(0, 4)
+    walker.last_position = (196.0, 232.0)
+    scene.show(100.5, handbag, cabinet)
+    assert walker._nearby_kind() is None
+    scene.show(100.6, handbag, trash)
+    assert walker._nearby_kind() == 'box'
+    # 离开 20px 防重开半径后，远处同名提包不被屏蔽
+    walker.last_position = (400.0, 400.0)
+    scene.show(100.7, handbag)
+    assert walker._nearby_kind() == 'box'
+
+    # 3. 相邻同名电子保险箱（间距 15.5px）：离刚跳过的点更近时忽略提示，走到离下一点更近后再交互
+    walker._enter_point(0, 2)
+    walker.last_position = (540.0, 650.0)
+    walker.position_layer = '城郊幻境/L'
+    walker._target_row = safe
+    assert walker.collect().status == '已入箱'
+
+    walker._enter_point(0, 3)
+    scene.show(101.0, safe)
+    assert walker._nearby_kind() is None
+    walker.last_position = (538.0, 661.0)
+    scene.show(101.1, safe)
+    assert walker._nearby_kind() == 'electronic_safe'
+
+    # 4. 两个相邻通用普通箱（间距 7.1px）：走到更近目标点后，同屏出现新容器优先滚去新容器，否则允许开第二个同名箱
+    briefcase = PromptRow(634, 'box', '公文包')
+    walker.routes = [BagelRoute('r', '测试', 's', points=[
+        BagelRoutePoint(967, 99, '雅努斯幻境/L', 'box'),
+        BagelRoutePoint(968, 106, '雅努斯幻境/L', 'box'),
+    ])]
+    walker._enter_point(0, 0)
+    walker.last_position = (967.0, 100.0)
+    walker.position_layer = '雅努斯幻境/L'
+    walker._target_row = handbag
+    assert walker.collect().status == '已入箱'
+
+    walker._enter_point(0, 1)
+    scene.show(102.0, handbag)
+    assert walker._nearby_kind() is None
+    walker.last_position = (968.0, 105.0)
+    scene.show(102.1, handbag, briefcase)
+    assert walker._nearby_kind() == 'box'
+    assert walker._prepare_interaction('box').status == '等待选中行稳定'
+    scene.show(102.2, handbag, briefcase)
+    assert walker._prepare_interaction('box').status == '已滚动一格，复核高亮条目'
+    scene.show(102.4, handbag)
+    assert walker._prepare_interaction('box').status == '等待选中行稳定'
+    scene.show(102.5, handbag)
+    assert walker._prepare_interaction('box') is None
+
+
+def test_low_yield_count_skips_within_limit_only() -> None:
+    """仅按出货格数上限跳过：不超过 1 格直接跳过，2 格起（含第 1 格紫色材料）照常搜查。"""
+    from bagel.vision.slots import SLOT_EMPTY, SLOT_ITEM, SLOT_LOADING
+
+    def make_store(states_1: list[str | None], states_2: list[str | None], limit: int = 1) -> BagelStoreSafe:
+        op = BagelStoreSafe(Mock(), low_yield_max=limit)
+        op._search_progress.observe(states_1, 1.0, 0.0)
+        op._search_progress.observe(states_2, 2.0, 0.1)
+        return op
+
+    # 1 格直接跳过
+    op = make_store(
+        [SLOT_LOADING, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY],
+        [SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY],
+    )
+    res = op._check_low_yield_count()
+    assert res is not None and res.is_success and res.status == BagelStoreSafe.STATUS_LOW_YIELD
     assert op.low_yield_max is None
 
-    # 确认为紫色材料：跳过本容器
+    # 2 格即使第 1 格是紫色材料也照常搜查
+    op = make_store(
+        [SLOT_LOADING, SLOT_LOADING, SLOT_EMPTY, SLOT_EMPTY],
+        [SLOT_ITEM, SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY],
+    )
     op._search_progress.confirmed[0] = ('材料', 'A')
-    res = decide(op)
-    assert res is not None and res.is_success
-    assert res.status == BagelStoreSafe.STATUS_LOW_YIELD
-    assert op.low_yield_first_item is None
-
-    # 紫色但不是材料：照常搜查，规则清空
-    for identity in (('贵重物品', 'A'), ('战术道具', 'A'), ('门禁卡', 'A'), ('金币', 'B'), ('材料', 'S')):
-        op = make_store([SLOT_ITEM, SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY], {0, 1})
-        op._search_progress.confirmed[0] = identity
-        assert decide(op) is None, identity
-        assert op.low_yield_first_item is None
-
-    # 一直确认不了：限时内等待，超时放弃规则照常搜查，不拖到无进展失败
-    op = make_store([SLOT_ITEM, SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY], {0, 1})
-    clock[0] = 20.0
-    assert decide(op).result == OperationRoundResultEnum.WAIT
-    clock[0] = 20.0 + LOW_YIELD_FIRST_ITEM_WAIT_SECONDS - 0.01
-    assert decide(op).result == OperationRoundResultEnum.WAIT
-    clock[0] = 20.0 + LOW_YIELD_FIRST_ITEM_WAIT_SECONDS
-    assert decide(op) is None
-    assert op.low_yield_first_item is None
-
-    # 3 格即使第 1 格是紫色材料也照常搜查
-    op = make_store([SLOT_ITEM, SLOT_ITEM, SLOT_ITEM, SLOT_EMPTY], {0, 1, 2})
-    op._search_progress.confirmed[0] = ('材料', 'A')
-    assert decide(op) is None
-    assert op.low_yield_first_item is None
-
-    # 1 格仍按格数上限直接跳过，不等第 1 格
-    op = make_store([SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY], {0})
-    op._search_progress.observe([SLOT_ITEM, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY], 3.0, 0.2)
-    res = op._check_low_yield_count()
-    assert res is not None and res.status == BagelStoreSafe.STATUS_LOW_YIELD
+    assert op._check_low_yield_count() is None
+    assert op.low_yield_max is None
 
 
 def test_pick_all_rest_skips_empty_and_finishes_early_when_cleared(
@@ -1577,11 +1665,11 @@ def test_optional_safes_interact_like_regular_safes_when_present(
         BagelRoutePoint(120, 100, f'{MAP_BLACKWATER}/Layer01_1', 'mechanical_safe_optional'),
     ])]
 
-    # 概率电子保险箱：识别电子箱提示、雅努斯 15px 内进入短步、移动中已进解锁直接接手
+    # 概率电子保险箱：识别电子箱提示、套用 1 格低出货跳过、雅努斯 15px 内进入短步、移动中已进解锁直接接手
     walker._enter_point(0, 0)
     scene.show(100.0, ELECTRONIC)
     assert walker._nearby_kind() == 'electronic_safe'
-    assert walker._low_yield_max() is None
+    assert walker._low_yield_max() == 1
     monkeypatch.setattr(walker, '_check_hud', Mock(return_value=None))
     monkeypatch.setattr(walker, '_pickup_fast_round', Mock(return_value=None))
     monkeypatch.setattr(walker, '_recover_pickup_panel', Mock(return_value=None))
