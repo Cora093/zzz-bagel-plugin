@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
@@ -14,6 +15,33 @@ import pytest
 import yaml
 from one_dragon.base.operation.operation import Operation
 from one_dragon.utils import os_utils
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    entry = str(Path(__file__).resolve().parents[1])
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+        config.add_cleanup(lambda: sys.path.remove(entry))
+
+
+@pytest.fixture(autouse=True)
+def _radar_lifetime() -> Iterator[None]:
+    """每个用例独占管理器，离开时在主线程完成 Qt 对象销毁。"""
+    try:
+        yield
+    finally:
+        module = sys.modules.get('bagel.radar.radar_manager')
+        if module is not None and module._manager is not None:
+            from PySide6.QtCore import QCoreApplication, QEvent
+            from shiboken6 import isValid
+
+            manager = module._manager
+            module._manager = None
+            manager.shutdown()
+            manager.deleteLater()
+            if QCoreApplication.instance() is not None:
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                assert not isValid(manager)
 
 
 @pytest.fixture(autouse=True)
@@ -91,7 +119,7 @@ def controls_only(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def open_settings(empty_work_dir: Path):
     """每次构造独立的设置页，在当前用例内释放页面、绑定和定时器。"""
-    from PySide6.QtCore import QEvent
+    from PySide6.QtCore import QAbstractAnimation, QEvent, QTimer
     from PySide6.QtWidgets import QApplication
     from shiboken6 import isValid
 
@@ -111,15 +139,24 @@ def open_settings(empty_work_dir: Path):
         app.processEvents()
         return app, page
 
-    yield create
-    # 先在控件仍有效时处理最后一次配置绑定产生的排队信号。
-    app.processEvents()
-    app.processEvents()
-    for page in pages:
-        if isValid(page):  # 宿主窗口销毁时可能已一并释放页面。
-            page.close()
-            page.deleteLater()
-    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    try:
+        yield create
+    finally:
+        for page in pages:
+            if isValid(page):
+                page.close()
+                for animation in page.findChildren(QAbstractAnimation):
+                    animation.stop()
+                for timer in page.findChildren(QTimer):
+                    timer.stop()
+        # 适配器读取与布局更新分两轮排队，在控件仍有效时处理。
+        app.processEvents()
+        app.processEvents()
+        for page in pages:
+            if isValid(page):
+                page.deleteLater()
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert not any(isValid(page) for page in pages)
 
 
 @pytest.fixture(scope='session')

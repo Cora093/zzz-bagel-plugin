@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -52,6 +53,7 @@ from qfluentwidgets import (
     ScrollArea,
     SegmentedWidget,
     SimpleCardWidget,
+    SmoothScrollBar,
     StrongBodyLabel,
     SubtitleLabel,
     TransparentPushButton,
@@ -115,6 +117,7 @@ from ..defs import (
     STOP_MODE_DURATION,
     STOP_MODE_OFF,
 )
+from ..radar.setting_section import RadarQuickToggle, RadarSettingSection
 from ..red_valuables import RedValuable, load_red_valuables, normalize_red_name
 from ..route.route_store import BagelRouteConfigError, BagelRouteStore
 from .setting_widgets import (
@@ -733,6 +736,35 @@ def _default_item_scope(
     return body, column
 
 
+def _make_scroll_pane(content: QWidget, parent: QWidget) -> tuple[QWidget, FastScrollArea]:
+    """一级页签内的独立垂直滚动容器，复用主设置页边距与透明底色。"""
+    pane = QWidget(parent)
+    pane.setObjectName('bagelTabPane')
+    pane.setStyleSheet('QWidget#bagelTabPane { background-color: transparent; }')
+    layout = QVBoxLayout(pane)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    scroll_area = FastScrollArea(orient=Qt.Orientation.Vertical, parent=pane)
+    scroll_area.setViewportMargins(11, 0, 11, 0)
+    layout.addWidget(scroll_area, stretch=1)
+    wrapper = QWidget()
+    wrapper.setObjectName('bagelScrollWrapper')
+    wrapper.setStyleSheet('QWidget#bagelScrollWrapper { background-color: transparent; }')
+    wrapper_layout = QVBoxLayout(wrapper)
+    wrapper_layout.setContentsMargins(0, 0, 0, 11)
+    wrapper_layout.setSpacing(0)
+    content.setObjectName('bagelScrollContent')
+    content.setStyleSheet('QWidget#bagelScrollContent { background-color: transparent; }')
+    content.setParent(wrapper)
+    wrapper_layout.addWidget(content)
+    scroll_area.setWidget(wrapper)
+    return pane, scroll_area
+
+
+_TOP_TAB_AUTO: str = 'auto'
+_TOP_TAB_RADAR: str = 'radar'
+
+
 def _scroll_page(
     content: QWidget, parent: QWidget, top_widget: QWidget | None = None,
 ) -> tuple[QWidget, FastScrollArea]:
@@ -803,7 +835,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self._time_hint_timer.timeout.connect(self._refresh_time_hints)
 
     def _init_layout(self) -> None:
-        """构建双页栈：主设置页 + 高级设置二级页。"""
+        """构建带固定页头和一级双页签的主设置页及高级设置页。"""
         if self._init:
             return
         layout = QVBoxLayout(self)
@@ -811,7 +843,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         layout.setSpacing(0)
         self._page_stack: PopUpAniStackedWidget = PopUpAniStackedWidget(self)
         self._page_stack.aniFinished.connect(self._reset_page_positions)
-        self.main_page, self.main_scroll = _scroll_page(self._make_main_content(), self._page_stack)
+        self.main_page = self._make_main_page(self._page_stack)
         self.advanced_page, self.advanced_scroll = _scroll_page(
             self._make_advanced_content(),
             self._page_stack,
@@ -819,6 +851,17 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         )
         self._page_stack.addWidget(self.main_page, deltaX=-40, deltaY=0)
         self._page_stack.addWidget(self.advanced_page, deltaX=80, deltaY=0)
+        self.radar_section.radar_state_changed.connect(self.header_radar_toggle.set_radar_state)
+        self.header_radar_toggle.set_radar_state(*self.radar_section.radar_state())
+        for info in getattr(self._page_stack, 'aniInfos', ()):
+            ani = getattr(info, 'ani', None)
+            if ani is not None and ani.parent() is None:
+                ani.setParent(self._page_stack)
+        # 第三方 SmoothScrollBar 的内部动画未设 Qt 父对象，补挂到滚动条自身以便随页面在主线程安全析构。
+        for bar in self.findChildren(SmoothScrollBar):
+            ani = getattr(bar, 'ani', None)
+            if ani is not None and ani.parent() is None:
+                ani.setParent(bar)
         self._config_error = BodyLabel('当前账号的目标成功局数无效。请在配置中填写 0 至 1000 的整数，修正后重新打开设置。', self)
         self._config_error.setWordWrap(True)
         self._config_error.hide()
@@ -827,14 +870,65 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self._refresh_clean_options()
         self._init = True
 
+    def _make_main_page(self, parent: QWidget) -> QWidget:
+        """主设置页：顶部固定页头卡与原生 Fluent 一级双页签，下方双页签独立滚动区。"""
+        page = QWidget(parent)
+        page.setObjectName('bagelMainPage')
+        page.setStyleSheet('QWidget#bagelMainPage { background-color: transparent; }')
+        root = QVBoxLayout(page)
+        root.setContentsMargins(0, 11, 0, 0)
+        root.setSpacing(0)
+
+        top_wrapper = QWidget(page)
+        top_wrapper.setObjectName('bagelTopWrapper')
+        top_wrapper.setStyleSheet('QWidget#bagelTopWrapper { background-color: transparent; }')
+        top_layout = QVBoxLayout(top_wrapper)
+        top_layout.setContentsMargins(11, 0, 11, 8)
+        top_layout.setSpacing(8)
+        top_layout.addWidget(self._make_header(top_wrapper))
+        top_layout.addWidget(self._make_top_tabs(top_wrapper))
+        root.addWidget(top_wrapper, stretch=0)
+
+        self._tab_stack: QStackedWidget = QStackedWidget(page)
+        auto_pane, self.main_scroll = _make_scroll_pane(self._make_main_content(), self._tab_stack)
+        self.radar_section: RadarSettingSection = RadarSettingSection(
+            self.ctx, host_interface=self,
+        )
+        radar_pane, self.radar_scroll = _make_scroll_pane(self.radar_section, self._tab_stack)
+        self._tab_stack.addWidget(auto_pane)
+        self._tab_stack.addWidget(radar_pane)
+        self._tab_panes: dict[str, QWidget] = {
+            _TOP_TAB_AUTO: auto_pane,
+            _TOP_TAB_RADAR: radar_pane,
+        }
+        self._tab_stack.setCurrentWidget(auto_pane)
+        root.addWidget(self._tab_stack, stretch=1)
+        return page
+
+    def _make_top_tabs(self, parent: QWidget) -> SegmentedWidget:
+        """页头下方一级平级双页签：默认选中「自动搜刮」，1 次点击零滚动直达「宝箱雷达」。"""
+        tabs = SegmentedWidget(parent)
+        tabs.setObjectName('bagelTopTabs')
+        tabs.setAccessibleName('贝果计划一级页签')
+        tabs.addItem(_TOP_TAB_AUTO, '自动搜刮', icon=FluentIcon.PLAY)
+        tabs.addItem(_TOP_TAB_RADAR, '宝箱雷达', icon=FluentIcon.GLOBE)
+        tabs.hBoxLayout.setSizeConstraint(QHBoxLayout.SizeConstraint.SetDefaultConstraint)
+        tabs.hBoxLayout.setAlignment(Qt.AlignmentFlag(0))
+        tabs.setFixedHeight(36)
+        tabs.setCurrentItem(_TOP_TAB_AUTO)
+        slide_ani = getattr(tabs, 'slideAni', None)
+        if slide_ani is not None and slide_ani.parent() is None:
+            slide_ani.setParent(tabs)
+        tabs.currentItemChanged.connect(self._on_top_tab_changed)
+        self.top_tabs: SegmentedWidget = tabs
+        return tabs
+
     def _make_main_content(self) -> QWidget:
-        """主设置页依次显示页头、启动检查、调查入口与设置、运行设置和高级设置入口。"""
+        """「自动搜刮」页签主体：100% 保留原主线启动检查、调查入口与设置、运行设置和高级设置入口。"""
         widget = QWidget()
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
-        layout.addWidget(self._make_header(widget))
-        layout.addSpacing(6)
         self.start_check: _StartCheckCard = _StartCheckCard(widget)
         layout.addWidget(self.start_check)
         layout.addWidget(_group_title('调查入口', None, widget))
@@ -903,11 +997,11 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         return widget
 
     def _make_header(self, parent: QWidget) -> QWidget:
-        """页头卡：封面、标题和状态胶囊、作用范围，右侧是使用说明与路线编辑器入口。"""
+        """页头卡：100% 保留原有封面、标题、状态胶囊、全部恢复默认、使用说明、反馈与建议和路线编辑器，新增雷达一键快捷开关。"""
         card = SimpleCardWidget(parent)
         card.setBorderRadius(8)
         row = QHBoxLayout(card)
-        row.setContentsMargins(20, 16, 20, 16)
+        row.setContentsMargins(20, 14, 20, 14)
         row.setSpacing(16)
         cover = ImageLabel(str(PLUGIN_DIR / 'assets' / 'cover.webp'), card)
         if not cover.image.isNull():
@@ -919,31 +1013,71 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         text = QVBoxLayout()
         text.setSpacing(4)
         title = QHBoxLayout()
-        title.setSpacing(10)
+        title.setSpacing(8)
         title.addWidget(SubtitleLabel('贝果计划', card))
         self.page_pill: StatePill = StatePill(card)
         title.addWidget(self.page_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         title.addStretch(1)
         text.addLayout(title)
-        # 恢复按钮只在配置变动后出现，放在说明行以免在窄窗口挤出右侧编辑器入口。
+        # 恢复按钮只在配置变动后出现，保留隐藏占位避免固定页头随显隐上下抖动。
         details = QHBoxLayout()
         details.addWidget(CaptionLabel('设置按账号和应用组分别保存。', card), 1)
-        details.addWidget(self._make_reset_button(card, _TRACKED_KEYS, '全部恢复默认'))
+        self.header_reset_button: HyperlinkButton = self._make_reset_button(
+            card, _TRACKED_KEYS, '全部恢复默认',
+        )
+        reset_policy = self.header_reset_button.sizePolicy()
+        reset_policy.setRetainSizeWhenHidden(True)
+        self.header_reset_button.setSizePolicy(reset_policy)
+        details.addWidget(self.header_reset_button)
         text.addLayout(details)
         row.addLayout(text, 1)
-        help_button = TransparentPushButton('使用说明', card)
-        help_button.clicked.connect(self._show_usage)
-        title.addWidget(help_button)
+        self.help_button: TransparentPushButton = TransparentPushButton('使用说明', card)
+        self.help_button.clicked.connect(self._show_usage)
+        title.addWidget(self.help_button)
         # HyperlinkButton 绑定网址后会自动跳转，必须留空以免绕过确认。
-        feedback_button = HyperlinkButton(card)
-        feedback_button.setText('反馈与建议')
-        feedback_button.clicked.connect(lambda: _confirm_feedback(self.window()))
-        feedback_button.setToolTip('到 GitHub 提 issue，反馈问题或提功能建议')
-        title.addWidget(feedback_button)
+        self.feedback_button: HyperlinkButton = HyperlinkButton(card)
+        self.feedback_button.setText('反馈与建议')
+        self.feedback_button.clicked.connect(lambda: _confirm_feedback(self.window()))
+        self.feedback_button.setToolTip('到 GitHub 提 issue，反馈问题或提功能建议')
+        title.addWidget(self.feedback_button)
         self.editor_button: PushButton = PushButton('打开路线编辑器', card)
         self.editor_button.clicked.connect(self._open_route_editor)
         title.addWidget(self.editor_button)
+        self.header_radar_toggle: RadarQuickToggle = RadarQuickToggle(card)
+        self.header_radar_toggle.clicked.connect(self._on_header_radar_clicked)
+        title.addWidget(self.header_radar_toggle)
         return card
+
+    def current_top_tab(self) -> str:
+        """返回当前选中的一级页签键（``auto`` 或 ``radar``）。"""
+        if not self._init:
+            return _TOP_TAB_AUTO
+        return self.top_tabs.currentRouteKey() or _TOP_TAB_AUTO
+
+    def set_top_tab(self, tab_key: str) -> None:
+        """切换到指定一级页签并同步下方页面栈。"""
+        if not self._init or tab_key not in self._tab_panes:
+            return
+        with QSignalBlocker(self.top_tabs):
+            self.top_tabs.setCurrentItem(tab_key)
+        if not self.isVisible():
+            slide_ani = getattr(self.top_tabs, 'slideAni', None)
+            if slide_ani is not None:
+                slide_ani.setCurrentTime(slide_ani.duration())
+                slide_ani.stop()
+        self._tab_stack.setCurrentWidget(self._tab_panes[tab_key])
+
+    def _on_top_tab_changed(self, tab_key: str) -> None:
+        """用户点击一级分段页签时切换主内容滚动区。"""
+        pane = self._tab_panes.get(tab_key)
+        if pane is not None:
+            self._tab_stack.setCurrentWidget(pane)
+
+    def _on_header_radar_clicked(self, checked: bool) -> None:
+        """用户点击页头「宝箱雷达」快捷开关时直接启停雷达管理器。"""
+        if not self._init:
+            return
+        self.radar_section.set_radar_running(checked)
 
     def is_advanced_page(self) -> bool:
         """当前是否位于高级设置二级页面。"""
@@ -955,7 +1089,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self.advanced_page.move(0, 0)
 
     def _show_page(self, page: QWidget, animate: bool = True) -> None:
-        """切换主设置页与高级设置二级页。"""
+        """切换设置页面。"""
         if self._page_stack.currentWidget() is page:
             return
         # 禁用动画会绕过页面栈的中断逻辑。宿主弹出时用零时长切换，避免旧动画结束后恢复高级页。
@@ -988,19 +1122,21 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape and self.is_advanced_page():
-            self._close_advanced_page()
+            self._show_page(self.main_page)
             event.accept()
             return
         super().keyPressEvent(event)
 
     def changeEvent(self, event: QEvent) -> None:
-        """从宿主页面栈弹出时重置回主设置页，下次打开从一级页开始。"""
+        """从宿主页面栈弹出时重置回主设置页与默认「自动搜刮」页签，下次打开从一级页开始。"""
         super().changeEvent(event)
         if event.type() == QEvent.Type.ParentChange and self.parent() is None and self._init:
             self._show_page(self.main_page, animate=False)
+            self.set_top_tab(_TOP_TAB_AUTO)
             for section in self._sections:
                 section.set_expanded(True)
             self.main_scroll.verticalScrollBar().setValue(0)
+            self.radar_scroll.verticalScrollBar().setValue(0)
             self.advanced_scroll.verticalScrollBar().setValue(0)
 
     def _make_target_cards(self, parent: QWidget) -> list[QWidget]:
@@ -1179,12 +1315,15 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         """页面重新显示时刷新预计停止时间并按需恢复定时器。"""
         super().showEvent(event)
         if getattr(self, '_config_loaded', False):
+            self.radar_section.connect_manager()
             self._refresh_time_hints()
         self._sync_time_hint_timer()
 
     def hideEvent(self, event: QHideEvent) -> None:
         """页面隐藏时停止墙钟刷新定时器。"""
         super().hideEvent(event)
+        if self._init:
+            self.radar_section.disconnect_manager()
         timer = getattr(self, '_time_hint_timer', None)
         if timer is not None and timer.isActive():
             timer.stop()
@@ -2414,6 +2553,18 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
         self._init_layout()
         self.init_config()
 
+    def on_interface_hidden(self) -> None:
+        """离开设置页时解除雷达状态与告警订阅。"""
+        if self._init:
+            self.radar_section.disconnect_manager()
+        super().on_interface_hidden()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """关闭页面时断开宝箱雷达管理器信号，避免残留回调。"""
+        if self._init:
+            self.radar_section.disconnect_manager()
+        super().closeEvent(event)
+
     def init_config(self) -> None:
         """加载时阻断保存信号，旧的异步加载由适配器代次机制丢弃。"""
         self._config_loaded = False
@@ -2437,16 +2588,19 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             control.setEnabled(False)
             control.init_with_adapter(None)
         previous_config = self.config
+        self.radar_section.unbind_config()
         self.config = None
         config = self.ctx.run_context.get_config(
             app_id=APP_ID,
             instance_idx=self.ctx.current_instance_idx,
             group_id=self.group_id,
         )
+        self.radar_section.manager.bind(config.radar_owner)
         rounds = config.max_success_rounds
         try:
             config.check_success_rounds(rounds)
         except ValueError:
+            self.radar_section.manager.bind(None)
             self._page_stack.hide()
             self._config_error.show()
             return
@@ -2478,6 +2632,7 @@ class BagelSettingInterface(BaseInterface, GroupIdMixin):
             control.init_with_adapter(get_prop_adapter(self.config, field))
         self._refresh_target()
         self._refresh_low_priority()
+        self.radar_section.load_config(self.config)
         self._config_loaded = True
         self._sync_time_cards()
         self._config_error.hide()
