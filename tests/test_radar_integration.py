@@ -400,7 +400,7 @@ def test_radar_manager_window_missing_warnings_and_reset(
 
 
 def test_legend_panel_renders_all_kinds_and_blackwater_badges(qapp: QApplication) -> None:
-    """图例覆盖全部 11 类点位、2 个分组，3 个仅黑水点位均有无方括号的「黑水」标签与提示。"""
+    """图例覆盖全部 10 类点位、2 个分组，3 个仅黑水点位均有无方括号的「黑水」标签与提示。"""
     from bagel.radar.legend_panel import (
         BLACKWATER_BADGE_TEXT,
         BLACKWATER_TOOLTIP,
@@ -413,11 +413,11 @@ def test_legend_panel_renders_all_kinds_and_blackwater_badges(qapp: QApplication
     panel = LegendPanel()
     texts = {label.text() for label in panel.findChildren(QLabel)}
     assert {'无外环：固定点位', '金色虚线环：条件点位（本局可能不出现）'} <= texts
-    assert len(KIND_STYLES) == 11
+    assert len(KIND_STYLES) == 10
     assert set(panel.kind_checkboxes.keys()) == set(KIND_STYLES.keys())
-    panel.apply_preset(['cabinet', 'crates'])
+    panel.apply_preset(['cabinet', 'luggage', 'crates'])
     assert panel.selected_kinds() == ['crates']
-    assert panel.kinds_count_label.text() == '已选 1 / 11 类'
+    assert panel.kinds_count_label.text() == '已选 1 / 10 类'
     assert set(panel.section_count_labels.keys()) == {section_key for section_key, _ in KIND_GROUPS}
     assert 'facility' not in panel.section_count_labels
 
@@ -538,9 +538,9 @@ def test_radar_setting_section_ui_presets_warnings_and_interface_mount(
     assert (section.opacity_slider.minimum(), section.opacity_slider.maximum()) == (20, 100)
     assert section.opacity_label.text() == '100%'
 
-    # 11 类点位勾选框与 3 个无方括号「黑水」标签及说明
+    # 10 类点位勾选框与 3 个无方括号「黑水」标签及说明
     assert BLACKWATER_BADGE_TEXT == '黑水'
-    assert len(legend.kind_checkboxes) == 11
+    assert len(legend.kind_checkboxes) == 10
     assert legend.kind_checkboxes['crates'].text() == '普通箱柜'
     assert set(legend.kind_checkboxes.keys()) == set(KIND_STYLES.keys())
     expected_bw = {key for key, style in KIND_STYLES.items() if style.blackwater_only}
@@ -558,9 +558,9 @@ def test_radar_setting_section_ui_presets_warnings_and_interface_mount(
     # 默认只勾选 7 类高价值点位
     checked = [k for k, cb in legend.kind_checkboxes.items() if cb.isChecked()]
     assert checked == list(DEFAULT_SHOW_KINDS)
-    assert '7 / 11' in legend.kinds_count_label.text()
+    assert '7 / 10' in legend.kinds_count_label.text()
 
-    for saved in (['cabinet'], ['crates'], ['crates', 'cabinet'], []):
+    for saved in (['cabinet'], ['luggage'], ['crates'], ['crates', 'cabinet', 'luggage'], []):
         config.update('radar_show_kinds', saved)
         section.load_config(config)
         assert legend.selected_kinds() == (['crates'] if saved else [])
@@ -574,7 +574,7 @@ def test_radar_setting_section_ui_presets_warnings_and_interface_mount(
     section.load_config(config)
     qapp.processEvents()
     assert [k for k, cb in legend.kind_checkboxes.items() if cb.isChecked()] == ['electronic']
-    assert '1 / 11' in legend.kinds_count_label.text()
+    assert '1 / 10' in legend.kinds_count_label.text()
     legend.preset_default_btn.click()
     assert config.radar_show_kinds == list(DEFAULT_SHOW_KINDS)
 
@@ -613,16 +613,16 @@ def test_radar_setting_section_ui_presets_warnings_and_interface_mount(
     # 全局快捷预设：清空 / 全选 / 默认高价值，同步更新总计数
     legend.preset_clear_btn.click()
     assert config.radar_show_kinds == []
-    assert legend.kinds_count_label.text() == '已选 0 / 11 类'
+    assert legend.kinds_count_label.text() == '已选 0 / 10 类'
 
     legend.preset_all_btn.click()
     assert len(config.radar_show_kinds) == len(KIND_STYLES)
     assert all(cb.isChecked() for cb in legend.kind_checkboxes.values())
-    assert '11 / 11' in legend.kinds_count_label.text()
+    assert '10 / 10' in legend.kinds_count_label.text()
 
     legend.preset_default_btn.click()
     assert config.radar_show_kinds == list(DEFAULT_SHOW_KINDS)
-    assert '7 / 11' in legend.kinds_count_label.text()
+    assert '7 / 10' in legend.kinds_count_label.text()
 
     # 修改雷达参数与点位勾选绝不污染自动搜刮的「默认设置 / 全部恢复默认」与 validate()
     section.opacity_slider.setValue(75)

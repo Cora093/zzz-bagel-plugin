@@ -65,7 +65,6 @@ _STYLES = (
     KindStyle('workstation', '工程电脑', '#4BE8FF', 'chest', blackwater_only=True),
     KindStyle('trash', '垃圾桶', '#2C7EFF', 'container'),
     KindStyle('medical', '医疗站', '#EB3B49', 'container'),
-    KindStyle('luggage', '行李箱与提包', '#B83753', 'container'),
     KindStyle('crates', '普通箱柜', '#C4935A', 'container'),
 )
 KIND_STYLES = {style.key: style for style in _STYLES}
