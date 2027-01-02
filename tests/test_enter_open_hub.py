@@ -23,6 +23,7 @@ def _enter(*, prepare_shortcut_entry: bool = True, allow_world_recovery: bool = 
     enter.check_and_update_current_screen = Mock(return_value=None)
     enter._ordinary_warehouse = Mock(return_value=None)
     enter._at_compendium = Mock(return_value=False)
+    enter._hub_in_progress = Mock(return_value=False)
     return enter
 
 

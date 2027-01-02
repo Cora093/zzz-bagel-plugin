@@ -39,7 +39,8 @@ ROLE_HINT: str = (
 )
 LOADOUT_HINT: str = (
     '首次入场前，程序把背包和安全箱里的物品转存到仓库，并卸下装备。'
-    '从贝果局内启动时，程序先退出本局，**只保留安全箱里的物品**。'
+    '从贝果局内启动时，程序会尝试暂离并停止任务。'
+    '若主页面显示「进行中」，请先手动处理原调查，程序不会自动续局或放弃。'
 )
 INCOMPLETE_SALE_HINT: str = '自定义出售范围没选全，任务无法启动。请在设置页重新点选品质，或改用默认范围。'
 ISSUES_URL: str = 'https://github.com/Cora093/zzz-bagel-plugin/issues'

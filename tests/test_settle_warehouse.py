@@ -8,6 +8,7 @@ from one_dragon.base.operation.operation_round_result import OperationRoundResul
 
 from bagel import app as bagel_app
 from bagel.config import BagelConfig
+from bagel.defs import SELL_MODE_SAFE, SELL_MODE_WAREHOUSE
 from bagel.operation import settle
 from bagel.operation.deposit import BagelDeposit
 from bagel.operation.go_back import BagelReturn
@@ -493,9 +494,10 @@ def test_app_settle_warehouse_tracks_interval_only_in_warehouse_mode(monkeypatch
     assert app.rounds_since_sell == 0
 
 
+@pytest.mark.parametrize('sell_mode', [SELL_MODE_SAFE, SELL_MODE_WAREHOUSE])
 @pytest.mark.parametrize(('used', 'count', 'ok'), [(280, 1, False), (276, 5, False), (275, 5, True)])
 def test_starting_settlement_retains_reward_check_when_return_text_disappears(
-    monkeypatch: pytest.MonkeyPatch, reward_only, used: int, count: int, ok: bool,
+    monkeypatch: pytest.MonkeyPatch, reward_only, used: int, count: int, ok: bool, sell_mode: str,
 ) -> None:
     from bagel.operation import enter
     from bagel.vision.slots import WAREHOUSE_REWARD_CENTERS
@@ -503,7 +505,9 @@ def test_starting_settlement_retains_reward_check_when_return_text_disappears(
     screen = reward_only.last_screenshot
     for center in WAREHOUSE_REWARD_CENTERS[1:count]:
         screen[170:288, center.x - 50:center.x + 50] = screen[170:288, 217:317]
-    op = enter.BagelEnter(reward_only.ctx, allow_clear_loadout=True)
+    op = enter.BagelEnter(
+        reward_only.ctx, allow_clear_loadout=True, recovery_auto_clean=True, recovery_sell_mode=sell_mode,
+    )
     op.last_screenshot = screen
     monkeypatch.setattr(op, 'screenshot', Mock())
     monkeypatch.setattr(op, '_has', lambda name, _: name in ('放入仓库', '返回研究站'))

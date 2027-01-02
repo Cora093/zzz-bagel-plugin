@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.utils.log_utils import log
 
+from ..route.route_recorder import is_foreground
 from ..vision.screen import (
     parse_capacity_pair,
     read_area,
@@ -46,26 +48,51 @@ def read_carried_backpack(ctx: ZContext, screen: MatLike) -> tuple[int, int] | N
     return candidates[0] if len(candidates) == 1 else None
 
 
+def carried_is_empty(ctx: ZContext, screen: MatLike) -> bool:
+    """只在背包和安全箱都确定为空时允许离开结算仓库。"""
+    backpack = read_carried_backpack(ctx, screen)
+    safe = inspect_safe_slots(screen, WAREHOUSE_SAFE_CENTERS)
+    return backpack is not None and backpack[0] == 0 and safe is not None and not safe.occupied
+
+
 class BagelStoreCarried(BagelTransferOperation):
     """通过仓库左下批量按钮转存携带物，两个容器清空后仍停在仓库。"""
 
     def __init__(
         self, ctx: ZContext, *, return_on_remaining: bool = False, click_when_empty: bool = False,
+        allow_input: Callable[[], bool] | None = None, startup: bool = False,
     ) -> None:
         """同时支持备战仓库与结算仓库，只点一次放入仓库。"""
         super().__init__(ctx, op_name='贝果-批量转存携带物')
         self.return_on_remaining: bool = return_on_remaining
         self.click_when_empty: bool = click_when_empty
+        self.allow_input = allow_input
+        self.startup = startup
+        self._last_frame = 0.0
+        if allow_input is not None:
+            self.need_check_game_win = False
         self.before_counts: tuple[int, int, int, int, int] | None = None
 
     def handle_init(self) -> None:
         """清除上一轮转存的数量基线。"""
         super().handle_init()
+        self._last_frame = 0.0
         self.before_counts = None
+
+    def handle_resume(self) -> None:
+        """快速恢复可能只收到恢复通知，不能在旧图上继续入仓。"""
+        self.pause_generation += 1
+        super().handle_resume()
 
     @operation_node(name='批量转存携带物', is_start_node=True)
     def store_next(self) -> OperationRoundResult:
         """核对携带物后批量入仓；输入只发送一次，回读两个容器都清空才完成。"""
+        generation = self.pause_generation
+        if self.allow_input is not None or self.startup:
+            if (self.last_screenshot is None or self.last_screenshot_time <= self._last_frame
+                    or (self.allow_input is not None and not self._has('返回研究站', '贝果-仓库'))):
+                return self.transfer_fail('未获得新的结算仓库画面，停止并保留现场')
+            self._last_frame = self.last_screenshot_time
         sale_state = warehouse_sale_state(self.ctx, self.last_screenshot)
         if sale_state is not None:
             self._stable_image = None
@@ -106,6 +133,14 @@ class BagelStoreCarried(BagelTransferOperation):
         self._stable_image = None
         log.info('贝果携带物入仓：%s；有残留时返回结算=%s，空包仍点击=%s',
                  self.observation, self.return_on_remaining, self.click_when_empty)
+        if self.startup:
+            hwnd = self.ctx.controller.game_win.get_hwnd()
+            if hwnd is None or not is_foreground(hwnd):
+                return self.transfer_fail('批量入仓前游戏失去焦点，停止并保留现场')
+        if (self.allow_input is not None and not self.allow_input()
+                or not self.ctx.run_context.is_context_running or generation != self.pause_generation
+                or self._input_timed_out() or (self._last_frame and not 0 <= time.time() - self._last_frame <= 2)):
+            return self.transfer_fail('批量入仓前画面已过期或失去焦点，停止并保留现场')
         result = self.round_by_click_area('贝果-仓库', '放入仓库')
         if not result.is_success:
             return self.transfer_fail('点击放入仓库失败')

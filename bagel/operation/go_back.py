@@ -11,6 +11,8 @@ from ..vision.screen import read_area, warehouse_sale_state
 from .operation import BagelOperation, execute_foreign_operation, is_stop
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from one_dragon.base.operation.operation_round_result import OperationRoundResult
     from zzz_od.context.zzz_context import ZContext
 
@@ -18,16 +20,19 @@ if TYPE_CHECKING:
 class BagelReturn(BagelOperation):
     """从已处理完物资的结算仓库返回，区分主页面与大世界。"""
 
-    def __init__(self, ctx: ZContext) -> None:
+    def __init__(self, ctx: ZContext, *, startup_check: Callable[[float, bool], bool] | None = None) -> None:
         """由调用者先完成物资处理；返回大世界时不再与达塔交互。"""
         super().__init__(ctx, op_name='贝果-返回入口', timeout_seconds=60)
         self.reward_confirmed: bool = False
+        self._startup_check = startup_check
+        self._station_stamp: float | None = None
         self.recovery_reason: str | None = None
 
     def handle_init(self) -> None:
         """重跑时允许处理本次返回的奖励提示。"""
         super().handle_init()
         self.reward_confirmed = False
+        self._station_stamp = None
         self.recovery_reason = None
 
     @node_from(from_name='返回研究站', success=False, status='未到结算仓库')
@@ -79,6 +84,14 @@ class BagelReturn(BagelOperation):
             return self.round_fail(f'{self.recovery_reason}恢复时发现仓库出售画面')
         if not self._has('放入仓库', '贝果-仓库'):
             return self.round_retry('未到结算仓库', wait=1)
+        if self._startup_check is not None:
+            if self._station_stamp is not None or warehouse_sale_state(self.ctx, self.last_screenshot):
+                return self.round_fail('启动仓库无法安全返回，停止并保留现场')
+            error = self._click_startup('返回研究站', reward=False)
+            if error is not None:
+                return error
+            self._station_stamp = self.last_screenshot_time
+            return self.round_success(wait=1)
         return self.round_by_find_and_click_area(
             self.last_screenshot, '贝果-仓库', '返回研究站', success_wait=1, retry_wait=1,
         )
@@ -91,6 +104,14 @@ class BagelReturn(BagelOperation):
         if self._at_reward():
             if self.reward_confirmed:
                 return self.round_fail('撤离奖励提示未关闭，已停止重复确认')
+            if self._startup_check is not None:
+                if self._station_stamp is None or self.last_screenshot_time <= self._station_stamp:
+                    return self.round_fail('未能确认仓库返回后的撤离奖励，停止并保留现场')
+                error = self._click_startup('撤离奖励确认', reward=True)
+                if error is not None:
+                    return error
+                self.reward_confirmed = True
+                return self.round_wait('等待撤离奖励提示关闭', wait=0.5)
             result = self.round_by_find_and_click_area(
                 self.last_screenshot, '贝果-仓库', '撤离奖励确认',
                 success_wait=1, retry_wait=0.5,
@@ -103,6 +124,15 @@ class BagelReturn(BagelOperation):
         if arrived:
             return self.round_success(arrived)
         return self.round_wait('等待返回主页面或大世界', wait=0.5)
+
+    def _click_startup(self, area: str, *, reward: bool) -> OperationRoundResult | None:
+        """启动恢复的容量结论只对未中断的本次返回有效，文字定位后再复核。"""
+        def check() -> OperationRoundResult | None:
+            if self._input_timed_out() or self._startup_check is None or not self._startup_check(self.last_screenshot_time, reward):
+                return self.round_fail('无法确认仓库空位仍然有效，停止并保留现场')
+            return None
+
+        return self._click_guarded_text(self.last_screenshot, '贝果-仓库', area, check)
 
     def _at_reward(self) -> bool:
         """标题和说明同时出现才处理撤离奖励。"""

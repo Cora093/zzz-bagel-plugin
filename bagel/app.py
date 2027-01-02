@@ -980,15 +980,9 @@ class BagelApp(ZApplication):
         self._reset_round_route()
         self._auction_card_capped = self.run_record is not None and self.run_record.is_auction_card_capped()
         map_name = self._entry_map_name()
-        sell_mode = self.config.sell_mode
         operation = BagelEnter(
             self.ctx, allow_clear_loadout=allow_clear_loadout, allow_world_recovery=True,
             prepare_shortcut_entry=allow_clear_loadout,
-            recovery_auto_clean=self.config.auto_clean_warehouse,
-            recovery_sell_mode=sell_mode,
-            recovery_filter_groups=(
-                self.config.clean_filter_groups() if sell_mode == SELL_MODE_WAREHOUSE and self.config.auto_clean_warehouse else None
-            ),
             difficulty=self.config.run_difficulty,
             map_name=map_name,
             check_card_stock=checking_purchase or (keycard and not self._stock_known),
