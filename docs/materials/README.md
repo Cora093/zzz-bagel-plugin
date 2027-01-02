@@ -56,26 +56,6 @@
 
 ## 批量回归评测集
 
-需要用大量带标注样本对比识别算法效果时，把评测集打成 zip 作为本仓 GitHub Release 附件发布，不进 git 历史。登记表在 `tests/datasets.json`，由 `tests/tools/dataset.py` 下载、校验 SHA256 并解压到本机 `.dataset/`（可通过 `BAGEL_DATASET_DIR` 修改）。
+大批量定位、镜头朝向与无图负例评测集以预发布 Release 附件分发，不进 git 历史。登记表位于 `tests/datasets.json`，Release tag 采用 `dataset-<专题>-v<版本>`（不以 `v` 开头，避免触发插件发版工作流）且不设为 Latest。
 
-### 命名与版本
-
-- Release tag：`dataset-<专题>-<序号>`，序号从 `1` 起递增（如 `dataset-minimap-1`）。不能以 `v` 开头，避免触发插件发版工作流。
-- Release 属性：必须标记为预发布（Pre-release），且不设为 Latest，避免影响插件正式版本的 Release。
-- 压缩包与目录名：`<专题>-<序号>.zip`，解压后顶层目录为 `<专题>-<序号>/`。
-- 首批专题：`minimap`（含小地图定位与镜头朝向）。黑水屏障识别不做批量评测集。
-
-### 标注清单格式
-
-压缩包内包含 `<名称>/manifest.json` 与 `<名称>/frames/*.webp`（无损 WebP）。`manifest.json` 字段如下：
-
-- 顶层：`name`（评测集名称）、`minimap_rect`（1080p 小地图裁剪矩形 `[left, top, right, bottom]`）、`conventions`（坐标与角度约定说明）、`samples`（样本列表）。
-- 每条样本：
-  - `id`：样本编号，如 `locate-00001`、`heading-00001`。
-  - `file`：相对评测集目录的图片路径，如 `frames/locate-00001.webp`。
-  - `task`：任务类型，`locate`（定位）或 `heading`（镜头朝向）。
-  - `map` / `layer`：地图名与带地图前缀的分层名。
-  - `x` / `y`：地图全局坐标。
-  - `source`：来源信息，`run`（实机会话名）与 `time`（时间戳）。
-  - `hard`（仅 `locate`）：布尔值，是否为定位丢失难例。
-  - `angle`（仅 `heading`）：镜头朝向标签（度，右为 0 度、逆时针为正，取 1 秒直线位移方向）。
+下载方式、统一 v2 清单格式与评估命令见 [小地图批量评测集](../eval.md)。
