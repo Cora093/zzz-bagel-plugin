@@ -48,6 +48,11 @@ from .operation.organize_backpack import (
     organize_incomplete_reason,
 )
 from .operation.settle import BagelSettleWarehouse
+from .radar.radar_manager import (
+    RadarStopError,
+    automatic_session,
+    stop_radar_if_running,
+)
 from .red_name_diag import prune_red_name_failures
 from .route import route_stats
 from .route.input_worker import TurnRatioMemory
@@ -237,8 +242,21 @@ class BagelApp(ZApplication):
         self._time_limit_stop_note: str | None = None
         """本次因时间结束条件停止时，摘要里写明是哪一种到点；其他结束为 None。"""
 
+    def _stop_radar(self) -> None:
+        """自动任务开始或恢复前彻底关闭运行中的宝箱雷达，未运行时零副作用。"""
+        if stop_radar_if_running(self.ctx):
+            log.info('贝果自动任务启动，已关闭正在运行的宝箱雷达')
+
     def execute(self) -> OperationResult:
         """正式应用返回前完成本次运行的事件收尾。"""
+        with automatic_session():
+            try:
+                self._stop_radar()
+            except RadarStopError as exc:
+                return self.op_fail(str(exc))
+            return self._execute_automatic()
+
+    def _execute_automatic(self) -> OperationResult:
         with bagel_run_events(self), foreground_input_mode(self.ctx):
             # 框架可能在 handle_init 之前返回初始化失败，跳过 after_operation_done。
             self._stats = BagelRunStats()
@@ -468,13 +486,15 @@ class BagelApp(ZApplication):
         super().handle_pause()
 
     def handle_resume(self) -> None:
-        """恢复后统计继续计时。"""
+        """恢复后关闭可能重开的宝箱雷达，并让统计继续计时。"""
+        self._stop_radar()
         self._stats.resume()
         super().handle_resume()
 
     def handle_init(self) -> None:
         """新任务重置计数；子操作切换和暂停恢复不调用此初始化。"""
         super().handle_init()
+        self._stop_radar()
         ensure_screens(self.ctx.screen_loader)
         self.attempts = 0
         self._last_watch_attempt = -1

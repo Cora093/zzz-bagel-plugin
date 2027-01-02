@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import cv2
@@ -162,6 +162,7 @@ class MapLocator:
         image_path: Path,
         origin: tuple[int, int] = (0, 0),
         map_id: str | None = None,
+        floor: str = '',
     ) -> None:
         """
         Args:
@@ -169,11 +170,13 @@ class MapLocator:
             image_path: 该层底图路径。
             origin: 该层在所属地图原画布上的偏移。
             map_id: 所属地图标识，缺省取 ``name``。
+            floor: 所属楼层名（如黑水基地的 ``能源层``），单层地图为空字符串。
         """
         self.name: str = name
         self.image_path: Path = image_path
         self.origin: tuple[int, int] = origin
         self.map_id: str = name if map_id is None else map_id
+        self.floor: str = floor
         rgba = np.array(Image.open(image_path).convert('RGBA'))
         self.width: int = int(rgba.shape[1])
         self.height: int = int(rgba.shape[0])
@@ -292,7 +295,10 @@ class MultiMapLocator:
     出生点确定后锁定，就不会跨地图误锁。
     """
 
-    def __init__(self, locators: list[MapLocator], near_radius: int = NEAR_RADIUS) -> None:
+    def __init__(
+        self, locators: list[MapLocator], near_radius: int = NEAR_RADIUS,
+        *, cancelled: Callable[[], bool] | None = None,
+    ) -> None:
         """
         Args:
             locators: 全部独立层，顺序即搜索顺序。
@@ -304,6 +310,7 @@ class MultiMapLocator:
         if not locators:
             raise ValueError('至少要有一张底版')
         self.locators: list[MapLocator] = locators
+        self._cancelled = cancelled
         self._has_blackwater: bool = any(layer.map_id == MAP_BLACKWATER for layer in locators)
         self.near_radius: int = near_radius
         self._current: int | None = None
@@ -432,6 +439,8 @@ class MultiMapLocator:
         """比较本帧有效候选，不用历史最高分阻挡换层。"""
         best: tuple[int, float, tuple[int, int]] | None = None
         for index in indices:
+            if self._cancelled is not None and self._cancelled():
+                return None
             layer = self.locators[index]
             hit = layer.search_with_texture(textures[layer.map_id == MAP_BLACKWATER], reference, radius)
             threshold = ACCEPT_SCORE if index == self._current else CROSS_MAP_SCORE
@@ -477,6 +486,7 @@ def load_map_locators(map_dir: Path | None = None, *, map_id: str | None = None)
             image_path=directory / layer['image'],
             origin=tuple(layer['origin']),
             map_id=layer['map_id'],
+            floor=str(layer.get('floor', '')),
         )
         for layer in data['layers']
         if map_id is None or layer['map_id'] == map_id

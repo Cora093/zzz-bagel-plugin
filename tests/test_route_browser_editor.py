@@ -1177,9 +1177,17 @@ def test_lifecycle_reuse_browser_open_and_setting_interface(
     assert shown_boxes and new_editor.url is not None
     assert new_editor.url in shown_boxes[0]
     assert qt_app.clipboard().text() == new_editor.url
+    import gc
+
+    from PySide6.QtCore import QEvent
+
     new_editor.close()
     page.close()
     page.deleteLater()
+    qt_app.processEvents()
+    qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    del page
+    gc.collect()
 
 
 def test_http11_keepalive_chunked_negative_length_and_state_error() -> None:

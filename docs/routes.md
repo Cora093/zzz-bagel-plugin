@@ -104,6 +104,10 @@
 
 ## 分层小地图
 
+宝箱雷达按地图读取 `bagel/data/map_markers/<地图名>.json`。每个文件是 UTF-8 JSON 数组，每行一个对象，仅含 `layer`、`kind`、`status`、`x`、`y`。图层名采用「地图名/图层名」，坐标为该层的原始整数坐标，同层坐标唯一。固定点使用 `normal`，条件点使用 `rotating`。雷达加载时把点平移到对应楼层的画布。
+
+雷达的 11 类容器分为高价值容器和其他容器。普通箱柜使用 `crates`。读取 `radar_show_kinds` 时，旧选择中的 `cabinet` 和 `crates` 合为一个 `crates`。空列表表示全部隐藏，缺少配置时默认显示 7 类高价值容器。路线文件使用独立的点位类型。
+
 ### 用途与坐标
 
 出生识别、路线执行、网页编辑器共用同一套分层底图（`bagel/assets/game_data/map_locator/`）。应用流程见[流程总览](overview.md)，编辑操作见[网页路线编辑器](editor.md)。

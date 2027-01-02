@@ -536,6 +536,7 @@ def tag_row(values: tuple[str, ...], parent: QWidget) -> QWidget:
 
 
 _PILL_COLORS: dict[str, tuple[tuple[str, str], tuple[str, str]]] = {
+    'neutral': (('#52565d', '#eceef1'), ('#d6d8dc', '#393c41')),
     'ok': (('#0f7b3f', '#dff6dd'), ('#8fd6a8', '#23382a')),
     'warn': (('#795200', '#fff3d6'), ('#ffda82', '#473a20')),
 }
@@ -560,7 +561,7 @@ class StatePill(QLabel):
             self.set_state('默认', 'ok')
 
     def set_state(self, text: str, kind: str) -> None:
-        """设置文字和配色；``kind`` 取 ok 或 warn。"""
+        """设置文字和配色，支持正常、警告和待机状态。"""
         self.setText(f'● {text}')
         setCustomStyleSheet(
             self,
@@ -741,8 +742,8 @@ class NavigationEntryCard(CardWidget):
         icon_widget.setFixedSize(16, 16)
         self.summary: ElidedCaption = ElidedCaption(self)
         self.pill: StatePill = StatePill(self)
-        chevron = IconWidget(FluentIcon.CHEVRON_RIGHT_MED, self)
-        chevron.setFixedSize(12, 12)
+        self.chevron = IconWidget(FluentIcon.CHEVRON_RIGHT_MED, self)
+        self.chevron.setFixedSize(12, 12)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 0, 18, 0)
         layout.setSpacing(12)
@@ -750,7 +751,7 @@ class NavigationEntryCard(CardWidget):
         layout.addWidget(BodyLabel(title, self))
         layout.addWidget(self.summary, 1)
         layout.addWidget(self.pill)
-        layout.addWidget(chevron)
+        layout.addWidget(self.chevron)
 
     def add_action(self, widget: QWidget) -> None:
         """在状态胶囊左侧放一个操作控件；点控件本身不会触发进入二级页面。"""
